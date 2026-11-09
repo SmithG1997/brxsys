@@ -4,8 +4,8 @@ use std::{collections::HashMap, io};
 
 use bollard::{
     models::{
-        ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig,
-        NetworkConnectRequest, RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig, Mount,
+        MountType, NetworkConnectRequest, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
         CreateContainerOptions, ImportImageOptions, ListContainersOptions, ListImagesOptions,
@@ -15,14 +15,12 @@ use bollard::{
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 
-use super::manifest::Manifest;
+use super::{manifest::Manifest, storage};
 use crate::{
-    docker::{self, Docker, SYSTEM_LABEL, status_code},
+    docker::{self, Docker, PACKAGE_LABEL, SYSTEM_LABEL, status_code},
     error::ApiError,
 };
 
-/// Label holding the package name on its container.
-const PACKAGE_LABEL: &str = "brxsys.pkg";
 const DOCKER_SOCKET: &str = "/var/run/docker.sock";
 
 fn container_name(package: &str) -> String {
@@ -208,19 +206,22 @@ pub async fn create_container(
     manifest: &Manifest,
     permissions: &[String],
 ) -> Result<(), ApiError> {
-    let host_data_dir = docker.host_data_dir().ok_or_else(|| {
-        ApiError::internal("the system's data dir is not a bind mount; set HOST_DATA_DIR")
-    })?;
+    let mounts = storage::mounts(docker, manifest).await?;
+    create(docker, manifest, permissions, mounts).await
+}
+
+/// [`create_container`] with the package's storage already set up.
+async fn create(
+    docker: &Docker,
+    manifest: &Manifest,
+    permissions: &[String],
+    mut mounts: Vec<Mount>,
+) -> Result<(), ApiError> {
     let name = &manifest.name;
     let container = container_name(name);
 
-    let mut binds = vec![format!(
-        "{}:{}",
-        host_data_dir.join("pkg").join(name).display(),
-        manifest.data_dir
-    )];
     if permissions.iter().any(|permission| permission == "docker") {
-        binds.push(format!("{DOCKER_SOCKET}:{DOCKER_SOCKET}"));
+        mounts.push(storage::bind(DOCKER_SOCKET.as_ref(), DOCKER_SOCKET));
     }
 
     let body = ContainerCreateBody {
@@ -237,7 +238,7 @@ pub async fn create_container(
             (PACKAGE_LABEL.into(), name.clone()),
         ])),
         host_config: Some(HostConfig {
-            binds: Some(binds),
+            mounts: Some(mounts),
             network_mode: Some(docker.network().into()),
             // Docker restarts it after crashes and daemon restarts. Crash-loop protection comes later.
             restart_policy: Some(RestartPolicy {
@@ -346,10 +347,12 @@ pub async fn container_states(docker: &Docker) -> Result<HashMap<String, String>
         .collect())
 }
 
-/// Picks up the package's container by its labels and makes sure it is on the package network and
-/// running. Other networks it was connected to are left alone, they may be on purpose.
+/// Picks up the package's container by its labels and makes sure it has the package's storage, is
+/// on the package network and is running. Other networks it was connected to are left alone, they
+/// may be on purpose.
 ///
-/// - No container: create one.
+/// - No container, or one without the package's storage mounted (e.g. created before the shared
+///   dir existed, or with a data dir stored differently): create one.
 /// - Not attached to the package network (by id): connect it.
 /// - Not running: start it.
 /// - If connecting or starting fails, recreate it. That is also what repairs a stopped container
@@ -360,19 +363,27 @@ pub async fn ensure_running(
     permissions: &[String],
 ) -> Result<(), ApiError> {
     let name = manifest.name.as_str();
+    let mounts = storage::mounts(docker, manifest).await?;
     let containers = package_containers(docker, Some(name)).await?;
     let container = match containers.as_slice() {
         [] => {
             tracing::info!(package = name, "package container is missing, creating it");
-            return create_container(docker, manifest, permissions).await;
+            return create(docker, manifest, permissions, mounts).await;
         }
-        [container] => container,
+        [container] if mounts.iter().all(|mount| has_mount(container, mount)) => container,
+        [_] => {
+            tracing::info!(
+                package = name,
+                "package container's storage changed, recreating it"
+            );
+            return create(docker, manifest, permissions, mounts).await;
+        }
         _ => {
             tracing::warn!(
                 package = name,
                 "package has several containers, recreating it"
             );
-            return create_container(docker, manifest, permissions).await;
+            return create(docker, manifest, permissions, mounts).await;
         }
     };
     let id = container.id.clone().unwrap_or_default();
@@ -399,7 +410,7 @@ pub async fn ensure_running(
         };
         if let Err(err) = client.connect_network(docker.network_id(), request).await {
             tracing::warn!(%err, package = name, "failed to connect package container, recreating it");
-            return create_container(docker, manifest, permissions).await;
+            return create(docker, manifest, permissions, mounts).await;
         }
     }
 
@@ -407,7 +418,18 @@ pub async fn ensure_running(
         && let Err(err) = client.start_container(&id, None).await
     {
         tracing::warn!(%err, package = name, "failed to start package container, recreating it");
-        return create_container(docker, manifest, permissions).await;
+        return create(docker, manifest, permissions, mounts).await;
     }
     Ok(())
+}
+
+/// Whether the container has `mount`: the same volume, or the same host path, at the same place.
+fn has_mount(container: &ContainerSummary, mount: &Mount) -> bool {
+    container.mounts.iter().flatten().any(|point| {
+        point.destination == mount.target
+            && match mount.typ {
+                Some(MountType::VOLUME) => point.name == mount.source,
+                _ => point.source == mount.source,
+            }
+    })
 }

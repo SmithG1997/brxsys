@@ -15,6 +15,10 @@ use bollard::{
 
 /// Label holding the id of the system that created a Docker object.
 pub const SYSTEM_LABEL: &str = "brxsys.system";
+/// Label holding the name of the package a Docker object belongs to.
+pub const PACKAGE_LABEL: &str = "brxsys.pkg";
+/// Label telling apart the system's volumes: `data` (a package's) or `shared`.
+pub const TYPE_LABEL: &str = "brxsys.type";
 /// Packages reach the system on the package network by this name.
 pub const SYSTEM_ALIAS: &str = "brxsys-system";
 
@@ -24,7 +28,21 @@ pub struct Docker {
     system_id: String,
     network: String,
     network_id: String,
-    host_data_dir: Option<PathBuf>,
+    storage: Option<Storage>,
+}
+
+/// Where package data lives. It follows how the system's own data dir is stored.
+#[derive(Clone, Debug)]
+pub enum Storage {
+    /// The data dir is a host directory; packages get directories in it.
+    Bind {
+        /// The data dir's path on the host, for the mounts.
+        host: PathBuf,
+        /// The same dir as the system sees it, for creating the package dirs.
+        local: PathBuf,
+    },
+    /// The data dir is a local volume; packages get volumes of their own.
+    Volume,
 }
 
 impl Docker {
@@ -50,28 +68,36 @@ impl Docker {
             join_network(&client, &network_id, container).await?;
         }
 
-        let host_data_dir = std::env::var_os("HOST_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                container
-                    .as_ref()
-                    .and_then(|container| mount_source(container, data_dir))
-            });
-        match &host_data_dir {
-            Some(dir) => tracing::info!(%network, host_data_dir = %dir.display(), "docker ready"),
-            None => tracing::warn!(
-                %network,
-                data_dir = %data_dir.display(),
-                "data dir is not a bind mount and HOST_DATA_DIR is not set; packages can't be installed"
-            ),
-        }
+        let storage = match (std::env::var_os("HOST_DATA_DIR"), &container) {
+            (Some(host), _) => Ok(Storage::Bind {
+                host: host.into(),
+                local: data_dir.to_owned(),
+            }),
+            (None, Some(container)) => detect_storage(container, data_dir),
+            (None, None) => Err("HOST_DATA_DIR is not set".into()),
+        };
+        let storage = match storage {
+            Ok(storage) => {
+                tracing::info!(%network, ?storage, "docker ready");
+                Some(storage)
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    %network,
+                    data_dir = %data_dir.display(),
+                    reason,
+                    "no storage for packages; they can't be installed"
+                );
+                None
+            }
+        };
 
         Ok(Self {
             client,
             system_id,
             network,
             network_id,
-            host_data_dir,
+            storage,
         })
     }
 
@@ -95,22 +121,38 @@ impl Docker {
         &self.network_id
     }
 
-    /// The host path of the system's data dir, for bind-mounting package data dirs into their containers.
-    pub fn host_data_dir(&self) -> Option<&Path> {
-        self.host_data_dir.as_deref()
+    /// Where package data lives, `None` if the data dir's storage isn't supported.
+    pub fn storage(&self) -> Option<&Storage> {
+        self.storage.as_ref()
     }
 }
 
-/// The host path mounted at `destination` in the container.
-fn mount_source(container: &ContainerInspectResponse, destination: &Path) -> Option<PathBuf> {
-    container
+/// Reads how the system's container mounts its data dir. Only bind mounts and volumes of the
+/// `local` driver are supported: package data has to end up next to the system's.
+fn detect_storage(container: &ContainerInspectResponse, data_dir: &Path) -> Result<Storage, String> {
+    let mount = container
         .mounts
-        .as_ref()?
         .iter()
-        .find(|mount| mount.destination.as_deref().map(Path::new) == Some(destination))?
-        .source
-        .as_ref()
-        .map(PathBuf::from)
+        .flatten()
+        .find(|mount| mount.destination.as_deref().map(Path::new) == Some(data_dir))
+        .ok_or("the data dir is not mounted")?;
+    match mount.typ.as_deref() {
+        Some("bind") => Ok(Storage::Bind {
+            host: mount.source.clone().ok_or("the bind mount has no source")?.into(),
+            local: data_dir.to_owned(),
+        }),
+        Some("volume") => match mount.driver.as_deref() {
+            Some("local") => Ok(Storage::Volume),
+            driver => Err(format!(
+                "volumes of the {} driver are not supported",
+                driver.unwrap_or("unknown")
+            )),
+        },
+        typ => Err(format!(
+            "{} mounts are not supported",
+            typ.unwrap_or("unknown")
+        )),
+    }
 }
 
 /// The HTTP status of a Docker API error, if the daemon answered with one.

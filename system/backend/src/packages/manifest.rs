@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use super::storage::SHARED_DIR;
+
 /// Permissions a manifest may request. Each needs an explicit grant at install.
 pub const KNOWN_PERMISSIONS: &[&str] = &["docker"];
 
@@ -12,7 +14,8 @@ pub struct Manifest {
     pub port: u16,
     /// Path of the icon inside the package.
     pub icon: String,
-    /// Where the package's persistent data dir is mounted in the container.
+    /// Where the package's persistent data dir is mounted in the container. The shared dir is
+    /// always at `/shared`.
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
     #[serde(default)]
@@ -47,10 +50,11 @@ impl Manifest {
         if self.port == 0 {
             return Err("invalid port: must be 1-65535".into());
         }
-        // A ':' would break the bind mount spec ("host:container").
-        if !self.data_dir.starts_with('/') || self.data_dir == "/" || self.data_dir.contains(':') {
+        if !self.data_dir.starts_with('/')
+            || matches!(self.data_dir.trim_end_matches('/'), "" | SHARED_DIR)
+        {
             return Err(format!(
-                "invalid data_dir {:?}: must be an absolute path other than /",
+                "invalid data_dir {:?}: must be an absolute path other than / and {SHARED_DIR}",
                 self.data_dir
             ));
         }
@@ -118,6 +122,12 @@ mod tests {
         assert!(
             Manifest::parse(
                 r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","data_dir":"rel"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            Manifest::parse(
+                r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","data_dir":"/shared/"}"#
             )
             .is_err()
         );

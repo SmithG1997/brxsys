@@ -4,6 +4,7 @@ mod archive;
 mod manifest;
 mod repo;
 mod runtime;
+mod storage;
 
 use std::{
     collections::HashMap,
@@ -106,7 +107,6 @@ impl Manager {
         for row in rows {
             let result = async {
                 let (manifest, permissions) = parse_row(&row)?;
-                self.ensure_data_dir(&manifest.name).await?;
                 runtime::ensure_running(&self.docker, &manifest, &permissions).await
             }
             .await;
@@ -121,11 +121,6 @@ impl Manager {
             .prefix("upload-")
             .suffix(".brx")
             .tempfile_in(self.data_dir.join("tmp"))
-    }
-
-    /// Created here rather than by Docker, which would create it owned by root.
-    async fn ensure_data_dir(&self, package: &str) -> io::Result<()> {
-        tokio::fs::create_dir_all(self.data_dir.join("pkg").join(package)).await
     }
 
     async fn list(&self) -> Result<Vec<PackageView>, ApiError> {
@@ -188,7 +183,6 @@ impl Manager {
         .await?;
         drop(upload);
 
-        self.ensure_data_dir(name).await?;
         if let Err(err) = runtime::create_container(&self.docker, manifest, &permissions).await {
             self.roll_back(name, &image_id, previous.as_ref()).await;
             return Err(err);
@@ -257,8 +251,8 @@ impl Manager {
         }
     }
 
-    /// Removes the container, the image and the record. The data dir is kept, so reinstalling
-    /// the package picks it up again.
+    /// Removes the container, the image and the record. The package's data is kept, so
+    /// reinstalling it picks it up again.
     async fn delete(&self, name: &str) -> Result<(), ApiError> {
         let _guard = self.lock.lock().await;
         repo::find(&self.db, name)
