@@ -11,6 +11,8 @@ use serde::Serialize;
 pub enum ApiError {
     Unauthorized,
     InvalidCredentials,
+    /// Authenticated, but not as the kind of caller this needs.
+    Forbidden(String),
     NotFound,
     BadRequest(String),
     Conflict(String),
@@ -59,6 +61,7 @@ impl IntoResponse for ApiError {
                 "invalid username or password".into(),
                 None,
             ),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message, None),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into(), None),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None),
             Self::Conflict(message) => (StatusCode::CONFLICT, message, None),

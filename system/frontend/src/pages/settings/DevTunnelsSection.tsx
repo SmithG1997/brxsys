@@ -19,7 +19,7 @@ type DevTunnel = {
   name: string
   version: string
   /** Who connected it. */
-  user: string
+  connected_by: string
   connected_at: string
   open_requests: number
 }
@@ -100,7 +100,7 @@ export function DevTunnelsSection() {
                 </>
               }
               description={[
-                `by ${tunnel.user}`,
+                `by ${tunnel.connected_by}`,
                 `connected ${formatTimeAgo(tunnel.connected_at)}`,
                 tunnel.open_requests > 0 &&
                   `${tunnel.open_requests} open request${tunnel.open_requests === 1 ? '' : 's'}`,

@@ -10,18 +10,17 @@ use axum::{
 };
 use sea_query::{Alias, Expr, ExprTrait, Iden, Order, Query};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
 
-use super::AuthUser;
+use super::{
+    AuthUser,
+    opaque::{generate, hash},
+};
 use crate::{AppState, db::BuildSqlite, error::ApiError};
 
 /// Tells the auth layer to look the token up here instead of verifying it as a JWT, and makes a
 /// leaked token easy to spot.
 pub const PREFIX: &str = "bxu_";
-/// Random base62 characters after the prefix (~190 bits).
-const SECRET_LEN: usize = 32;
-const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const HINT_LEN: usize = 4;
 const MAX_NAME_LEN: usize = 64;
 
@@ -88,29 +87,6 @@ impl From<TokenRow> for TokenView {
 /// so browsers don't read it as local time.
 fn utc(timestamp: &str) -> String {
     format!("{}Z", timestamp.replacen(' ', "T", 1))
-}
-
-fn generate() -> String {
-    let mut token = String::with_capacity(PREFIX.len() + SECRET_LEN);
-    token.push_str(PREFIX);
-    let mut bytes = [0u8; SECRET_LEN * 2];
-    while token.len() < PREFIX.len() + SECRET_LEN {
-        getrandom::fill(&mut bytes).expect("failed to read OS randomness");
-        // Bytes past the last whole multiple of 62 are skipped, so every character is equally likely.
-        let usable = bytes
-            .iter()
-            .filter(|&&byte| (byte as usize) < ALPHABET.len() * 4)
-            .map(|&byte| ALPHABET[byte as usize % ALPHABET.len()] as char);
-        token.extend(usable.take(PREFIX.len() + SECRET_LEN - token.len()));
-    }
-    token
-}
-
-fn hash(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Resolves a `bxu_` token to its user, and records that it was used.
@@ -203,7 +179,7 @@ async fn create(
         )));
     }
 
-    let token = generate();
+    let token = generate(PREFIX);
     let hint = &token[token.len() - HINT_LEN..];
     let (sql, values) = Query::insert()
         .into_table(ApiTokens::Table)
@@ -257,23 +233,6 @@ async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn generates_prefixed_base62_tokens() {
-        let token = generate();
-        assert_eq!(token.len(), PREFIX.len() + SECRET_LEN);
-        let secret = token.strip_prefix(PREFIX).unwrap();
-        assert!(secret.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-        assert_ne!(generate(), token);
-    }
-
-    #[test]
-    fn hashes_to_hex_sha256() {
-        assert_eq!(
-            hash("abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
 
     #[test]
     fn marks_sqlite_timestamps_as_utc() {

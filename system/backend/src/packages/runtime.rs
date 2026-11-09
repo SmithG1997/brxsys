@@ -14,9 +14,11 @@ use bollard::{
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use sqlx::SqlitePool;
 
 use super::{manifest::Manifest, storage};
 use crate::{
+    auth::package_tokens,
     docker::{self, Docker, PACKAGE_LABEL, SYSTEM_LABEL, status_code},
     error::ApiError,
 };
@@ -200,18 +202,20 @@ pub async fn remove_if_untagged(docker: &Docker, image_id: &str) {
 }
 
 /// Creates and starts the package's container from its current image, replacing the package's
-/// existing container if there is one.
+/// existing container if there is one. The container gets a new package token.
 pub async fn create_container(
+    db: &SqlitePool,
     docker: &Docker,
     manifest: &Manifest,
     permissions: &[String],
 ) -> Result<(), ApiError> {
     let mounts = storage::mounts(docker, manifest).await?;
-    create(docker, manifest, permissions, mounts).await
+    create(db, docker, manifest, permissions, mounts).await
 }
 
 /// [`create_container`] with the package's storage already set up.
 async fn create(
+    db: &SqlitePool,
     docker: &Docker,
     manifest: &Manifest,
     permissions: &[String],
@@ -229,6 +233,7 @@ async fn create(
         env: Some(vec![
             // The system's public port is 8080 in both dev and release.
             format!("BRXSYS_URL=http://{}:8080", docker::SYSTEM_ALIAS),
+            format!("BRXSYS_TOKEN={}", package_tokens::issue(db, name).await?),
             format!("BRXSYS_PKG_NAME={name}"),
             format!("BRXSYS_PUBLIC_PATH=/pkg/{name}/"),
         ]),
@@ -353,11 +358,14 @@ pub async fn container_states(docker: &Docker) -> Result<HashMap<String, String>
 ///
 /// - No container, or one without the package's storage mounted (e.g. created before the shared
 ///   dir existed, or with a data dir stored differently): create one.
+/// - A missing or no longer valid `BRXSYS_TOKEN` (e.g. created before package tokens, or with the
+///   db restored from a backup): create one, which issues a new token.
 /// - Not attached to the package network (by id): connect it.
 /// - Not running: start it.
 /// - If connecting or starting fails, recreate it. That is also what repairs a stopped container
 ///   still attached to a network that was removed: Docker refuses to start it.
 pub async fn ensure_running(
+    db: &SqlitePool,
     docker: &Docker,
     manifest: &Manifest,
     permissions: &[String],
@@ -368,7 +376,7 @@ pub async fn ensure_running(
     let container = match containers.as_slice() {
         [] => {
             tracing::info!(package = name, "package container is missing, creating it");
-            return create(docker, manifest, permissions, mounts).await;
+            return create(db, docker, manifest, permissions, mounts).await;
         }
         [container] if mounts.iter().all(|mount| has_mount(container, mount)) => container,
         [_] => {
@@ -376,18 +384,39 @@ pub async fn ensure_running(
                 package = name,
                 "package container's storage changed, recreating it"
             );
-            return create(docker, manifest, permissions, mounts).await;
+            return create(db, docker, manifest, permissions, mounts).await;
         }
         _ => {
             tracing::warn!(
                 package = name,
                 "package has several containers, recreating it"
             );
-            return create(docker, manifest, permissions, mounts).await;
+            return create(db, docker, manifest, permissions, mounts).await;
         }
     };
     let id = container.id.clone().unwrap_or_default();
     let client = docker.client();
+
+    let env = client
+        .inspect_container(&id, None)
+        .await?
+        .config
+        .and_then(|config| config.env);
+    let token = env
+        .iter()
+        .flatten()
+        .find_map(|var| var.strip_prefix("BRXSYS_TOKEN="));
+    let token_valid = match token {
+        Some(token) => package_tokens::authenticate(db, token).await?.as_deref() == Some(name),
+        None => false,
+    };
+    if !token_valid {
+        tracing::info!(
+            package = name,
+            "package container has no valid token, recreating it"
+        );
+        return create(db, docker, manifest, permissions, mounts).await;
+    }
 
     let attached = container
         .network_settings
@@ -410,7 +439,7 @@ pub async fn ensure_running(
         };
         if let Err(err) = client.connect_network(docker.network_id(), request).await {
             tracing::warn!(%err, package = name, "failed to connect package container, recreating it");
-            return create(docker, manifest, permissions, mounts).await;
+            return create(db, docker, manifest, permissions, mounts).await;
         }
     }
 
@@ -418,7 +447,7 @@ pub async fn ensure_running(
         && let Err(err) = client.start_container(&id, None).await
     {
         tracing::warn!(%err, package = name, "failed to start package container, recreating it");
-        return create(docker, manifest, permissions, mounts).await;
+        return create(db, docker, manifest, permissions, mounts).await;
     }
     Ok(())
 }

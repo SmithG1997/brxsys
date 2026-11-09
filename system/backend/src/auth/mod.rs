@@ -1,6 +1,10 @@
 pub mod api_tokens;
 mod jwt;
+mod opaque;
+pub mod package_tokens;
 mod password;
+
+use std::fmt;
 
 use axum::{
     Json, Router,
@@ -36,9 +40,69 @@ pub fn router() -> Router<AppState> {
         .route("/me", get(me))
 }
 
-/// The caller of a request carrying a valid `Authorization: Bearer <token>` header, where the
-/// token is a user JWT or a personal API token. Add it as a handler argument to require
-/// authentication.
+/// Who makes a request, from its `Authorization: Bearer <token>` header: a user (user JWT or
+/// personal API token) or a package (package token). Add it as a handler argument to require
+/// authentication. Every caller is allowed the same; the identity says who did what.
+#[derive(Debug, Clone)]
+pub enum Caller {
+    User(AuthUser),
+    Package(String),
+}
+
+impl Caller {
+    /// The user's or the package's name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::User(user) => &user.username,
+            Self::Package(package) => package,
+        }
+    }
+}
+
+/// `user admin` or `package hello_world`, for logs.
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::User(user) => write!(f, "user {}", user.username),
+            Self::Package(package) => write!(f, "package {package}"),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let token = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or(ApiError::Unauthorized)?;
+        // The prefix says which kind of token it is; anything else must be a user JWT.
+        if token.starts_with(package_tokens::PREFIX) {
+            return package_tokens::authenticate(&state.db, token)
+                .await?
+                .map(Self::Package)
+                .ok_or(ApiError::Unauthorized);
+        }
+        if token.starts_with(api_tokens::PREFIX) {
+            return api_tokens::authenticate(&state.db, token)
+                .await?
+                .map(Self::User)
+                .ok_or(ApiError::Unauthorized);
+        }
+        let claims = state.jwt.verify(token).ok_or(ApiError::Unauthorized)?;
+        let id = claims.sub.parse().map_err(|_| ApiError::Unauthorized)?;
+        Ok(Self::User(AuthUser {
+            id,
+            username: claims.username,
+        }))
+    }
+}
+
+/// A [`Caller`] that is a user. For what belongs to a user account, like its personal API tokens;
+/// a package calling these is refused.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub id: i64,
@@ -49,23 +113,12 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(ApiError::Unauthorized)?;
-        if token.starts_with(api_tokens::PREFIX) {
-            return api_tokens::authenticate(&state.db, token)
-                .await?
-                .ok_or(ApiError::Unauthorized);
+        match Caller::from_request_parts(parts, state).await? {
+            Caller::User(user) => Ok(user),
+            Caller::Package(_) => Err(ApiError::Forbidden(
+                "this is for users; packages can't use it".into(),
+            )),
         }
-        let claims = state.jwt.verify(token).ok_or(ApiError::Unauthorized)?;
-        let id = claims.sub.parse().map_err(|_| ApiError::Unauthorized)?;
-        Ok(Self {
-            id,
-            username: claims.username,
-        })
     }
 }
 

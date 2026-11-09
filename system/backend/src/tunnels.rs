@@ -42,7 +42,7 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
 };
 
-use crate::{AppState, auth::AuthUser, error::ApiError, packages::Manifest};
+use crate::{AppState, auth::Caller, error::ApiError, packages::Manifest};
 
 /// The client must say hello within this time after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -166,8 +166,8 @@ struct Pending {
 struct TunnelInfo {
     name: String,
     version: String,
-    /// Who connected it (the owner of the API token).
-    user: String,
+    /// Who connected it: the user owning the API token, or a package.
+    connected_by: String,
     connected_at: String,
 }
 
@@ -445,7 +445,7 @@ pub fn router() -> Router<AppState> {
         .route("/{name}", delete(disconnect))
 }
 
-async fn list(_user: AuthUser, State(state): State<AppState>) -> Json<Vec<TunnelView>> {
+async fn list(_caller: Caller, State(state): State<AppState>) -> Json<Vec<TunnelView>> {
     Json(
         state
             .tunnels
@@ -458,7 +458,7 @@ async fn list(_user: AuthUser, State(state): State<AppState>) -> Json<Vec<Tunnel
 
 /// Drops the connection, e.g. when it's stuck. The dev client reconnects on its own if it's alive.
 async fn disconnect(
-    user: AuthUser,
+    caller: Caller,
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -468,22 +468,22 @@ async fn disconnect(
     tunnel.stop(Stop::Disconnected);
     tracing::info!(
         tunnel = name,
-        user = user.username,
+        by = %caller,
         "disconnecting dev tunnel"
     );
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Authenticated like any API call, typically with a personal API token.
-async fn connect(user: AuthUser, State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| run(state, user, socket))
+async fn connect(caller: Caller, State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| run(state, caller, socket))
 }
 
-async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
+async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
     let manifest = match hello(&mut socket).await {
         Ok(manifest) => manifest,
         Err(message) => {
-            tracing::info!(user = user.username, message, "rejected dev tunnel");
+            tracing::info!(by = %caller, message, "rejected dev tunnel");
             let _ = socket.send(Control::Rejected { message }.message()).await;
             return;
         }
@@ -493,7 +493,7 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
         let message = format!(
             "a package named {name} is installed; tunnel the app under another name (NAME_PREFIX)"
         );
-        tracing::info!(user = user.username, message, "rejected dev tunnel");
+        tracing::info!(by = %caller, message, "rejected dev tunnel");
         let _ = socket.send(Control::Rejected { message }.message()).await;
         return;
     }
@@ -502,7 +502,7 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
     let info = TunnelInfo {
         name: name.clone(),
         version: manifest.version.clone(),
-        user: user.username.clone(),
+        connected_by: caller.name().to_owned(),
         connected_at: rfc3339(SystemTime::now()),
     };
     let tunnel = Arc::new(Tunnel::new(info, outgoing));
@@ -513,7 +513,7 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
     let path = format!("/pkg/{name}/");
     tracing::info!(
         tunnel = name,
-        user = user.username,
+        by = %caller,
         version = manifest.version,
         "dev tunnel connected"
     );

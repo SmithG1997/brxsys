@@ -27,7 +27,13 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 
 pub use self::manifest::Manifest;
 use self::repo::PackageRow;
-use crate::{AppState, auth::AuthUser, docker::Docker, error::ApiError, tunnels};
+use crate::{
+    AppState,
+    auth::{Caller, package_tokens},
+    docker::Docker,
+    error::ApiError,
+    tunnels,
+};
 
 pub struct Manager {
     db: SqlitePool,
@@ -71,6 +77,7 @@ impl Manager {
             _ => {}
         }
         tokio::fs::create_dir_all(&tmp).await?;
+        package_tokens::revoke_orphans(&db).await?;
 
         let mut upstreams = HashMap::new();
         for row in repo::list(&db).await? {
@@ -107,7 +114,7 @@ impl Manager {
         for row in rows {
             let result = async {
                 let (manifest, permissions) = parse_row(&row)?;
-                runtime::ensure_running(&self.docker, &manifest, &permissions).await
+                runtime::ensure_running(&self.db, &self.docker, &manifest, &permissions).await
             }
             .await;
             if let Err(err) = result {
@@ -146,6 +153,7 @@ impl Manager {
         &self,
         upload: NamedTempFile,
         grants: Vec<String>,
+        caller: &Caller,
     ) -> Result<(PackageView, bool), ApiError> {
         let path = upload.path().to_owned();
         let package = tokio::task::spawn_blocking(move || archive::read(&path))
@@ -183,7 +191,9 @@ impl Manager {
         .await?;
         drop(upload);
 
-        if let Err(err) = runtime::create_container(&self.docker, manifest, &permissions).await {
+        if let Err(err) =
+            runtime::create_container(&self.db, &self.docker, manifest, &permissions).await
+        {
             self.roll_back(name, &image_id, previous.as_ref()).await;
             return Err(err);
         }
@@ -218,11 +228,13 @@ impl Manager {
                 package = name,
                 from = previous.version,
                 to = manifest.version,
+                by = %caller,
                 "upgraded package"
             ),
             None => tracing::info!(
                 package = name,
                 version = manifest.version,
+                by = %caller,
                 "installed package"
             ),
         }
@@ -238,9 +250,13 @@ impl Manager {
                 Some(previous) => {
                     runtime::retag(&self.docker, name, &previous.image_id).await?;
                     let (manifest, permissions) = parse_row(previous)?;
-                    runtime::create_container(&self.docker, &manifest, &permissions).await?;
+                    runtime::create_container(&self.db, &self.docker, &manifest, &permissions)
+                        .await?;
                 }
-                None => runtime::remove_image(&self.docker, name).await,
+                None => {
+                    runtime::remove_image(&self.docker, name).await;
+                    package_tokens::revoke(&self.db, name).await?;
+                }
             }
             runtime::remove_if_untagged(&self.docker, image_id).await;
             Ok::<_, ApiError>(())
@@ -253,7 +269,7 @@ impl Manager {
 
     /// Removes the container, the image and the record. The package's data is kept, so
     /// reinstalling it picks it up again.
-    async fn delete(&self, name: &str) -> Result<(), ApiError> {
+    async fn delete(&self, name: &str, caller: &Caller) -> Result<(), ApiError> {
         let _guard = self.lock.lock().await;
         repo::find(&self.db, name)
             .await?
@@ -261,8 +277,9 @@ impl Manager {
         runtime::remove_container(&self.docker, name).await?;
         runtime::remove_image(&self.docker, name).await;
         repo::delete(&self.db, name).await?;
+        package_tokens::revoke(&self.db, name).await?;
         self.upstreams.write().unwrap().remove(name);
-        tracing::info!(package = name, "deleted package");
+        tracing::info!(package = name, by = %caller, "deleted package");
         Ok(())
     }
 }
@@ -303,14 +320,14 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn list(
-    _user: AuthUser,
+    _caller: Caller,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<PackageView>>, ApiError> {
     Ok(Json(state.packages.list().await?))
 }
 
 async fn show(
-    _user: AuthUser,
+    _caller: Caller,
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<PackageView>, ApiError> {
@@ -320,7 +337,7 @@ async fn show(
 /// `multipart/form-data` with a `file` field holding the `.brx`, and a `grant` field for each
 /// permission the package requests (e.g. `grant=docker`).
 async fn install(
-    _user: AuthUser,
+    caller: Caller,
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<PackageView>), ApiError> {
@@ -348,9 +365,10 @@ async fn install(
     // Run the install as its own task: if the client disconnects (or the package being upgraded
     // made this request and gets stopped), it still finishes or rolls back instead of stopping halfway.
     let manager = Arc::clone(&state.packages);
-    let (package, created) = tokio::spawn(async move { manager.install(upload, grants).await })
-        .await
-        .map_err(ApiError::internal)??;
+    let (package, created) =
+        tokio::spawn(async move { manager.install(upload, grants, &caller).await })
+            .await
+            .map_err(ApiError::internal)??;
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -360,11 +378,15 @@ async fn install(
 }
 
 async fn delete(
-    _user: AuthUser,
+    caller: Caller,
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.packages.delete(&name).await?;
+    // Its own task, like install: a package deleting itself stops the container making the request.
+    let manager = Arc::clone(&state.packages);
+    tokio::spawn(async move { manager.delete(&name, &caller).await })
+        .await
+        .map_err(ApiError::internal)??;
     Ok(StatusCode::NO_CONTENT)
 }
 

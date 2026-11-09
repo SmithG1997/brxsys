@@ -129,7 +129,10 @@ impl Docker {
 
 /// Reads how the system's container mounts its data dir. Only bind mounts and volumes of the
 /// `local` driver are supported: package data has to end up next to the system's.
-fn detect_storage(container: &ContainerInspectResponse, data_dir: &Path) -> Result<Storage, String> {
+fn detect_storage(
+    container: &ContainerInspectResponse,
+    data_dir: &Path,
+) -> Result<Storage, String> {
     let mount = container
         .mounts
         .iter()
@@ -138,7 +141,11 @@ fn detect_storage(container: &ContainerInspectResponse, data_dir: &Path) -> Resu
         .ok_or("the data dir is not mounted")?;
     match mount.typ.as_deref() {
         Some("bind") => Ok(Storage::Bind {
-            host: mount.source.clone().ok_or("the bind mount has no source")?.into(),
+            host: mount
+                .source
+                .clone()
+                .ok_or("the bind mount has no source")?
+                .into(),
             local: data_dir.to_owned(),
         }),
         Some("volume") => match mount.driver.as_deref() {
