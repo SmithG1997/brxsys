@@ -6,6 +6,10 @@ const backendUrl = process.env.BACKEND_URL ?? 'http://127.0.0.1:3000'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    // @brxsys/ui-kit is linked from the workspace; make sure it shares this app's React.
+    dedupe: ['react', 'react-dom'],
+  },
   server: {
     host: '0.0.0.0',
     port: Number(process.env.FRONTEND_PORT ?? 5173),

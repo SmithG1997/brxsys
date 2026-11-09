@@ -7,15 +7,17 @@ cleanup() {
 }
 trap cleanup EXIT TERM INT
 
-cd /app/frontend
-lock_hash="$(sha256sum package.json package-lock.json 2>/dev/null | sha256sum | cut -d' ' -f1)"
-if [[ ! -f node_modules/.lock-hash || "$(cat node_modules/.lock-hash)" != "${lock_hash}" ]]; then
+# /app is the repo root (a pnpm workspace); install only the frontend and what it uses (ui-kit).
+cd /app
+lock_hash="$(cat pnpm-lock.yaml package.json ui-kit/package.json system/frontend/package.json | sha256sum | cut -d' ' -f1)"
+if [[ ! -f node_modules/.system-lock-hash || "$(cat node_modules/.system-lock-hash)" != "${lock_hash}" ]]; then
     echo "[dev] installing frontend dependencies"
-    npm install
-    echo "${lock_hash}" > node_modules/.lock-hash
+    # No TTY to confirm on, so let pnpm rebuild node_modules when its layout changes.
+    pnpm install --filter 'brxsys-system-frontend...' --config.confirmModulesPurge=false
+    echo "${lock_hash}" > node_modules/.system-lock-hash
 fi
 
-(cd /app/frontend && exec npm run dev) &
-(cd /app/backend && exec watchexec --restart --watch src --watch migrations --watch build.rs --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/system/frontend && exec pnpm dev) &
+(cd /app/system/backend && exec watchexec --restart --watch src --watch migrations --watch build.rs --watch Cargo.toml --watch Cargo.lock -- cargo run) &
 
 wait -n

@@ -1,0 +1,285 @@
+.bx-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bx-field-label {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}
+
+.bx-field-hint {
+  color: var(--bx-text-3);
+  font-size: 12px;
+}
+
+.bx-field-error {
+  color: var(--bx-rose);
+  font-size: 12px;
+}
+
+/* Input shell: holds the native control plus optional leading icon and trailing slot. */
+.bx-input {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--bx-control-height);
+  padding: 0 14px;
+  border: 1.5px solid transparent;
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface-2);
+  color: var(--bx-text);
+  transition: border-color var(--bx-transition);
+}
+
+.bx-input:focus-within {
+  border-color: var(--bx-accent);
+}
+
+.bx-input > .lucide {
+  width: 15px;
+  height: 15px;
+  color: var(--bx-text-3);
+}
+
+.bx-input-control {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: var(--bx-text-body);
+}
+
+.bx-input-control::placeholder {
+  color: var(--bx-text-3);
+  opacity: 1;
+}
+
+.bx-input--mono .bx-input-control {
+  font-family: var(--bx-font-mono);
+}
+
+/* On the page background (e.g. a search box beside the title) the input is raised instead of filled. */
+.bx-input--raised {
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+}
+
+.bx-input--invalid {
+  border-color: var(--bx-rose);
+  background: var(--bx-rose-soft);
+  color: var(--bx-rose);
+}
+
+.bx-input--invalid:focus-within {
+  border-color: var(--bx-rose);
+}
+
+.bx-input--disabled {
+  color: var(--bx-text-3);
+  opacity: 0.7;
+}
+
+.bx-input--disabled .bx-input-control {
+  cursor: not-allowed;
+}
+
+.bx-input-trailing {
+  display: inline-flex;
+  align-items: center;
+  margin-right: -6px;
+}
+
+.bx-input-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--bx-text-3);
+  cursor: pointer;
+}
+
+.bx-input-copy:hover {
+  color: var(--bx-text);
+  background: var(--bx-surface-3);
+}
+
+.bx-input-copy .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+/* Select: a native <select> drawn like an input, with our own chevron. */
+.bx-select {
+  position: relative;
+  display: flex;
+}
+
+.bx-select select {
+  appearance: none;
+  width: 100%;
+  height: var(--bx-control-height);
+  padding: 0 40px 0 14px;
+  border: 1.5px solid transparent;
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface-2);
+  font-size: var(--bx-text-body);
+  cursor: pointer;
+  transition: border-color var(--bx-transition);
+}
+
+.bx-select select:focus-visible {
+  outline: 0;
+  border-color: var(--bx-accent);
+}
+
+.bx-select select:disabled {
+  color: var(--bx-text-3);
+  cursor: not-allowed;
+}
+
+.bx-select > .lucide {
+  position: absolute;
+  top: 50%;
+  right: 14px;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-text-3);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+textarea.bx-textarea {
+  width: 100%;
+  min-height: 96px;
+  padding: 11px 14px;
+  border: 1.5px solid transparent;
+  border-radius: var(--bx-radius-control);
+  outline: 0;
+  background: var(--bx-surface-2);
+  font-size: var(--bx-text-body);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+textarea.bx-textarea:focus {
+  border-color: var(--bx-accent);
+}
+
+/* Toggle and checkbox share the "control + title + description" row layout. */
+.bx-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  cursor: pointer;
+}
+
+.bx-check-row--disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.bx-check-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 1px;
+}
+
+.bx-check-row-title {
+  color: var(--bx-text);
+  font-size: var(--bx-text-body);
+  font-weight: 600;
+}
+
+.bx-check-row-description {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-caption);
+}
+
+.bx-toggle {
+  position: relative;
+  flex-shrink: 0;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface-3);
+  appearance: none;
+  cursor: inherit;
+  transition: background-color var(--bx-transition);
+}
+
+.bx-toggle::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: var(--bx-shadow);
+  transition: transform var(--bx-transition);
+}
+
+.bx-toggle:checked {
+  background: var(--bx-accent);
+}
+
+.bx-toggle:checked::after {
+  transform: translateX(16px);
+}
+
+.bx-checkbox {
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  border: 1.5px solid var(--bx-surface-3);
+  border-radius: 6px;
+  background: var(--bx-surface);
+  appearance: none;
+  cursor: inherit;
+  transition:
+    background-color var(--bx-transition),
+    border-color var(--bx-transition);
+}
+
+.bx-checkbox::after {
+  content: '';
+  width: 9px;
+  height: 5px;
+  margin-top: -2px;
+  border-bottom: 2px solid var(--bx-on-color);
+  border-left: 2px solid var(--bx-on-color);
+  transform: rotate(-45deg) scale(0);
+  transition: transform var(--bx-transition);
+}
+
+.bx-checkbox:checked {
+  border-color: var(--bx-accent);
+  background: var(--bx-accent);
+}
+
+.bx-checkbox:checked::after {
+  transform: rotate(-45deg) scale(1);
+}
+
+.bx-check-row .bx-checkbox {
+  margin-top: 1px;
+}

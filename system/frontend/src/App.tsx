@@ -7,7 +7,11 @@ function App() {
 
   switch (status) {
     case 'loading':
-      return <main>Loading…</main>
+      return (
+        <main className="app-center" aria-busy>
+          <span className="bx-spinner" aria-label="Loading" />
+        </main>
+      )
     case 'anonymous':
       return <LoginPage />
     case 'authenticated':

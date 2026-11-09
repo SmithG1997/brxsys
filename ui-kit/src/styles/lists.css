@@ -1,0 +1,206 @@
+/* List: rows separated by hairlines, e.g. versions, tokens, tunnels. */
+.bx-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bx-list-item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  min-width: 0;
+}
+
+.bx-list-item + .bx-list-item {
+  border-top: 1px solid var(--bx-line);
+}
+
+.bx-list-item:first-child {
+  padding-top: 0;
+}
+
+.bx-list-item:last-child {
+  padding-bottom: 0;
+}
+
+.bx-list-item-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.bx-list-item-title {
+  display: flex;
+  align-items: center;
+  gap: var(--bx-space-2);
+  color: var(--bx-text);
+  font-size: var(--bx-text-body);
+  font-weight: 600;
+}
+
+.bx-list-item-description {
+  overflow: hidden;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bx-list-item-meta {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-caption);
+  white-space: nowrap;
+}
+
+.bx-list-item-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--bx-space-2);
+  flex-shrink: 0;
+}
+
+.bx-list-item--muted .bx-list-item-title,
+.bx-list-item--muted .bx-list-item-description {
+  color: var(--bx-text-3);
+}
+
+/* Description list: label on the left, value on the right. */
+.bx-dl {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.bx-dl-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--bx-space-4);
+  padding: 13px 0;
+}
+
+.bx-dl-row + .bx-dl-row {
+  border-top: 1px solid var(--bx-line);
+}
+
+.bx-dl-row:first-child {
+  padding-top: 0;
+}
+
+.bx-dl-row:last-child {
+  padding-bottom: 0;
+}
+
+.bx-dl dt {
+  color: var(--bx-text-2);
+}
+
+.bx-dl dd {
+  margin: 0;
+  color: var(--bx-text);
+  font-weight: 500;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* Table */
+.bx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--bx-text-body);
+}
+
+.bx-table th {
+  padding: 0 12px 10px 0;
+  border-bottom: 1px solid var(--bx-line);
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.bx-table td {
+  padding: 10px 12px 10px 0;
+  color: var(--bx-text-2);
+}
+
+.bx-table tr + tr td {
+  border-top: 1px solid var(--bx-line);
+}
+
+.bx-table th:last-child,
+.bx-table td:last-child {
+  padding-right: 0;
+}
+
+.bx-table .bx-table-strong {
+  color: var(--bx-text);
+  font-weight: 600;
+}
+
+.bx-table .bx-table-end {
+  text-align: right;
+}
+
+/* Steps: a numbered or progress list. */
+.bx-steps {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bx-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 14px 0;
+}
+
+.bx-step + .bx-step {
+  border-top: 1px solid var(--bx-line);
+}
+
+.bx-step:first-child {
+  padding-top: 0;
+}
+
+.bx-step:last-child {
+  padding-bottom: 0;
+}
+
+.bx-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.bx-step-title {
+  font-weight: 600;
+}
+
+.bx-step-description {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-caption);
+}
+
+.bx-step--pending .bx-step-title,
+.bx-step--pending .bx-step-description {
+  color: var(--bx-text-3);
+}
+
+.bx-step-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}

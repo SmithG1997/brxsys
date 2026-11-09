@@ -1,31 +1,72 @@
-:root {
-  font-family: system-ui, sans-serif;
-  color-scheme: light dark;
-}
+/* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
 
-body {
-  margin: 0;
-}
-
-main {
-  max-width: 48rem;
-  margin: 0 auto;
-  padding: 2rem 1rem;
-}
-
-.error {
-  color: #d33;
+.app-center {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
 }
 
 .login {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
-  max-width: 20rem;
+  align-items: center;
+  min-height: 100vh;
+  padding: 120px 16px 32px;
 }
 
-.login label {
+.login-intro {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 28px;
+  text-align: center;
+}
+
+.login-intro .bx-brand-mark {
+  margin-bottom: 18px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 28px;
+}
+
+.login-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.login-card .bx-button {
+  margin-top: 12px;
+}
+
+.login-footer {
+  margin-top: auto;
+  padding-top: 48px;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+  padding-top: 16px;
+  padding-bottom: 16px;
+}
+
+.topbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  padding-top: 32px;
+  padding-bottom: 48px;
 }

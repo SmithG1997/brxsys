@@ -5,8 +5,9 @@ name: brxsys-system
 services:
   system:
     build:
-      context: .
-      dockerfile: .docker/Dockerfile
+      # Repo root, so the image can include the workspace's ui-kit.
+      context: ..
+      dockerfile: system/.docker/Dockerfile
       args:
         UID: ${UID:-1000}
         GID: ${GID:-1000}

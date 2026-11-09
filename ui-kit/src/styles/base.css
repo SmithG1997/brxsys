@@ -1,0 +1,130 @@
+/* Page defaults: every app that imports the kit gets the same background, type and focus ring. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bx-bg);
+  color: var(--bx-text);
+  font-family: var(--bx-font-sans);
+  font-size: var(--bx-text-body);
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--bx-accent-text);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--bx-font-mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+
+/* Lucide draws at stroke-width 2; the design uses a lighter line. */
+.lucide {
+  stroke-width: 1.75;
+  flex-shrink: 0;
+}
+
+/* Typography helpers */
+
+.bx-h1 {
+  font-size: var(--bx-text-h1);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+.bx-h2 {
+  font-size: var(--bx-text-h2);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.bx-h3 {
+  font-size: var(--bx-text-h3);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.bx-lead {
+  font-size: var(--bx-text-lead);
+  color: var(--bx-text-2);
+}
+
+.bx-lead strong {
+  color: var(--bx-text);
+  font-weight: 700;
+  margin-right: 0.5em;
+}
+
+.bx-small {
+  font-size: var(--bx-text-small);
+}
+
+.bx-caption {
+  font-size: var(--bx-text-caption);
+  color: var(--bx-text-3);
+}
+
+.bx-muted {
+  color: var(--bx-text-2);
+}
+
+.bx-faint {
+  color: var(--bx-text-3);
+}
+
+.bx-mono {
+  font-family: var(--bx-font-mono);
+}
+
+.bx-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}

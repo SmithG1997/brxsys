@@ -1,0 +1,118 @@
+/*
+ * Design tokens. Light is the default; dark applies with data-theme="dark" on <html>.
+ * Colour only carries status: blue = working, peach = your turn, green = healthy, rose = needs a look.
+ */
+
+:root {
+  color-scheme: light;
+
+  --bx-bg: #f6f2ec;
+  --bx-surface: #ffffff;
+  --bx-surface-2: #f3eee7;
+  --bx-surface-3: #ebe4da;
+  --bx-line: #e9e2d8;
+
+  --bx-text: #2b2631;
+  --bx-text-2: #6e6677;
+  --bx-text-3: #a59dac;
+
+  --bx-accent: #6c5ce7;
+  --bx-accent-soft: #efecfd;
+  /* Accent used as text or icon on top of --bx-accent-soft. */
+  --bx-accent-text: #5a4bd1;
+
+  --bx-blue: #3a7fc1;
+  --bx-blue-soft: #e7f0fa;
+  --bx-peach: #c9731f;
+  --bx-peach-soft: #fcefdf;
+  --bx-green: #3c9467;
+  --bx-green-soft: #e4f3ea;
+  --bx-rose: #c94d63;
+  --bx-rose-soft: #fbe7ea;
+
+  /* Text on solid accent / status fills (primary, danger and done buttons). */
+  --bx-on-color: #ffffff;
+
+  /* Dark "ink" panels: code blocks, toasts, the brand mark. */
+  --bx-ink: #2d2a4a;
+  --bx-ink-text: #f2eef6;
+  --bx-ink-muted: #b3a7ff;
+  --bx-ink-highlight: #f6e7b4;
+
+  /* Avatar tiles keep the same fill in both themes so white initials stay readable. */
+  --bx-tile-accent: #6c5ce7;
+  --bx-tile-blue: #3a7fc1;
+  --bx-tile-peach: #c9731f;
+  --bx-tile-green: #3c9467;
+  --bx-tile-rose: #c94d63;
+  --bx-tile-neutral: #7f778b;
+
+  --bx-shadow-color: 70 45 20;
+  --bx-shadow: 0 1px 2px rgb(var(--bx-shadow-color) / 0.05), 0 6px 20px rgb(var(--bx-shadow-color) / 0.06);
+  --bx-shadow-overlay: 0 12px 40px rgb(var(--bx-shadow-color) / 0.16);
+  --bx-backdrop: rgb(43 38 49 / 0.35);
+
+  --bx-font-sans: 'DM Sans Variable', 'DM Sans', system-ui, sans-serif;
+  --bx-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace;
+
+  --bx-text-h1: 30px;
+  --bx-text-h2: 18px;
+  --bx-text-h3: 16px;
+  --bx-text-lead: 15px;
+  --bx-text-body: 14px;
+  --bx-text-small: 13px;
+  --bx-text-caption: 12.5px;
+  --bx-text-tiny: 11.5px;
+
+  --bx-space-1: 4px;
+  --bx-space-2: 8px;
+  --bx-space-3: 12px;
+  --bx-space-4: 16px;
+  --bx-space-5: 22px;
+  --bx-space-6: 28px;
+
+  --bx-radius-card: 18px;
+  --bx-radius-control: 12px;
+  --bx-radius-pill: 999px;
+
+  --bx-control-height: 42px;
+  --bx-button-height: 38px;
+  --bx-button-height-sm: 32px;
+
+  --bx-transition: 120ms ease;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bx-bg: #17151c;
+  --bx-surface: #211e27;
+  --bx-surface-2: #29252f;
+  --bx-surface-3: #332e3a;
+  --bx-line: #353040;
+
+  --bx-text: #f2eef6;
+  --bx-text-2: #b5adc0;
+  --bx-text-3: #7f778b;
+
+  --bx-accent: #a294ff;
+  --bx-accent-soft: #2d2848;
+  --bx-accent-text: #bdb3ff;
+
+  --bx-blue: #7db3e8;
+  --bx-blue-soft: #1e2b3a;
+  --bx-peach: #f0a65e;
+  --bx-peach-soft: #3a2a1a;
+  --bx-green: #6fc597;
+  --bx-green-soft: #1b3226;
+  --bx-rose: #f08597;
+  --bx-rose-soft: #3a1f26;
+
+  --bx-on-color: #15131a;
+
+  --bx-ink: #0f0d16;
+
+  --bx-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
+  --bx-shadow-overlay: 0 12px 40px rgb(0 0 0 / 0.5);
+  --bx-backdrop: rgb(8 7 12 / 0.6);
+}

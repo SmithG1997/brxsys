@@ -1,0 +1,197 @@
+/* Page frame */
+
+.bx-container {
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.bx-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--bx-space-4);
+  flex-wrap: wrap;
+}
+
+.bx-page-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bx-space-2);
+  min-width: 0;
+}
+
+.bx-page-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bx-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-body);
+}
+
+.bx-breadcrumbs li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bx-breadcrumbs a {
+  color: inherit;
+}
+
+.bx-breadcrumbs .lucide {
+  width: 14px;
+  height: 14px;
+  color: var(--bx-text-3);
+}
+
+.bx-breadcrumbs [aria-current] {
+  color: var(--bx-text);
+  font-weight: 600;
+}
+
+.bx-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bx-stack-gap, var(--bx-space-4));
+}
+
+.bx-row {
+  display: flex;
+  align-items: center;
+  gap: var(--bx-stack-gap, var(--bx-space-3));
+}
+
+/* Card */
+
+.bx-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bx-space-4);
+  min-width: 0;
+  padding: var(--bx-space-5);
+  border-radius: var(--bx-radius-card);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+}
+
+/* Less important group: sits on the page without a shadow. */
+.bx-card--flat {
+  background: var(--bx-surface-2);
+  box-shadow: none;
+}
+
+/* Placeholder or call to action: outlined, no fill. */
+.bx-card--dashed {
+  background: transparent;
+  box-shadow: none;
+  border: 1.5px solid var(--bx-surface-3);
+}
+
+.bx-card--interactive {
+  cursor: pointer;
+  transition: box-shadow var(--bx-transition);
+}
+
+.bx-card--interactive:hover {
+  box-shadow: var(--bx-shadow-overlay);
+}
+
+.bx-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--bx-space-3);
+}
+
+.bx-card-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bx-card-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--bx-text-h3);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.bx-card-description {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.bx-card-title .bx-card-description {
+  font-weight: 400;
+  color: var(--bx-text-3);
+}
+
+/* Inset: a recessed box inside a card, e.g. an uploaded file or a choice in a modal. */
+.bx-inset {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--bx-surface-2);
+}
+
+/* Stat */
+
+.bx-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bx-stat-label {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}
+
+.bx-stat-value {
+  color: var(--bx-tone, var(--bx-text));
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.bx-stat-detail {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-caption);
+}
+
+/* Meter */
+
+.bx-meter {
+  position: relative;
+  height: 7px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--bx-surface-3);
+}
+
+.bx-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--bx-tone, var(--bx-accent));
+  transition: width 300ms ease;
+}
+
+.bx-meter.bx-tone-accent .bx-meter-fill {
+  background: var(--bx-accent);
+}

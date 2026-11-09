@@ -1,0 +1,215 @@
+.bx-button {
+  --bx-button-bg: var(--bx-surface);
+  --bx-button-fg: var(--bx-text);
+  --bx-button-shadow: var(--bx-shadow);
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--bx-space-2);
+  height: var(--bx-button-height);
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-button-bg);
+  color: var(--bx-button-fg);
+  box-shadow: var(--bx-button-shadow);
+  font-size: var(--bx-text-body);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--bx-transition),
+    opacity var(--bx-transition);
+}
+
+.bx-button:hover {
+  text-decoration: none;
+  background: color-mix(in srgb, var(--bx-button-bg) 92%, var(--bx-text));
+}
+
+.bx-button:active {
+  background: color-mix(in srgb, var(--bx-button-bg) 85%, var(--bx-text));
+}
+
+.bx-button .lucide {
+  width: 15px;
+  height: 15px;
+}
+
+.bx-button--sm {
+  height: var(--bx-button-height-sm);
+  padding: 0 14px;
+  gap: 6px;
+  font-size: var(--bx-text-small);
+}
+
+.bx-button--sm .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.bx-button--block {
+  display: flex;
+  width: 100%;
+}
+
+.bx-button--primary {
+  --bx-button-bg: var(--bx-accent);
+  --bx-button-fg: var(--bx-on-color);
+}
+
+.bx-button--soft {
+  --bx-button-bg: var(--bx-accent-soft);
+  --bx-button-fg: var(--bx-accent-text);
+  --bx-button-shadow: none;
+}
+
+.bx-button--ghost {
+  --bx-button-bg: transparent;
+  --bx-button-fg: var(--bx-text-2);
+  --bx-button-shadow: none;
+}
+
+.bx-button--ghost:hover {
+  background: var(--bx-surface-2);
+  color: var(--bx-text);
+}
+
+.bx-button--soft-danger {
+  --bx-button-bg: var(--bx-rose-soft);
+  --bx-button-fg: var(--bx-rose);
+  --bx-button-shadow: none;
+}
+
+.bx-button--danger {
+  --bx-button-bg: var(--bx-rose);
+  --bx-button-fg: var(--bx-on-color);
+}
+
+.bx-button--success {
+  --bx-button-bg: var(--bx-green);
+  --bx-button-fg: var(--bx-on-color);
+}
+
+.bx-button:disabled,
+.bx-button[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: var(--bx-button-bg);
+}
+
+/* Text-only action inside a row, e.g. "Replace" or "All versions". */
+.bx-link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--bx-accent-text);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.bx-link-button:hover {
+  text-decoration: underline;
+}
+
+.bx-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--bx-button-height);
+  height: var(--bx-button-height);
+  padding: 0;
+  border: 0;
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  color: var(--bx-text-2);
+  box-shadow: var(--bx-shadow);
+  cursor: pointer;
+  transition:
+    background-color var(--bx-transition),
+    color var(--bx-transition);
+}
+
+.bx-icon-button:hover {
+  color: var(--bx-text);
+  background: color-mix(in srgb, var(--bx-surface) 92%, var(--bx-text));
+}
+
+.bx-icon-button .lucide {
+  width: 16px;
+  height: 16px;
+}
+
+.bx-icon-button--sm {
+  width: var(--bx-button-height-sm);
+  height: var(--bx-button-height-sm);
+}
+
+.bx-icon-button--sm .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.bx-icon-button--ghost {
+  background: transparent;
+  box-shadow: none;
+}
+
+.bx-icon-button--ghost:hover {
+  background: var(--bx-surface-2);
+}
+
+.bx-icon-button--danger {
+  color: var(--bx-rose);
+}
+
+.bx-icon-button--danger:hover {
+  color: var(--bx-rose);
+  background: var(--bx-rose-soft);
+}
+
+.bx-icon-button--primary {
+  background: var(--bx-accent);
+  color: var(--bx-on-color);
+}
+
+.bx-icon-button--primary:hover {
+  color: var(--bx-on-color);
+  background: color-mix(in srgb, var(--bx-accent) 90%, var(--bx-text));
+}
+
+.bx-icon-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.bx-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: bx-spin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes bx-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bx-spinner {
+    animation-duration: 2s;
+  }
+}

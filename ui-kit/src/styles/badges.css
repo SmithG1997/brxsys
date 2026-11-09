@@ -1,0 +1,251 @@
+/* Tone classes set the pair of colours that pills, icon circles and banners draw with. */
+.bx-tone-neutral {
+  --bx-tone: var(--bx-text-2);
+  --bx-tone-soft: var(--bx-surface-2);
+}
+.bx-tone-accent {
+  --bx-tone: var(--bx-accent-text);
+  --bx-tone-soft: var(--bx-accent-soft);
+}
+.bx-tone-blue {
+  --bx-tone: var(--bx-blue);
+  --bx-tone-soft: var(--bx-blue-soft);
+}
+.bx-tone-peach {
+  --bx-tone: var(--bx-peach);
+  --bx-tone-soft: var(--bx-peach-soft);
+}
+.bx-tone-green {
+  --bx-tone: var(--bx-green);
+  --bx-tone-soft: var(--bx-green-soft);
+}
+.bx-tone-rose {
+  --bx-tone: var(--bx-rose);
+  --bx-tone-soft: var(--bx-rose-soft);
+}
+
+/* Pill: a status label. */
+.bx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-tone-soft);
+  color: var(--bx-tone);
+  font-size: var(--bx-text-caption);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.bx-pill--dot::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* Chip: a selectable filter or tab. */
+.bx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--bx-space-2);
+}
+
+.bx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  color: var(--bx-text-2);
+  box-shadow: var(--bx-shadow);
+  font-size: var(--bx-text-small);
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--bx-transition),
+    color var(--bx-transition);
+}
+
+.bx-chip:hover {
+  color: var(--bx-text);
+  text-decoration: none;
+}
+
+.bx-chip .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.bx-chip--md {
+  height: 38px;
+  padding: 0 16px 0 12px;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.bx-chip--md .lucide {
+  width: 15px;
+  height: 15px;
+}
+
+.bx-chip[aria-selected='true'],
+.bx-chip[aria-pressed='true'],
+.bx-chip[aria-current]:not([aria-current='false']) {
+  background: var(--bx-accent-soft);
+  color: var(--bx-accent-text);
+  box-shadow: none;
+}
+
+.bx-chip:disabled,
+.bx-chip[aria-disabled='true'] {
+  color: var(--bx-text-3);
+  cursor: not-allowed;
+}
+
+.bx-chip-count {
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Nav: the top-level page switcher in a top bar. */
+.bx-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--bx-space-1);
+}
+
+.bx-nav-item {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--bx-radius-pill);
+  background: transparent;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-body);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.bx-nav-item:hover {
+  color: var(--bx-text);
+  text-decoration: none;
+}
+
+.bx-nav-item[aria-current]:not([aria-current='false']) {
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow);
+}
+
+/* Avatar: an initial on a coloured tile. */
+.bx-avatar {
+  --bx-avatar-size: 40px;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--bx-avatar-size);
+  height: var(--bx-avatar-size);
+  border-radius: calc(var(--bx-avatar-size) * 0.28);
+  background: var(--bx-tile-accent);
+  color: #ffffff;
+  font-size: calc(var(--bx-avatar-size) * 0.4);
+  font-weight: 700;
+  line-height: 1;
+  text-transform: uppercase;
+  user-select: none;
+}
+
+.bx-avatar--circle {
+  border-radius: 50%;
+}
+
+.bx-avatar.bx-tone-accent {
+  background: var(--bx-tile-accent);
+}
+.bx-avatar.bx-tone-blue {
+  background: var(--bx-tile-blue);
+}
+.bx-avatar.bx-tone-peach {
+  background: var(--bx-tile-peach);
+}
+.bx-avatar.bx-tone-green {
+  background: var(--bx-tile-green);
+}
+.bx-avatar.bx-tone-rose {
+  background: var(--bx-tile-rose);
+}
+.bx-avatar.bx-tone-neutral {
+  background: var(--bx-tile-neutral);
+}
+
+/* Icon circle: a small status glyph on a soft round background. */
+.bx-icon-circle {
+  --bx-icon-circle-size: 28px;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--bx-icon-circle-size);
+  height: var(--bx-icon-circle-size);
+  border-radius: 50%;
+  background: var(--bx-tone-soft);
+  color: var(--bx-tone);
+  font-size: var(--bx-text-small);
+  font-weight: 700;
+}
+
+.bx-icon-circle .lucide {
+  width: calc(var(--bx-icon-circle-size) * 0.48);
+  height: calc(var(--bx-icon-circle-size) * 0.48);
+}
+
+/* Brand mark: the sparkle tile in the top bar and on the login page. */
+.bx-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--bx-text);
+  font-size: var(--bx-text-h3);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.bx-brand:hover {
+  text-decoration: none;
+}
+
+.bx-brand-mark {
+  --bx-brand-size: 30px;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--bx-brand-size);
+  height: var(--bx-brand-size);
+  border-radius: calc(var(--bx-brand-size) * 0.33);
+  background: var(--bx-ink);
+  color: var(--bx-ink-highlight);
+}
+
+.bx-brand-mark .lucide {
+  width: calc(var(--bx-brand-size) * 0.45);
+  height: calc(var(--bx-brand-size) * 0.45);
+  fill: currentColor;
+}

@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { Banner, BrandMark, Button, Card, Field, Input } from '@brxsys/ui-kit'
 import { useAuth } from '../auth/AuthContext'
 
 export function LoginPage() {
@@ -21,36 +22,41 @@ export function LoginPage() {
   }
 
   return (
-    <main>
-      <h1>Sign in</h1>
-      <form className="login" onSubmit={onSubmit}>
-        <label>
-          Username
-          <input
-            name="username"
-            autoComplete="username"
-            required
-            autoFocus
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-          />
-        </label>
-        <label>
-          Password
-          <input
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-        </label>
-        {error && <p className="error">{error}</p>}
-        <button type="submit" disabled={pending}>
-          {pending ? 'Signing in…' : 'Sign in'}
-        </button>
-      </form>
+    <main className="login">
+      <div className="login-intro">
+        <BrandMark size={48} />
+        <h1 className="bx-h1">Welcome back</h1>
+        <p className="bx-lead">Sign in to your brxsys system.</p>
+      </div>
+      <Card className="login-card">
+        <form onSubmit={onSubmit}>
+          <Field label="Username">
+            <Input
+              name="username"
+              autoComplete="username"
+              required
+              autoFocus
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+          </Field>
+          <Field label="Password">
+            <Input
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          {error && <Banner title="Couldn't sign in">{error}</Banner>}
+          <Button type="submit" variant="primary" block loading={pending}>
+            {pending ? 'Signing in…' : 'Sign in'}
+          </Button>
+        </form>
+      </Card>
+      <p className="login-footer bx-caption">brxsys system</p>
     </main>
   )
 }

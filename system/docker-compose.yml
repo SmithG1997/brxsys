@@ -1,4 +1,5 @@
 # Development: sources are bind-mounted, backend and frontend hot-reload.
+# The whole repo is mounted so the frontend can use the workspace's @brxsys/ui-kit; kit edits hot-reload too.
 # Open http://localhost:8080
 name: brxsys-system
 
@@ -26,13 +27,19 @@ services:
       start_interval: 5s
     volumes:
       - ./data:/data
-      - ./backend:/app/backend
-      - ./frontend:/app/frontend
-      - frontend-node-modules:/app/frontend/node_modules
+      - ..:/app
+      # pnpm workspace installs live in volumes, so they don't mix with node_modules on the host.
+      - node-modules:/app/node_modules
+      - ui-kit-node-modules:/app/ui-kit/node_modules
+      - frontend-node-modules:/app/system/frontend/node_modules
+      - pnpm-store:/home/dev/.local/share/pnpm
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/home/dev/target
 
 volumes:
+  node-modules:
+  ui-kit-node-modules:
   frontend-node-modules:
+  pnpm-store:
   cargo-registry:
   cargo-target:
