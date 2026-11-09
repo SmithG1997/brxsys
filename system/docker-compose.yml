@@ -27,6 +27,8 @@ services:
       start_interval: 5s
     volumes:
       - ./data:/data
+      # Runs the package containers. The entrypoint joins the socket's group, whatever its gid on this host.
+      - /var/run/docker.sock:/var/run/docker.sock
       - ..:/app
       # pnpm workspace installs live in volumes, so they don't mix with node_modules on the host.
       - node-modules:/app/node_modules

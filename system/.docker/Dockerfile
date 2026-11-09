@@ -29,14 +29,16 @@ FROM alpine:3
 # UID/GID match the host user so the bind-mounted ./data stays writable and host-owned.
 ARG UID=1000
 ARG GID=1000
-RUN addgroup -g "${GID}" app \
+RUN apk add --no-cache setpriv \
+ && addgroup -g "${GID}" app \
  && adduser -D -H -u "${UID}" -G app app \
  && mkdir /data \
  && chown app:app /data
 COPY --from=backend /brxsys-system /usr/local/bin/brxsys-system
+COPY --chmod=755 system/.docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=frontend /src/system/frontend/dist /srv/www
 ENV LISTEN_ADDR=0.0.0.0:8080 \
     STATIC_DIR=/srv/www
-USER app
+# No USER: the entrypoint starts as root to join the Docker socket's group, then drops to app.
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/brxsys-system"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

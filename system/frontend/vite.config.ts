@@ -14,6 +14,8 @@ export default defineConfig({
     host: '0.0.0.0',
     port: Number(process.env.FRONTEND_PORT ?? 5173),
     strictPort: true,
+    // Packages call the system by its alias on the package network (docker.rs SYSTEM_ALIAS).
+    allowedHosts: ['brxsys-system'],
     proxy: {
       '/api': backendUrl,
     },

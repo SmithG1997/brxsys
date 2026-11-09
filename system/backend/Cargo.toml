@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 argon2 = "0.6.0"
 axum = "0.8.9"
+bollard = "0.21.1"
 getrandom = "0.4.3"
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
 sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite", "derive"] }

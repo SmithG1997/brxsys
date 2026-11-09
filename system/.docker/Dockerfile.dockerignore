@@ -6,6 +6,7 @@
 !ui-kit
 !system/backend
 !system/frontend
+!system/.docker/entrypoint.sh
 
 **/node_modules
 **/dist

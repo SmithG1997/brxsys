@@ -1,5 +1,6 @@
 mod auth;
 mod db;
+mod docker;
 mod error;
 mod settings;
 mod users;
@@ -27,6 +28,8 @@ struct Health {
 struct AppState {
     db: SqlitePool,
     jwt: Arc<auth::Jwt>,
+    #[expect(dead_code, reason = "used by the package manager, not written yet")]
+    docker: docker::Docker,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
@@ -120,6 +123,9 @@ async fn main() {
             .await
             .expect("failed to load JWT secret"),
     );
+    let docker = docker::Docker::init(&db)
+        .await
+        .expect("failed to set up Docker (is /var/run/docker.sock mounted?)");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -132,6 +138,7 @@ async fn main() {
             AppState {
                 db: db.clone(),
                 jwt,
+                docker,
             },
             static_dir,
         ),

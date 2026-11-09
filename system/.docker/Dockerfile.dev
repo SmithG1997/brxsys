@@ -36,7 +36,7 @@ ENV CARGO_TARGET_DIR=/home/dev/target \
     BACKEND_URL=http://127.0.0.1:3000 \
     FRONTEND_PORT=8080
 
-USER dev
+# No USER: the entrypoint starts as root to join the Docker socket's group, then drops to dev.
 WORKDIR /app
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/dev-entrypoint.sh"]

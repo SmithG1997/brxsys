@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The Docker socket's gid differs per host, so join its group here and drop root, instead of a fixed group_add.
+if [[ "$(id -u)" == 0 ]]; then
+    groups=dev
+    [[ -S /var/run/docker.sock ]] && groups+=",$(stat -c %g /var/run/docker.sock)"
+    exec setpriv --reuid=dev --regid=dev --groups="${groups}" env HOME=/home/dev USER=dev "$0" "$@"
+fi
+
 cleanup() {
     trap - EXIT TERM INT
     kill 0 2>/dev/null || true
