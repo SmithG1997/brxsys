@@ -65,6 +65,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .nest("/auth", auth::router())
         .nest("/packages", packages::router())
+        .nest("/tokens", auth::api_tokens::router())
         .with_state(state.clone());
     let router = Router::new()
         .nest("/api", api)

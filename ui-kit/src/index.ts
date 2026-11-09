@@ -1,6 +1,6 @@
 export { cx } from './cx'
 export { copyText } from './clipboard'
-export { formatBytes } from './format'
+export { formatBytes, formatTimeAgo } from './format'
 export { getTheme, setTheme, useTheme, type Theme } from './theme'
 export type { Tone } from './tone'
 

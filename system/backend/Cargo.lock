@@ -217,6 +217,7 @@ dependencies = [
  "sea-query-sqlx",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "tokio",

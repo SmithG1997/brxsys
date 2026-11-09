@@ -1,3 +1,4 @@
+pub mod api_tokens;
 mod jwt;
 mod password;
 
@@ -35,8 +36,9 @@ pub fn router() -> Router<AppState> {
         .route("/me", get(me))
 }
 
-/// The caller of a request carrying a valid `Authorization: Bearer <jwt>` header.
-/// Add it as a handler argument to require authentication.
+/// The caller of a request carrying a valid `Authorization: Bearer <token>` header, where the
+/// token is a user JWT or a personal API token. Add it as a handler argument to require
+/// authentication.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub id: i64,
@@ -54,6 +56,11 @@ impl FromRequestParts<AppState> for AuthUser {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
+        if token.starts_with(api_tokens::PREFIX) {
+            return api_tokens::authenticate(&state.db, token)
+                .await?
+                .ok_or(ApiError::Unauthorized);
+        }
         let claims = state.jwt.verify(token).ok_or(ApiError::Unauthorized)?;
         let id = claims.sub.parse().map_err(|_| ApiError::Unauthorized)?;
         Ok(Self {
