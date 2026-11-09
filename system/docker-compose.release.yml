@@ -1,0 +1,22 @@
+# Release: builds the optimized image and runs it with the same config as dev.
+# Usage: docker compose -f docker-compose.release.yml up --build
+name: brxsys-system
+
+services:
+  system:
+    build:
+      context: .
+      dockerfile: .docker/Dockerfile
+    image: brxsys/system:latest
+    init: true
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 2s
