@@ -1,91 +1,87 @@
 //! Docker access: the package network and the system's own container.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use bollard::{
     errors::Error as BollardError,
-    models::{EndpointSettings, NetworkConnectRequest, NetworkCreateRequest},
+    models::{
+        ContainerInspectResponse, EndpointSettings, NetworkConnectRequest, NetworkCreateRequest,
+    },
+    query_parameters::ListNetworksOptions,
 };
-use sqlx::SqlitePool;
 
-use crate::settings;
-
-/// Settings key holding the package network's name.
-const NETWORK_SETTING: &str = "docker_network";
-/// Label marking Docker objects created by the system.
-const MANAGED_LABEL: &str = "brxsys.managed";
+/// Label holding the id of the system that created a Docker object.
+pub const SYSTEM_LABEL: &str = "brxsys.system";
 /// Packages reach the system on the package network by this name.
 pub const SYSTEM_ALIAS: &str = "brxsys-system";
-
-#[derive(Debug)]
-pub enum Error {
-    Docker(BollardError),
-    Db(sqlx::Error),
-    InvalidSetting(&'static str),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Docker(err) => write!(f, "docker: {err}"),
-            Self::Db(err) => write!(f, "database: {err}"),
-            Self::InvalidSetting(key) => write!(f, "setting {key} is not valid UTF-8"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<BollardError> for Error {
-    fn from(err: BollardError) -> Self {
-        Self::Docker(err)
-    }
-}
-
-impl From<sqlx::Error> for Error {
-    fn from(err: sqlx::Error) -> Self {
-        Self::Db(err)
-    }
-}
 
 #[derive(Clone)]
 pub struct Docker {
     client: bollard::Docker,
+    system_id: String,
     network: String,
-    container_id: Option<String>,
+    network_id: String,
+    host_data_dir: Option<PathBuf>,
 }
 
 impl Docker {
     /// Connects to the Docker daemon, makes sure the package network exists and joins it.
-    pub async fn init(db: &SqlitePool) -> Result<Self, Error> {
+    /// `data_dir` is the system's data dir; its host path is looked up for mounting package data.
+    pub async fn init(data_dir: &Path, system_id: String) -> Result<Self, BollardError> {
         let client = bollard::Docker::connect_with_local_defaults()?;
         client.ping().await?;
 
-        let network = network_name(db).await?;
-        ensure_network(&client, &network).await?;
+        let (network, network_id) = ensure_network(&client, &system_id).await?;
 
-        let container_id = own_container_id().await;
-        match &container_id {
-            Some(id) => join_network(&client, &network, id).await?,
+        let container = match own_container_id().await {
+            Some(id) => Some(client.inspect_container(&id, None).await?),
+            None => {
+                tracing::warn!(
+                    %network,
+                    "not running in a Docker container; packages won't be able to reach the system"
+                );
+                None
+            }
+        };
+        if let Some(container) = &container {
+            join_network(&client, &network_id, container).await?;
+        }
+
+        let host_data_dir = std::env::var_os("HOST_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                container
+                    .as_ref()
+                    .and_then(|container| mount_source(container, data_dir))
+            });
+        match &host_data_dir {
+            Some(dir) => tracing::info!(%network, host_data_dir = %dir.display(), "docker ready"),
             None => tracing::warn!(
                 %network,
-                "not running in a Docker container; packages won't be able to reach the system"
+                data_dir = %data_dir.display(),
+                "data dir is not a bind mount and HOST_DATA_DIR is not set; packages can't be installed"
             ),
         }
-        tracing::info!(%network, container = ?container_id, "docker ready");
 
         Ok(Self {
             client,
+            system_id,
             network,
-            container_id,
+            network_id,
+            host_data_dir,
         })
     }
-}
 
-#[expect(dead_code, reason = "used by the package manager, not written yet")]
-impl Docker {
     pub fn client(&self) -> &bollard::Docker {
         &self.client
+    }
+
+    /// Value of the `brxsys.system` label on the Docker objects this system owns.
+    pub fn system_id(&self) -> &str {
+        &self.system_id
     }
 
     /// The network package containers are attached to.
@@ -93,79 +89,107 @@ impl Docker {
         &self.network
     }
 
-    /// The system's own container, when it runs in one.
-    pub fn container_id(&self) -> Option<&str> {
-        self.container_id.as_deref()
+    /// The network's id. Attachments are checked by id: a network removed and recreated under the
+    /// same name gets a new one.
+    pub fn network_id(&self) -> &str {
+        &self.network_id
+    }
+
+    /// The host path of the system's data dir, for bind-mounting package data dirs into their containers.
+    pub fn host_data_dir(&self) -> Option<&Path> {
+        self.host_data_dir.as_deref()
     }
 }
 
-/// The stored network name. The first start picks a random one, so several systems can share a host.
-async fn network_name(db: &SqlitePool) -> Result<String, Error> {
-    let name = settings::get_or_init(db, NETWORK_SETTING, || {
-        let mut suffix = [0u8; 4];
-        getrandom::fill(&mut suffix).expect("failed to read OS randomness");
-        let hex: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("brxsys-{hex}").into_bytes()
-    })
-    .await?;
-    String::from_utf8(name).map_err(|_| Error::InvalidSetting(NETWORK_SETTING))
+/// The host path mounted at `destination` in the container.
+fn mount_source(container: &ContainerInspectResponse, destination: &Path) -> Option<PathBuf> {
+    container
+        .mounts
+        .as_ref()?
+        .iter()
+        .find(|mount| mount.destination.as_deref().map(Path::new) == Some(destination))?
+        .source
+        .as_ref()
+        .map(PathBuf::from)
 }
 
-fn status_code(err: &BollardError) -> Option<u16> {
+/// The HTTP status of a Docker API error, if the daemon answered with one.
+pub fn status_code(err: &BollardError) -> Option<u16> {
     match err {
         BollardError::DockerResponseServerError { status_code, .. } => Some(*status_code),
         _ => None,
     }
 }
 
-/// Creates the network unless it exists. It may have been removed by hand, so this runs on every start.
-async fn ensure_network(client: &bollard::Docker, name: &str) -> Result<(), Error> {
-    match client.inspect_network(name, None).await {
-        Ok(_) => return Ok(()),
-        Err(err) if status_code(&err) == Some(404) => {}
-        Err(err) => return Err(err.into()),
+/// Finds the system's network by its `brxsys.system` label, or creates it, and returns its name and
+/// id. Nothing about it is stored: the label is what identifies it, the name only matters when
+/// creating it. It may have been removed by hand, so this runs on every start.
+async fn ensure_network(
+    client: &bollard::Docker,
+    system_id: &str,
+) -> Result<(String, String), BollardError> {
+    let mut networks = client
+        .list_networks(Some(ListNetworksOptions {
+            filters: Some(HashMap::from([(
+                "label".into(),
+                vec![format!("{SYSTEM_LABEL}={system_id}")],
+            )])),
+        }))
+        .await?;
+    if networks.len() > 1 {
+        tracing::warn!(
+            count = networks.len(),
+            "several networks carry this system's label, using the oldest"
+        );
+    }
+    networks.sort_by_key(|network| network.created.clone().map(|created| created.to_string()));
+    if let Some(network) = networks.into_iter().next() {
+        return Ok((
+            network.name.unwrap_or_default(),
+            network.id.unwrap_or_default(),
+        ));
     }
 
+    let name = format!("brxsys-{}", &system_id[..8.min(system_id.len())]);
     let request = NetworkCreateRequest {
-        name: name.to_owned(),
+        name: name.clone(),
         driver: Some("bridge".into()),
-        labels: Some(HashMap::from([(MANAGED_LABEL.into(), "true".into())])),
+        labels: Some(HashMap::from([(SYSTEM_LABEL.into(), system_id.into())])),
         ..Default::default()
     };
-    match client.create_network(request).await {
-        Ok(_) => {
-            tracing::info!(network = name, "created docker network");
-            Ok(())
-        }
-        // Someone else created it between the inspect and the create.
-        Err(err) if status_code(&err) == Some(409) => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    let response = client.create_network(request).await?;
+    tracing::info!(network = name, "created docker network");
+    Ok((name, response.id))
 }
 
+/// Connects the system's container to the network unless it is already attached to it (by id).
 async fn join_network(
     client: &bollard::Docker,
-    network: &str,
-    container_id: &str,
-) -> Result<(), Error> {
-    let container = client.inspect_container(container_id, None).await?;
+    network_id: &str,
+    container: &ContainerInspectResponse,
+) -> Result<(), BollardError> {
     let joined = container
         .network_settings
-        .and_then(|settings| settings.networks)
-        .is_some_and(|networks| networks.contains_key(network));
+        .as_ref()
+        .and_then(|settings| settings.networks.as_ref())
+        .is_some_and(|networks| {
+            networks
+                .values()
+                .any(|endpoint| endpoint.network_id.as_deref() == Some(network_id))
+        });
     if joined {
         return Ok(());
     }
 
     let request = NetworkConnectRequest {
-        container: container_id.to_owned(),
+        container: container.id.clone().unwrap_or_default(),
         endpoint_config: Some(EndpointSettings {
             aliases: Some(vec![SYSTEM_ALIAS.into()]),
             ..Default::default()
         }),
     };
-    client.connect_network(network, request).await?;
-    tracing::info!(network, "joined docker network");
+    client.connect_network(network_id, request).await?;
+    tracing::info!(network_id, "joined docker network");
     Ok(())
 }
 

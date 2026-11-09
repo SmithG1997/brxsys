@@ -1,0 +1,356 @@
+//! Package management: installing `.brx` files, listing and removing packages.
+
+mod archive;
+mod manifest;
+mod repo;
+mod runtime;
+
+use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::get,
+};
+use serde::Serialize;
+use sqlx::SqlitePool;
+use tempfile::NamedTempFile;
+use tokio::{io::AsyncWriteExt, sync::Mutex};
+
+use self::{manifest::Manifest, repo::PackageRow};
+use crate::{AppState, auth::AuthUser, docker::Docker, error::ApiError};
+
+pub struct Manager {
+    db: SqlitePool,
+    docker: Docker,
+    data_dir: PathBuf,
+    /// Serializes installs, upgrades and deletes, so they never race on a container or image tag.
+    lock: Mutex<()>,
+}
+
+/// A package as the API returns it.
+#[derive(Serialize)]
+pub struct PackageView {
+    name: String,
+    version: String,
+    port: u16,
+    data_dir: String,
+    /// Granted permissions.
+    permissions: Vec<String>,
+    icon_url: String,
+    /// The container's state (`running`, `exited`, `restarting`, ...), or `missing`.
+    status: String,
+    installed_at: String,
+    updated_at: String,
+}
+
+impl Manager {
+    pub async fn new(db: SqlitePool, docker: Docker, data_dir: PathBuf) -> io::Result<Self> {
+        // Uploads land here; whatever is left over is from installs interrupted by a restart.
+        let tmp = data_dir.join("tmp");
+        match tokio::fs::remove_dir_all(&tmp).await {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        tokio::fs::create_dir_all(&tmp).await?;
+        Ok(Self {
+            db,
+            docker,
+            data_dir,
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// Makes sure every installed package has a running container, e.g. after one was removed by
+    /// hand. Failures are logged per package, so one broken package doesn't block the others.
+    pub async fn reconcile(&self) {
+        let _guard = self.lock.lock().await;
+        let rows = match repo::list(&self.db).await {
+            Ok(rows) => rows,
+            Err(err) => return tracing::error!(%err, "failed to list packages"),
+        };
+        for row in rows {
+            let result = async {
+                let (manifest, permissions) = parse_row(&row)?;
+                self.ensure_data_dir(&manifest.name).await?;
+                runtime::ensure_running(&self.docker, &manifest, &permissions).await
+            }
+            .await;
+            if let Err(err) = result {
+                tracing::error!(?err, package = row.name, "failed to start package");
+            }
+        }
+    }
+
+    fn upload_file(&self) -> io::Result<NamedTempFile> {
+        tempfile::Builder::new()
+            .prefix("upload-")
+            .suffix(".brx")
+            .tempfile_in(self.data_dir.join("tmp"))
+    }
+
+    /// Created here rather than by Docker, which would create it owned by root.
+    async fn ensure_data_dir(&self, package: &str) -> io::Result<()> {
+        tokio::fs::create_dir_all(self.data_dir.join("pkg").join(package)).await
+    }
+
+    async fn list(&self) -> Result<Vec<PackageView>, ApiError> {
+        let states = runtime::container_states(&self.docker).await?;
+        repo::list(&self.db)
+            .await?
+            .into_iter()
+            .map(|row| view(row, &states))
+            .collect()
+    }
+
+    async fn get(&self, name: &str) -> Result<PackageView, ApiError> {
+        let row = repo::find(&self.db, name)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        view(row, &runtime::container_states(&self.docker).await?)
+    }
+
+    /// Installs the uploaded package, or upgrades it when a package with its name exists.
+    /// Every permission the manifest requests must be in `grants`.
+    /// Returns the package and whether it was newly installed.
+    async fn install(
+        &self,
+        upload: NamedTempFile,
+        grants: Vec<String>,
+    ) -> Result<(PackageView, bool), ApiError> {
+        let path = upload.path().to_owned();
+        let package = tokio::task::spawn_blocking(move || archive::read(&path))
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(ApiError::BadRequest)?;
+        let manifest = &package.manifest;
+        let name = manifest.name.as_str();
+
+        let mut permissions = manifest.permissions.clone();
+        permissions.sort();
+        permissions.dedup();
+        let missing: Vec<String> = permissions
+            .iter()
+            .filter(|permission| !grants.contains(permission))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(ApiError::PermissionsRequired(missing));
+        }
+
+        let _guard = self.lock.lock().await;
+        let previous = repo::find(&self.db, name).await?;
+
+        let image_id = runtime::load_image(
+            &self.docker,
+            name,
+            archive::image_stream(upload.path().to_owned()),
+        )
+        .await?;
+        drop(upload);
+
+        self.ensure_data_dir(name).await?;
+        if let Err(err) = runtime::create_container(&self.docker, manifest, &permissions).await {
+            self.roll_back(name, &image_id, previous.as_ref()).await;
+            return Err(err);
+        }
+
+        repo::upsert(
+            &self.db,
+            repo::NewPackage {
+                name,
+                version: &manifest.version,
+                manifest: &package.manifest_json,
+                permissions: &serde_json::to_string(&permissions).map_err(ApiError::internal)?,
+                image_id: &image_id,
+                icon: &package.icon,
+                icon_type: package.icon_type,
+            },
+        )
+        .await?;
+
+        // The old image lost its tag to the new one; delete it unless something else tags it.
+        if let Some(previous) = &previous
+            && previous.image_id != image_id
+        {
+            runtime::remove_if_untagged(&self.docker, &previous.image_id).await;
+        }
+
+        match &previous {
+            Some(previous) => tracing::info!(
+                package = name,
+                from = previous.version,
+                to = manifest.version,
+                "upgraded package"
+            ),
+            None => tracing::info!(
+                package = name,
+                version = manifest.version,
+                "installed package"
+            ),
+        }
+        Ok((self.get(name).await?, previous.is_none()))
+    }
+
+    /// Undoes a failed install: removes the new container and image, and brings back the
+    /// previous version on an upgrade.
+    async fn roll_back(&self, name: &str, image_id: &str, previous: Option<&PackageRow>) {
+        let result = async {
+            runtime::remove_container(&self.docker, name).await?;
+            match previous {
+                Some(previous) => {
+                    runtime::retag(&self.docker, name, &previous.image_id).await?;
+                    let (manifest, permissions) = parse_row(previous)?;
+                    runtime::create_container(&self.docker, &manifest, &permissions).await?;
+                }
+                None => runtime::remove_image(&self.docker, name).await,
+            }
+            runtime::remove_if_untagged(&self.docker, image_id).await;
+            Ok::<_, ApiError>(())
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::error!(?err, package = name, "failed to roll back install");
+        }
+    }
+
+    /// Removes the container, the image and the record. The data dir is kept, so reinstalling
+    /// the package picks it up again.
+    async fn delete(&self, name: &str) -> Result<(), ApiError> {
+        let _guard = self.lock.lock().await;
+        repo::find(&self.db, name)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        runtime::remove_container(&self.docker, name).await?;
+        runtime::remove_image(&self.docker, name).await;
+        repo::delete(&self.db, name).await?;
+        tracing::info!(package = name, "deleted package");
+        Ok(())
+    }
+}
+
+fn parse_row(row: &PackageRow) -> Result<(Manifest, Vec<String>), ApiError> {
+    let manifest = Manifest::parse(&row.manifest).map_err(ApiError::internal)?;
+    let permissions = serde_json::from_str(&row.permissions).map_err(ApiError::internal)?;
+    Ok((manifest, permissions))
+}
+
+fn view(row: PackageRow, states: &HashMap<String, String>) -> Result<PackageView, ApiError> {
+    let (manifest, permissions) = parse_row(&row)?;
+    Ok(PackageView {
+        icon_url: format!("/api/packages/{}/icon", row.name),
+        status: states
+            .get(&row.name)
+            .cloned()
+            .unwrap_or_else(|| "missing".into()),
+        name: row.name,
+        version: row.version,
+        port: manifest.port,
+        data_dir: manifest.data_dir,
+        permissions,
+        installed_at: row.installed_at,
+        updated_at: row.updated_at,
+    })
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/",
+            // Packages carry whole Docker images; the upload is streamed to disk, not buffered.
+            get(list).post(install).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/{name}", get(show).delete(delete))
+        .route("/{name}/icon", get(icon))
+}
+
+async fn list(
+    _user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PackageView>>, ApiError> {
+    Ok(Json(state.packages.list().await?))
+}
+
+async fn show(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<PackageView>, ApiError> {
+    Ok(Json(state.packages.get(&name).await?))
+}
+
+/// `multipart/form-data` with a `file` field holding the `.brx`, and a `grant` field for each
+/// permission the package requests (e.g. `grant=docker`).
+async fn install(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<PackageView>), ApiError> {
+    let bad_multipart =
+        |err: axum::extract::multipart::MultipartError| ApiError::BadRequest(err.body_text());
+    let mut upload = None;
+    let mut grants = Vec::new();
+    while let Some(mut field) = multipart.next_field().await.map_err(bad_multipart)? {
+        match field.name() {
+            Some("file") => {
+                let file = state.packages.upload_file()?;
+                let mut writer = tokio::fs::File::from_std(file.reopen()?);
+                while let Some(chunk) = field.chunk().await.map_err(bad_multipart)? {
+                    writer.write_all(&chunk).await?;
+                }
+                writer.flush().await?;
+                upload = Some(file);
+            }
+            Some("grant") => grants.push(field.text().await.map_err(bad_multipart)?),
+            _ => {}
+        }
+    }
+    let upload = upload.ok_or_else(|| ApiError::BadRequest("missing the file field".into()))?;
+
+    // Run the install as its own task: if the client disconnects (or the package being upgraded
+    // made this request and gets stopped), it still finishes or rolls back instead of stopping halfway.
+    let manager = Arc::clone(&state.packages);
+    let (package, created) = tokio::spawn(async move { manager.install(upload, grants).await })
+        .await
+        .map_err(ApiError::internal)??;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(package)))
+}
+
+async fn delete(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.packages.delete(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Public, so the UI can use it in an `<img>`. Icons are package-supplied SVGs, so the response
+/// gets a CSP that blocks scripts in case one is opened directly.
+async fn icon(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (icon, icon_type) = repo::icon(&state.packages.db, &name)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, icon_type),
+            (header::CACHE_CONTROL, "no-cache".into()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox".into(),
+            ),
+        ],
+        icon,
+    ))
+}

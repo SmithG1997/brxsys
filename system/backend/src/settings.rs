@@ -32,3 +32,27 @@ pub async fn get_or_init(
         .build_sqlite();
     sqlx::query_scalar_with(sql, values).fetch_one(db).await
 }
+
+/// This system's id, a random UUID generated on first start. Docker objects the system creates
+/// are labelled with it, so it can tell its own containers apart from other systems' on the host.
+pub async fn system_id(db: &SqlitePool) -> Result<String, sqlx::Error> {
+    let id = get_or_init(db, "system_id", || new_uuid().into_bytes()).await?;
+    Ok(String::from_utf8_lossy(&id).into_owned())
+}
+
+/// A random (version 4) UUID.
+fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("failed to read OS randomness");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}

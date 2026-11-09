@@ -2,6 +2,7 @@ mod auth;
 mod db;
 mod docker;
 mod error;
+mod packages;
 mod settings;
 mod users;
 
@@ -28,8 +29,7 @@ struct Health {
 struct AppState {
     db: SqlitePool,
     jwt: Arc<auth::Jwt>,
-    #[expect(dead_code, reason = "used by the package manager, not written yet")]
-    docker: docker::Docker,
+    packages: Arc<packages::Manager>,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
@@ -57,6 +57,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .nest("/auth", auth::router())
+        .nest("/packages", packages::router())
         .with_state(state);
     let router = Router::new().nest("/api", api);
 
@@ -102,9 +103,12 @@ async fn main() {
         .parse()
         .expect("LISTEN_ADDR must be a valid socket address");
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
+    let data_dir = env::var_os("DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data"));
     let database_path = env::var_os("DATABASE_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/db.sqlite"));
+        .unwrap_or_else(|| data_dir.join("db.sqlite"));
     let admin_username = required_env("ADMIN_USERNAME");
     let admin_password = required_env("ADMIN_PASSWORD");
 
@@ -123,9 +127,23 @@ async fn main() {
             .await
             .expect("failed to load JWT secret"),
     );
-    let docker = docker::Docker::init(&db)
+    let system_id = settings::system_id(&db)
+        .await
+        .expect("failed to load the system id");
+    tracing::info!(%system_id, "system id");
+    let docker = docker::Docker::init(&data_dir, system_id)
         .await
         .expect("failed to set up Docker (is /var/run/docker.sock mounted?)");
+    let packages = Arc::new(
+        packages::Manager::new(db.clone(), docker, data_dir)
+            .await
+            .expect("failed to set up the package manager"),
+    );
+    // In the background, so the API is up while containers are (re)created.
+    tokio::spawn({
+        let packages = Arc::clone(&packages);
+        async move { packages.reconcile().await }
+    });
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -138,7 +156,7 @@ async fn main() {
             AppState {
                 db: db.clone(),
                 jwt,
-                docker,
+                packages,
             },
             static_dir,
         ),
