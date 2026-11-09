@@ -17,8 +17,8 @@ ARG UID=1000
 ARG GID=1000
 RUN groupadd -g "${GID}" dev \
  && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash dev \
- && mkdir -p /app/backend /app/frontend/node_modules /home/dev/target /usr/local/cargo/registry \
- && chown -R dev:dev /app /home/dev /usr/local/cargo
+ && mkdir -p /app/backend /app/frontend/node_modules /home/dev/target /usr/local/cargo/registry /data \
+ && chown -R dev:dev /app /home/dev /usr/local/cargo /data
 
 COPY --chmod=755 dev-entrypoint.sh /usr/local/bin/dev-entrypoint.sh
 

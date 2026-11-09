@@ -16,6 +16,6 @@ if [[ ! -f node_modules/.lock-hash || "$(cat node_modules/.lock-hash)" != "${loc
 fi
 
 (cd /app/frontend && exec npm run dev) &
-(cd /app/backend && exec watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/backend && exec watchexec --restart --watch src --watch migrations --watch build.rs --watch Cargo.toml --watch Cargo.lock -- cargo run) &
 
 wait -n

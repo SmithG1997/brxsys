@@ -19,7 +19,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/brxsys-system /brxsys-system
 
 FROM alpine:3
-RUN addgroup -S app && adduser -S -G app app
+# UID/GID match the host user so the bind-mounted ./data stays writable and host-owned.
+ARG UID=1000
+ARG GID=1000
+RUN addgroup -g "${GID}" app \
+ && adduser -D -H -u "${UID}" -G app app \
+ && mkdir /data \
+ && chown app:app /data
 COPY --from=backend /brxsys-system /usr/local/bin/brxsys-system
 COPY --from=frontend /src/dist /srv/www
 ENV LISTEN_ADDR=0.0.0.0:8080 \

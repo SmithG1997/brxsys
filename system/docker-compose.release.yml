@@ -7,6 +7,9 @@ services:
     build:
       context: .
       dockerfile: .docker/Dockerfile
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
     image: brxsys/system:latest
     init: true
     restart: unless-stopped
@@ -20,3 +23,5 @@ services:
       timeout: 5s
       start_period: 10s
       start_interval: 2s
+    volumes:
+      - ./data:/data

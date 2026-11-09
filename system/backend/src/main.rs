@@ -1,7 +1,12 @@
+mod db;
+
 use std::{env, net::SocketAddr, path::PathBuf};
 
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use db::BuildSqlite;
+use sea_query::{Expr, Query};
 use serde::Serialize;
+use sqlx::SqlitePool;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
@@ -14,15 +19,36 @@ struct Health {
     version: &'static str,
 }
 
-async fn health() -> Json<Health> {
-    Json(Health {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-    })
+#[derive(Clone)]
+struct AppState {
+    db: SqlitePool,
 }
 
-fn app(static_dir: Option<PathBuf>) -> Router {
-    let api = Router::new().route("/health", get(health));
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
+    let (sql, values) = Query::select().expr(Expr::val(1)).build_sqlite();
+    let db_ok = sqlx::query_with(sql, values)
+        .fetch_one(&state.db)
+        .await
+        .inspect_err(|err| tracing::error!(%err, "database health check failed"))
+        .is_ok();
+
+    let (code, status) = match db_ok {
+        true => (StatusCode::OK, "ok"),
+        false => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable"),
+    };
+    (
+        code,
+        Json(Health {
+            status,
+            version: env!("CARGO_PKG_VERSION"),
+        }),
+    )
+}
+
+fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .with_state(state);
     let router = Router::new().nest("/api", api);
 
     let router = match static_dir {
@@ -60,14 +86,25 @@ async fn main() {
         .parse()
         .expect("LISTEN_ADDR must be a valid socket address");
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
+    let database_path = env::var_os("DATABASE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/db.sqlite"));
+
+    let db = db::connect(&database_path)
+        .await
+        .expect("failed to open database");
+    db::migrate(&db).await.expect("failed to run migrations");
+    tracing::info!(path = %database_path.display(), "database ready");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind listener");
     tracing::info!(%addr, ?static_dir, "listening");
 
-    axum::serve(listener, app(static_dir))
+    axum::serve(listener, app(AppState { db: db.clone() }, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
+
+    db.close().await;
 }
