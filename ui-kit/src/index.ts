@@ -1,11 +1,13 @@
 export { cx } from './cx'
 export { copyText } from './clipboard'
+export { formatBytes } from './format'
 export { getTheme, setTheme, useTheme, type Theme } from './theme'
 export type { Tone } from './tone'
 
 export * from './components/Badges'
 export * from './components/Button'
 export * from './components/Feedback'
+export * from './components/FileDrop'
 export * from './components/Forms'
 export * from './components/Layout'
 export * from './components/Lists'

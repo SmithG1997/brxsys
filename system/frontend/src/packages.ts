@@ -1,0 +1,86 @@
+import { ApiError } from './api'
+
+export type Package = {
+  name: string
+  version: string
+  port: number
+  data_dir: string
+  /** Granted permissions. */
+  permissions: string[]
+  icon_url: string
+  /** Docker container state (`running`, `exited`, `restarting`, ...), or `missing`. */
+  status: string
+  installed_at: string
+  updated_at: string
+}
+
+/** What each permission a package can request lets it do, shown before granting it. */
+export const PERMISSIONS: Record<string, { label: string; description: string }> = {
+  docker: {
+    label: 'Docker access',
+    description: 'It can control the whole system, including other packages.',
+  },
+}
+
+/** Thrown when the package requests permissions that weren't granted. */
+export class PermissionsRequiredError extends ApiError {
+  readonly permissions: string[]
+
+  constructor(message: string, permissions: string[]) {
+    super(403, message)
+    this.permissions = permissions
+  }
+}
+
+export type UploadProgress = { loaded: number; total: number }
+
+export type UploadHandlers = {
+  token: string | null
+  onProgress?: (progress: UploadProgress) => void
+  /** The file is uploaded; the server is now loading the image and starting the container. */
+  onUploaded?: () => void
+  signal?: AbortSignal
+}
+
+/**
+ * Installs (or upgrades) a package. Uses XHR rather than fetch, because fetch can't report upload
+ * progress and package files carry whole Docker images.
+ */
+export function installPackage(
+  file: File,
+  grants: string[],
+  { token, onProgress, onUploaded, signal }: UploadHandlers,
+): Promise<{ package: Package; created: boolean }> {
+  const form = new FormData()
+  for (const grant of grants) form.append('grant', grant)
+  form.append('file', file)
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/packages')
+    xhr.responseType = 'json'
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+
+    xhr.upload.onprogress = (event) => onProgress?.({ loaded: event.loaded, total: event.total })
+    xhr.upload.onload = () => onUploaded?.()
+    xhr.onload = () => {
+      const body = xhr.response as { error?: string; permissions?: string[] } | Package | null
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve({ package: body as Package, created: xhr.status === 201 })
+        return
+      }
+      const error = body as { error?: string; permissions?: string[] } | null
+      const message = error?.error ?? `HTTP ${xhr.status}`
+      reject(
+        error?.permissions
+          ? new PermissionsRequiredError(message, error.permissions)
+          : new ApiError(xhr.status, message),
+      )
+    }
+    xhr.onerror = () => reject(new ApiError(0, 'The upload failed. Is the system reachable?'))
+    xhr.onabort = () => reject(new DOMException('The upload was cancelled', 'AbortError'))
+    signal?.addEventListener('abort', () => xhr.abort(), { once: true })
+
+    xhr.send(form)
+  })
+}

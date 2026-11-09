@@ -128,6 +128,7 @@
 .bx-nav-item {
   display: inline-flex;
   align-items: center;
+  gap: var(--bx-space-2);
   height: 34px;
   padding: 0 14px;
   border: 0;
@@ -143,6 +144,21 @@
 .bx-nav-item:hover {
   color: var(--bx-text);
   text-decoration: none;
+}
+
+.bx-nav-item .lucide {
+  width: 16px;
+  height: 16px;
+}
+
+.bx-nav--vertical {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.bx-nav--vertical .bx-nav-item {
+  justify-content: flex-start;
+  height: 38px;
 }
 
 .bx-nav-item[aria-current]:not([aria-current='false']) {

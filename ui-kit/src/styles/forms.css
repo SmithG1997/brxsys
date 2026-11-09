@@ -283,3 +283,83 @@ textarea.bx-textarea:focus {
 .bx-check-row .bx-checkbox {
   margin-top: 1px;
 }
+
+/* File drop: a dashed zone while empty, a filled box once a file is chosen. */
+.bx-file-drop {
+  display: flex;
+  align-items: center;
+  gap: var(--bx-space-3);
+  min-height: 64px;
+  padding: var(--bx-space-3) var(--bx-space-4);
+  border: 1.5px dashed var(--bx-surface-3);
+  border-radius: 14px;
+  color: var(--bx-text-2);
+  cursor: pointer;
+  transition:
+    border-color var(--bx-transition),
+    background var(--bx-transition);
+}
+
+.bx-file-drop:hover,
+.bx-file-drop--active {
+  border-color: var(--bx-accent);
+  background: var(--bx-accent-soft);
+}
+
+.bx-file-drop--selected {
+  border-style: solid;
+  border-color: transparent;
+  background: var(--bx-surface-2);
+}
+
+.bx-file-drop--selected:hover {
+  border-color: var(--bx-surface-3);
+  background: var(--bx-surface-2);
+}
+
+.bx-file-drop:has(input:focus-visible) {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+
+.bx-file-drop--disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.bx-file-drop--disabled:hover {
+  border-color: var(--bx-surface-3);
+  background: transparent;
+}
+
+.bx-file-drop--selected.bx-file-drop--disabled:hover {
+  border-color: transparent;
+  background: var(--bx-surface-2);
+}
+
+.bx-file-drop-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.bx-file-drop-title {
+  overflow: hidden;
+  color: var(--bx-text);
+  font-size: var(--bx-text-body);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bx-file-drop-meta {
+  font-size: var(--bx-text-caption);
+}
+
+.bx-file-drop-action {
+  color: var(--bx-accent-text);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}

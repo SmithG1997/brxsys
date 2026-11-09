@@ -17,6 +17,7 @@ import {
   DescriptionList,
   EmptyState,
   Field,
+  FileDrop,
   IconButton,
   IconCircle,
   Inset,
@@ -87,6 +88,9 @@ function Section({ title, note, children }: { title: string; note?: string; chil
   )
 }
 
+// globalThis: the lucide `File` icon shadows the DOM class in this module.
+const SAMPLE_FILE = new globalThis.File(['x'.repeat(1_900_000)], 'notes-v4.brx')
+
 export function Gallery() {
   const [theme, setTheme] = useTheme()
   const toast = useToast()
@@ -95,6 +99,7 @@ export function Gallery() {
   const [view, setView] = useState('chat')
   const [toggles, setToggles] = useState({ a: true, b: false })
   const [checks, setChecks] = useState({ a: true, b: false })
+  const [file, setFile] = useState<File | null>(null)
 
   return (
     <Container className="demo">
@@ -260,6 +265,13 @@ export function Gallery() {
             <Avatar key={name} name={name} />
           ))}
         </div>
+        <Nav orientation="vertical" aria-label="Sections" className="demo-side-nav">
+          <NavItem icon={<Box />} active>
+            Packages
+          </NavItem>
+          <NavItem icon={<Clock />}>Backups</NavItem>
+          <NavItem icon={<Sparkle />}>Dev tunnels</NavItem>
+        </Nav>
       </Section>
 
       <Section title="Forms">
@@ -291,6 +303,13 @@ export function Gallery() {
           <Field label="Raised">
             <Input variant="raised" icon={<Search />} placeholder="Search packages" />
           </Field>
+        </div>
+        <div className="demo-grid">
+          <FileDrop file={file} onFileChange={setFile} label="Choose a .brx package" />
+          <FileDrop
+            file={SAMPLE_FILE}
+            onFileChange={() => toast({ message: 'Replace picked a file' })}
+          />
         </div>
         <div className="demo-grid">
           <Toggle

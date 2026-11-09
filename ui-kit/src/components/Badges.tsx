@@ -52,20 +52,37 @@ export function ChipGroup({ className, ...props }: ComponentProps<'div'>) {
 }
 
 /** Top-level page switcher. Router links can use the `bx-nav-item` class directly. */
-export function Nav({ className, ...props }: ComponentProps<'nav'>) {
-  return <nav className={cx('bx-nav', className)} {...props} />
+export type NavProps = ComponentProps<'nav'> & {
+  /** `vertical` stacks the items, e.g. a side menu of sections. */
+  orientation?: 'horizontal' | 'vertical'
 }
 
-export type NavItemProps = ComponentProps<'button'> & { active?: boolean }
+export function Nav({ orientation = 'horizontal', className, ...props }: NavProps) {
+  return (
+    <nav
+      className={cx('bx-nav', orientation === 'vertical' && 'bx-nav--vertical', className)}
+      {...props}
+    />
+  )
+}
 
-export function NavItem({ active = false, type = 'button', className, ...props }: NavItemProps) {
+export type NavItemProps = ComponentProps<'button'> & {
+  active?: boolean
+  /** Leading icon, e.g. `<Box />`. */
+  icon?: ReactNode
+}
+
+export function NavItem({ active = false, icon, type = 'button', className, children, ...props }: NavItemProps) {
   return (
     <button
       type={type}
       aria-current={active ? 'page' : undefined}
       className={cx('bx-nav-item', className)}
       {...props}
-    />
+    >
+      {icon}
+      {children}
+    </button>
   )
 }
 
