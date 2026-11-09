@@ -210,6 +210,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "sea-query",
  "sea-query-sqlx",

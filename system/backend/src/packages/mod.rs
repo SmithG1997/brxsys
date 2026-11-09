@@ -5,7 +5,12 @@ mod manifest;
 mod repo;
 mod runtime;
 
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 use axum::{
     Json, Router,
@@ -28,6 +33,8 @@ pub struct Manager {
     data_dir: PathBuf,
     /// Serializes installs, upgrades and deletes, so they never race on a container or image tag.
     lock: Mutex<()>,
+    /// Where the proxy sends each package's requests: `host:port` on the package network.
+    upstreams: RwLock<HashMap<String, String>>,
 }
 
 /// A package as the API returns it.
@@ -47,20 +54,36 @@ pub struct PackageView {
 }
 
 impl Manager {
-    pub async fn new(db: SqlitePool, docker: Docker, data_dir: PathBuf) -> io::Result<Self> {
+    pub async fn new(db: SqlitePool, docker: Docker, data_dir: PathBuf) -> Result<Self, ApiError> {
         // Uploads land here; whatever is left over is from installs interrupted by a restart.
         let tmp = data_dir.join("tmp");
         match tokio::fs::remove_dir_all(&tmp).await {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
             _ => {}
         }
         tokio::fs::create_dir_all(&tmp).await?;
+
+        let mut upstreams = HashMap::new();
+        for row in repo::list(&db).await? {
+            match parse_row(&row) {
+                Ok((manifest, _)) => {
+                    upstreams.insert(row.name, runtime::upstream(&manifest));
+                }
+                Err(err) => tracing::error!(?err, package = row.name, "failed to load package"),
+            }
+        }
         Ok(Self {
             db,
             docker,
             data_dir,
             lock: Mutex::new(()),
+            upstreams: RwLock::new(upstreams),
         })
+    }
+
+    /// The `host:port` the package serves on, if it's installed.
+    pub fn upstream(&self, name: &str) -> Option<String> {
+        self.upstreams.read().unwrap().get(name).cloned()
     }
 
     /// Makes sure every installed package has a running container, e.g. after one was removed by
@@ -170,6 +193,10 @@ impl Manager {
             },
         )
         .await?;
+        self.upstreams
+            .write()
+            .unwrap()
+            .insert(name.to_owned(), runtime::upstream(manifest));
 
         // The old image lost its tag to the new one; delete it unless something else tags it.
         if let Some(previous) = &previous
@@ -226,6 +253,7 @@ impl Manager {
         runtime::remove_container(&self.docker, name).await?;
         runtime::remove_image(&self.docker, name).await;
         repo::delete(&self.db, name).await?;
+        self.upstreams.write().unwrap().remove(name);
         tracing::info!(package = name, "deleted package");
         Ok(())
     }

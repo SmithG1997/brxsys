@@ -18,6 +18,8 @@ export default defineConfig({
     allowedHosts: ['brxsys-system'],
     proxy: {
       '/api': backendUrl,
+      // Packages, including their WebSockets. xfwd passes the browser's address on to them.
+      '/pkg': { target: backendUrl, ws: true, xfwd: true },
     },
   },
 })

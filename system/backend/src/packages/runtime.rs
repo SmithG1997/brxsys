@@ -29,6 +29,12 @@ fn container_name(package: &str) -> String {
     format!("brxsys-pkg-{package}")
 }
 
+/// The package's address on the package network, where the proxy reaches it.
+/// The container name resolves through Docker's DNS on the network.
+pub fn upstream(manifest: &Manifest) -> String {
+    format!("{}:{}", container_name(&manifest.name), manifest.port)
+}
+
 /// The tag of the package's current image. Containers are created from it.
 pub fn image_tag(package: &str) -> (String, &'static str) {
     (format!("brxsys-pkg/{package}"), "latest")

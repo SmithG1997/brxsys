@@ -3,12 +3,18 @@ mod db;
 mod docker;
 mod error;
 mod packages;
+mod proxy;
 mod settings;
 mod users;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{any, get},
+};
 use db::BuildSqlite;
 use sea_query::{Expr, Query};
 use serde::Serialize;
@@ -30,6 +36,7 @@ struct AppState {
     db: SqlitePool,
     jwt: Arc<auth::Jwt>,
     packages: Arc<packages::Manager>,
+    proxy: proxy::HttpClient,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
@@ -58,8 +65,10 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .nest("/auth", auth::router())
         .nest("/packages", packages::router())
-        .with_state(state);
-    let router = Router::new().nest("/api", api);
+        .with_state(state.clone());
+    let router = Router::new()
+        .nest("/api", api)
+        .route("/pkg/{*path}", any(proxy::handle).with_state(state));
 
     let router = match static_dir {
         Some(dir) => {
@@ -157,9 +166,12 @@ async fn main() {
                 db: db.clone(),
                 jwt,
                 packages,
+                proxy: proxy::client(),
             },
             static_dir,
-        ),
+        )
+        // The proxy tells packages the caller's address.
+        .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
