@@ -7,6 +7,6 @@ if [ "$(id -u)" = 0 ]; then
     if [ -S /var/run/docker.sock ]; then
         groups="${groups},$(stat -c %g /var/run/docker.sock)"
     fi
-    exec setpriv --reuid=app --regid=app --groups="${groups}" /usr/local/bin/brxsys-system "$@"
+    exec /usr/local/bin/setpriv --reuid=app --regid=app --groups="${groups}" /usr/local/bin/brxsys-system "$@"
 fi
 exec /usr/local/bin/brxsys-system "$@"

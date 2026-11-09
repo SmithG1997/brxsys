@@ -1,9 +1,13 @@
 # syntax=docker/dockerfile:1
 
 # Release image: static musl binary + prebuilt frontend on a minimal Alpine base.
+#
+# Multi-platform without emulation: every stage that runs commands runs on the build platform, the
+# backend is cross-compiled, and the target-platform stage only copies files in.
 
 # Build context is the repo root: the frontend is a pnpm workspace member that uses ui-kit/.
-FROM node:24-alpine AS frontend
+# The output is the same for every platform, so it's built once.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
 ARG PNPM_VERSION=10.30.3
 RUN npm install -g pnpm@${PNPM_VERSION}
 WORKDIR /src
@@ -16,24 +20,50 @@ RUN --mount=type=cache,target=/pnpm-store \
     pnpm install --offline --frozen-lockfile --store-dir /pnpm-store --filter brxsys-system-frontend... \
  && pnpm --filter brxsys-system-frontend build
 
-FROM rust:1-alpine AS backend
-RUN apk add --no-cache musl-dev
+# zig cross-compiles the bundled SQLite (C) and links for the target.
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS backend
+ARG TARGETARCH
+RUN apk add --no-cache musl-dev zig cargo-zigbuild
+RUN case "${TARGETARCH}" in \
+        amd64) arch=x86_64 ;; \
+        arm64) arch=aarch64 ;; \
+        *) echo "unsupported platform: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && echo "${arch}-unknown-linux-musl" > /rust-target \
+ && rustup target add "$(cat /rust-target)"
 WORKDIR /src
 COPY system/backend/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked \
- && cp target/release/brxsys-system /brxsys-system
+    --mount=type=cache,id=system-target-${TARGETARCH},target=/src/target \
+    --mount=type=cache,target=/root/.cache \
+    cargo zigbuild --release --locked --target "$(cat /rust-target)" \
+ && cp "target/$(cat /rust-target)/release/brxsys-system" /brxsys-system
 
-FROM alpine:3
+# The runtime's additions to the base image, prepared as files to copy in: the app user, its /data,
+# and setpriv. setpriv (busybox's lacks --reuid) is installed into a separate root for the target's
+# arch, without running its scripts, and only its binary and libraries are taken.
+FROM --platform=$BUILDPLATFORM alpine:3 AS runtime
+ARG TARGETARCH
 # UID/GID match the host user so the bind-mounted ./data stays writable and host-owned.
 ARG UID=1000
 ARG GID=1000
-RUN apk add --no-cache setpriv \
+RUN case "${TARGETARCH}" in \
+        amd64) arch=x86_64 ;; \
+        arm64) arch=aarch64 ;; \
+        *) echo "unsupported platform: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && apk add --no-cache --no-scripts --initdb --root /target --arch "${arch}" \
+        --keys-dir "/usr/share/apk/keys/${arch}" --repositories-file /etc/apk/repositories setpriv \
  && addgroup -g "${GID}" app \
  && adduser -D -H -u "${UID}" -G app app \
- && mkdir /data \
- && chown app:app /data
+ && mkdir -p /out/etc /out/usr/lib /out/usr/local/bin /out/data \
+ && cp /etc/passwd /etc/group /out/etc/ \
+ && chown app:app /out/data \
+ && cp /target/bin/setpriv /out/usr/local/bin/ \
+ && cp -P /target/usr/lib/libcap-ng.so* /target/usr/lib/libeconf.so* /out/usr/lib/
+
+FROM alpine:3
+COPY --from=runtime /out/ /
 COPY --from=backend /brxsys-system /usr/local/bin/brxsys-system
 COPY --chmod=755 system/.docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --from=frontend /src/system/frontend/dist /srv/www
