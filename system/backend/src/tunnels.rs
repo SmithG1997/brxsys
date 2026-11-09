@@ -20,19 +20,19 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{
-        Request, State, WebSocketUpgrade,
+        Path, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderName, HeaderValue, StatusCode},
     response::Response,
-    routing::get,
+    routing::{delete, get},
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
@@ -42,7 +42,7 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
 };
 
-use crate::{AppState, auth::AuthUser, packages::Manifest};
+use crate::{AppState, auth::AuthUser, error::ApiError, packages::Manifest};
 
 /// The client must say hello within this time after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -126,6 +126,12 @@ impl Registry {
         self.tunnels.lock().unwrap().contains_key(name)
     }
 
+    fn list(&self) -> Vec<Arc<Tunnel>> {
+        let mut tunnels: Vec<_> = self.tunnels.lock().unwrap().values().cloned().collect();
+        tunnels.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+        tunnels
+    }
+
     /// Returns the tunnel it replaced.
     fn insert(&self, name: &str, tunnel: Arc<Tunnel>) -> Option<Arc<Tunnel>> {
         self.tunnels.lock().unwrap().insert(name.to_owned(), tunnel)
@@ -155,21 +161,64 @@ struct Pending {
     data: mpsc::Sender<io::Result<Bytes>>,
 }
 
+/// A tunnel as the API lists it.
+#[derive(Clone, Serialize)]
+struct TunnelInfo {
+    name: String,
+    version: String,
+    /// Who connected it (the owner of the API token).
+    user: String,
+    connected_at: String,
+}
+
+#[derive(Serialize)]
+struct TunnelView {
+    #[serde(flatten)]
+    info: TunnelInfo,
+    /// Requests waiting for or streaming a response, including open WebSockets.
+    open_requests: usize,
+}
+
+/// Why the server ends a session.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// A newer connection took the name over.
+    Replaced,
+    /// Disconnected from the settings page.
+    Disconnected,
+}
+
 pub struct Tunnel {
+    info: TunnelInfo,
     outgoing: mpsc::Sender<Message>,
     pending: Mutex<HashMap<u32, Pending>>,
     next_id: AtomicU32,
-    /// Notified when a newer connection takes over the name.
-    replaced: Notify,
+    stop: Notify,
+    stop_reason: Mutex<Option<Stop>>,
 }
 
 impl Tunnel {
-    fn new(outgoing: mpsc::Sender<Message>) -> Self {
+    fn new(info: TunnelInfo, outgoing: mpsc::Sender<Message>) -> Self {
         Self {
+            info,
             outgoing,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
-            replaced: Notify::new(),
+            stop: Notify::new(),
+            stop_reason: Mutex::new(None),
+        }
+    }
+
+    /// Ends the session, even if it's stuck delivering to a slow browser.
+    fn stop(&self, reason: Stop) {
+        self.stop_reason.lock().unwrap().get_or_insert(reason);
+        self.stop.notify_one();
+    }
+
+    fn view(&self) -> TunnelView {
+        TunnelView {
+            info: self.info.clone(),
+            open_requests: self.pending.lock().unwrap().len(),
         }
     }
 
@@ -390,7 +439,39 @@ fn header_pairs(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/connect", get(connect))
+    Router::new()
+        .route("/", get(list))
+        .route("/connect", get(connect))
+        .route("/{name}", delete(disconnect))
+}
+
+async fn list(_user: AuthUser, State(state): State<AppState>) -> Json<Vec<TunnelView>> {
+    Json(
+        state
+            .tunnels
+            .list()
+            .iter()
+            .map(|tunnel| tunnel.view())
+            .collect(),
+    )
+}
+
+/// Drops the connection, e.g. when it's stuck. The dev client reconnects on its own if it's alive.
+async fn disconnect(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let tunnel = state.tunnels.get(&name).ok_or(ApiError::NotFound)?;
+    // Removed right away, so it's gone from the list even if the session takes a moment to end.
+    state.tunnels.remove(&name, &tunnel);
+    tunnel.stop(Stop::Disconnected);
+    tracing::info!(
+        tunnel = name,
+        user = user.username,
+        "disconnecting dev tunnel"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Authenticated like any API call, typically with a personal API token.
@@ -418,10 +499,16 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
     }
 
     let (outgoing, mut outgoing_rx) = mpsc::channel(64);
-    let tunnel = Arc::new(Tunnel::new(outgoing));
+    let info = TunnelInfo {
+        name: name.clone(),
+        version: manifest.version.clone(),
+        user: user.username.clone(),
+        connected_at: rfc3339(SystemTime::now()),
+    };
+    let tunnel = Arc::new(Tunnel::new(info, outgoing));
     // A restarted dev client may connect before the server noticed the old connection is gone.
     if let Some(previous) = state.tunnels.insert(&name, Arc::clone(&tunnel)) {
-        previous.replaced.notify_one();
+        previous.stop(Stop::Replaced);
     }
     let path = format!("/pkg/{name}/");
     tracing::info!(
@@ -459,14 +546,9 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
         }
     });
 
-    let mut replaced = false;
-    loop {
-        tokio::select! {
-            _ = tunnel.replaced.notified() => {
-                replaced = true;
-                break;
-            }
-            message = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => match message {
+    let read = async {
+        loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
                 Ok(Some(Ok(message))) => {
                     if !tunnel.receive(message).await {
                         break;
@@ -477,17 +559,25 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
                     tracing::info!(tunnel = name, "dev tunnel timed out");
                     break;
                 }
-            },
+            }
         }
+    };
+    // Raced against the whole read loop rather than checked between messages, so a stop also
+    // works while delivering a message is stuck on a slow browser.
+    tokio::select! {
+        _ = tunnel.stop.notified() => {}
+        _ = read => {}
     }
+    let stop = *tunnel.stop_reason.lock().unwrap();
 
     state.tunnels.remove(&name, &tunnel);
     tunnel.fail_all();
-    // Close gracefully, but don't wait long for a client that may already be gone.
-    if replaced {
-        let _ = tunnel.outgoing.send(Control::Replaced.message()).await;
+    // Close gracefully, but without waiting on a client that may be stuck or gone: try_send never
+    // blocks, and the writer gets two seconds.
+    if matches!(stop, Some(Stop::Replaced)) {
+        let _ = tunnel.outgoing.try_send(Control::Replaced.message());
     }
-    let _ = tunnel.outgoing.send(Message::Close(None)).await;
+    let _ = tunnel.outgoing.try_send(Message::Close(None));
     let abort = writer.abort_handle();
     if tokio::time::timeout(Duration::from_secs(2), writer)
         .await
@@ -495,7 +585,31 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) {
     {
         abort.abort();
     }
-    tracing::info!(tunnel = name, replaced, "dev tunnel disconnected");
+    tracing::info!(tunnel = name, reason = ?stop, "dev tunnel disconnected");
+}
+
+/// `2026-11-10T08:30:00Z`: the format the rest of the API uses for timestamps.
+fn rfc3339(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // Civil date from days since the epoch (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem / 60 % 60,
+        rem % 60
+    )
 }
 
 /// Waits for the client's `hello` and validates the manifest in it.
@@ -533,6 +647,14 @@ mod tests {
                 "headers": [["host", "localhost"]], "body": false
             })
         );
+    }
+
+    #[test]
+    fn formats_rfc3339() {
+        let at = |secs| rfc3339(UNIX_EPOCH + Duration::from_secs(secs));
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(at(1_794_302_999), "2026-11-10T09:29:59Z");
     }
 
     #[test]
