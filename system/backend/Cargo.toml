@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+argon2 = "0.6.0"
 axum = "0.8.9"
+getrandom = "0.4.3"
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
 sea-query = { version = "1.0.2", default-features = false, features = ["backend-sqlite", "derive"] }
 sea-query-sqlx = { version = "0.9.1", features = ["sqlx-sqlite"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -18,3 +21,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 lto = true
 codegen-units = 1
 strip = true
+
+# Argon2 is unusably slow unoptimized; keep dev builds' login/seed fast.
+[profile.dev.package.argon2]
+opt-level = 3

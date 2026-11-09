@@ -1,6 +1,10 @@
+mod auth;
 mod db;
+mod error;
+mod settings;
+mod users;
 
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use db::BuildSqlite;
@@ -22,6 +26,7 @@ struct Health {
 #[derive(Clone)]
 struct AppState {
     db: SqlitePool,
+    jwt: Arc<auth::Jwt>,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
@@ -48,6 +53,7 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
+        .nest("/auth", auth::router())
         .with_state(state);
     let router = Router::new().nest("/api", api);
 
@@ -73,6 +79,13 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+fn required_env(name: &str) -> String {
+    match env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => panic!("{name} must be set"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -89,6 +102,8 @@ async fn main() {
     let database_path = env::var_os("DATABASE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/db.sqlite"));
+    let admin_username = required_env("ADMIN_USERNAME");
+    let admin_password = required_env("ADMIN_PASSWORD");
 
     let db = db::connect(&database_path)
         .await
@@ -96,15 +111,34 @@ async fn main() {
     db::migrate(&db).await.expect("failed to run migrations");
     tracing::info!(path = %database_path.display(), "database ready");
 
+    auth::seed_admin(&db, &admin_username, &admin_password)
+        .await
+        .expect("failed to seed admin user");
+    tracing::info!(username = %admin_username, "admin user ready");
+    let jwt = Arc::new(
+        auth::load_jwt(&db)
+            .await
+            .expect("failed to load JWT secret"),
+    );
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind listener");
     tracing::info!(%addr, ?static_dir, "listening");
 
-    axum::serve(listener, app(AppState { db: db.clone() }, static_dir))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server error");
+    axum::serve(
+        listener,
+        app(
+            AppState {
+                db: db.clone(),
+                jwt,
+            },
+            static_dir,
+        ),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server error");
 
     db.close().await;
 }

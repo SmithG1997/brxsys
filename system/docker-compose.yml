@@ -16,6 +16,8 @@ services:
       - "8080:8080"
     environment:
       RUST_LOG: ${RUST_LOG:-info,brxsys_system=debug}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
       interval: 30s
