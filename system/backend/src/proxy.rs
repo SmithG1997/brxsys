@@ -2,7 +2,7 @@
 //! stripped, so the package sees itself at `/`. Bodies are streamed both ways (uploads, SSE), and
 //! WebSocket (or any other `Upgrade`) connections are piped through after the handshake.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -13,12 +13,15 @@ use axum::{
     },
     response::{IntoResponse, Redirect, Response},
 };
+use hyper::upgrade::OnUpgrade;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
 
-use crate::AppState;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::{AppState, tunnels::Tunnel};
 
 pub type HttpClient = Client<HttpConnector, Body>;
 
@@ -43,6 +46,12 @@ pub fn client() -> HttpClient {
     Client::builder(TokioExecutor::new()).build(connector)
 }
 
+/// Where a package's requests go: its container, or the dev client of a connected tunnel.
+enum Upstream {
+    Container(String),
+    Tunnel(Arc<Tunnel>),
+}
+
 /// Handles everything under `/pkg/`.
 pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response {
     let uri = req.uri().clone();
@@ -55,20 +64,18 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
             .unwrap_or_default();
         return Redirect::permanent(&format!("{}/{query}", uri.path())).into_response();
     };
-    let Some(upstream) = state.packages.upstream(name) else {
-        return (StatusCode::NOT_FOUND, "No such package.").into_response();
+    let upstream = match (state.tunnels.get(name), state.packages.upstream(name)) {
+        (Some(tunnel), _) => Upstream::Tunnel(tunnel),
+        (None, Some(address)) => Upstream::Container(address),
+        (None, None) => return (StatusCode::NOT_FOUND, "No such package.").into_response(),
     };
     let prefix = format!("{PREFIX}{name}");
-
-    let target = format!(
-        "http://{upstream}/{rest}{}",
+    let path_and_query = format!(
+        "/{rest}{}",
         uri.query()
             .map(|query| format!("?{query}"))
             .unwrap_or_default()
     );
-    let Ok(target) = target.parse::<Uri>() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
 
     let peer = req
         .extensions()
@@ -111,48 +118,98 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
     if let Ok(value) = HeaderValue::from_str(&prefix) {
         headers.insert("x-forwarded-prefix", value);
     }
-    *req.uri_mut() = target;
-    // The client only speaks HTTP/1 to packages.
-    *req.version_mut() = Version::HTTP_11;
 
-    let mut res = match state.proxy.request(req).await {
-        Ok(res) => res,
-        Err(err) => {
-            tracing::debug!(%err, package = name, "package unreachable");
-            return (StatusCode::BAD_GATEWAY, "The package isn't responding.").into_response();
+    let mut res = match &upstream {
+        Upstream::Container(address) => {
+            let Ok(target) = format!("http://{address}{path_and_query}").parse::<Uri>() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            *req.uri_mut() = target;
+            // The client only speaks HTTP/1 to packages.
+            *req.version_mut() = Version::HTTP_11;
+            match state.proxy.request(req).await {
+                Ok(mut res) => {
+                    if res.status() == StatusCode::SWITCHING_PROTOCOLS
+                        && let Some(client_upgrade) = client_upgrade
+                    {
+                        let upstream_upgrade = hyper::upgrade::on(&mut res);
+                        pipe(name, client_upgrade, async move {
+                            upstream_upgrade.await.map(TokioIo::new)
+                        });
+                    }
+                    res.map(Body::new)
+                }
+                Err(err) => {
+                    tracing::debug!(%err, package = name, "package unreachable");
+                    return unreachable();
+                }
+            }
+        }
+        Upstream::Tunnel(tunnel) => {
+            match tunnel.forward(req, path_and_query, upgrade.is_some()).await {
+                Ok((res, upstream_stream)) => {
+                    if let (Some(client_upgrade), Some(stream)) = (client_upgrade, upstream_stream)
+                    {
+                        pipe(name, client_upgrade, async move {
+                            Ok::<_, std::convert::Infallible>(stream)
+                        });
+                    }
+                    res
+                }
+                Err(err) => {
+                    tracing::debug!(%err, tunnel = name, "dev tunnel request failed");
+                    return unreachable();
+                }
+            }
         }
     };
 
-    if res.status() == StatusCode::SWITCHING_PROTOCOLS
-        && let Some(client_upgrade) = client_upgrade
-    {
-        let upstream_upgrade = hyper::upgrade::on(&mut res);
-        let package = name.to_owned();
-        // Both sides switch protocols only once this 101 response is sent, so pipe them later.
-        tokio::spawn(async move {
-            match tokio::try_join!(client_upgrade, upstream_upgrade) {
-                Ok((client, upstream)) => {
-                    let _ = tokio::io::copy_bidirectional(
-                        &mut TokioIo::new(client),
-                        &mut TokioIo::new(upstream),
-                    )
-                    .await;
-                }
-                Err(err) => tracing::debug!(%err, package, "upgrade failed"),
-            }
-        });
-    } else {
+    if res.status() != StatusCode::SWITCHING_PROTOCOLS {
         remove_hop_by_hop(res.headers_mut());
-        res.headers_mut().remove(UPGRADE);
     }
 
+    let upstream_address = match &upstream {
+        Upstream::Container(address) => Some(address.as_str()),
+        Upstream::Tunnel(_) => None,
+    };
     if let Some(location) = res.headers().get(LOCATION)
-        && let Some(rewritten) = rewrite_location(location, &prefix, host.as_ref(), &upstream)
+        && let Some(rewritten) =
+            rewrite_location(location, &prefix, host.as_ref(), upstream_address)
     {
         res.headers_mut().insert(LOCATION, rewritten);
     }
 
-    res.map(Body::new)
+    res
+}
+
+fn unreachable() -> Response {
+    (StatusCode::BAD_GATEWAY, "The package isn't responding.").into_response()
+}
+
+/// Pipes the browser's upgraded connection to the package's. Both sides switch protocols only
+/// once the 101 response is sent, so this waits for them in the background.
+fn pipe<S, E>(
+    package: &str,
+    client_upgrade: OnUpgrade,
+    upstream: impl Future<Output = Result<S, E>> + Send + 'static,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let package = package.to_owned();
+    tokio::spawn(async move {
+        let client = match client_upgrade.await {
+            Ok(client) => client,
+            Err(err) => return tracing::debug!(%err, package, "upgrade failed"),
+        };
+        match upstream.await {
+            Ok(mut upstream) => {
+                let _ =
+                    tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut upstream).await;
+            }
+            Err(err) => tracing::debug!(%err, package, "upgrade failed"),
+        }
+    });
 }
 
 /// The protocol of an `Upgrade` request (e.g. `websocket`), if it is one.
@@ -197,14 +254,15 @@ fn remove_identity_headers(headers: &mut HeaderMap) {
 }
 
 /// Points a redirect from the package back under its prefix. Handles root-relative paths and
-/// absolute URLs to the package itself (by the browser's host or its address on the network).
+/// absolute URLs to the package itself (by the browser's host or, for a container, its address on
+/// the network).
 /// Locations that already carry the prefix (the package used `X-Forwarded-Prefix`) and ones to
 /// other sites are left alone.
 fn rewrite_location(
     location: &HeaderValue,
     prefix: &str,
     host: Option<&HeaderValue>,
-    upstream: &str,
+    upstream: Option<&str>,
 ) -> Option<HeaderValue> {
     let location = location.to_str().ok()?;
     let path = if location.starts_with('/') && !location.starts_with("//") {
@@ -215,7 +273,7 @@ fn rewrite_location(
             .or_else(|| location.strip_prefix("https://"))?;
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
         let own_host = host.and_then(|host| host.to_str().ok()) == Some(authority);
-        if !own_host && authority != upstream {
+        if !own_host && Some(authority) != upstream {
             return None;
         }
         path
@@ -237,7 +295,7 @@ mod tests {
             &HeaderValue::from_str(location).unwrap(),
             "/pkg/app",
             Some(&host),
-            "brxsys-pkg-app:80",
+            Some("brxsys-pkg-app:80"),
         )
         .map(|value| value.to_str().unwrap().to_owned())
     }

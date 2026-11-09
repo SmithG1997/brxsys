@@ -1,0 +1,5 @@
+# Send only what the release build needs.
+*
+!Cargo.toml
+!Cargo.lock
+!src

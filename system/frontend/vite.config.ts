@@ -17,7 +17,8 @@ export default defineConfig({
     // Packages call the system by its alias on the package network (docker.rs SYSTEM_ALIAS).
     allowedHosts: ['brxsys-system'],
     proxy: {
-      '/api': backendUrl,
+      // ws: dev clients connect their tunnel at /api/tunnels/connect.
+      '/api': { target: backendUrl, ws: true },
       // Packages, including their WebSockets. xfwd passes the browser's address on to them.
       '/pkg': { target: backendUrl, ws: true, xfwd: true },
     },

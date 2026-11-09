@@ -42,7 +42,6 @@ pub fn router() -> Router<AppState> {
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub id: i64,
-    #[allow(dead_code)]
     pub username: String,
 }
 

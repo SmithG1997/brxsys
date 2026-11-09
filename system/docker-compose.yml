@@ -37,6 +37,17 @@ services:
       - pnpm-store:/home/dev/.local/share/pnpm
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/home/dev/target
+    networks:
+      default:
+      # Dev clients on this host reach the system here (see dev-client/).
+      brxsys:
+        aliases:
+          - brxsys-system
+
+networks:
+  # Shared with dev clients running on this host. Create it once: docker network create brxsys
+  brxsys:
+    external: true
 
 volumes:
   node-modules:

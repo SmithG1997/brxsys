@@ -5,6 +5,7 @@ mod error;
 mod packages;
 mod proxy;
 mod settings;
+mod tunnels;
 mod users;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -37,6 +38,7 @@ struct AppState {
     jwt: Arc<auth::Jwt>,
     packages: Arc<packages::Manager>,
     proxy: proxy::HttpClient,
+    tunnels: Arc<tunnels::Registry>,
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Health>) {
@@ -66,6 +68,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .nest("/auth", auth::router())
         .nest("/packages", packages::router())
         .nest("/tokens", auth::api_tokens::router())
+        .nest("/tunnels", tunnels::router())
         .with_state(state.clone());
     let router = Router::new()
         .nest("/api", api)
@@ -144,8 +147,9 @@ async fn main() {
     let docker = docker::Docker::init(&data_dir, system_id)
         .await
         .expect("failed to set up Docker (is /var/run/docker.sock mounted?)");
+    let tunnels = Arc::new(tunnels::Registry::default());
     let packages = Arc::new(
-        packages::Manager::new(db.clone(), docker, data_dir)
+        packages::Manager::new(db.clone(), docker, data_dir, Arc::clone(&tunnels))
             .await
             .expect("failed to set up the package manager"),
     );
@@ -168,6 +172,7 @@ async fn main() {
                 jwt,
                 packages,
                 proxy: proxy::client(),
+                tunnels,
             },
             static_dir,
         )

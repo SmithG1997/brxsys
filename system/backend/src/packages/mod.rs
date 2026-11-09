@@ -24,8 +24,9 @@ use sqlx::SqlitePool;
 use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 
-use self::{manifest::Manifest, repo::PackageRow};
-use crate::{AppState, auth::AuthUser, docker::Docker, error::ApiError};
+pub use self::manifest::Manifest;
+use self::repo::PackageRow;
+use crate::{AppState, auth::AuthUser, docker::Docker, error::ApiError, tunnels};
 
 pub struct Manager {
     db: SqlitePool,
@@ -35,6 +36,8 @@ pub struct Manager {
     lock: Mutex<()>,
     /// Where the proxy sends each package's requests: `host:port` on the package network.
     upstreams: RwLock<HashMap<String, String>>,
+    /// Connected dev tunnels; a package can't take a name a tunnel is using.
+    tunnels: Arc<tunnels::Registry>,
 }
 
 /// A package as the API returns it.
@@ -54,7 +57,12 @@ pub struct PackageView {
 }
 
 impl Manager {
-    pub async fn new(db: SqlitePool, docker: Docker, data_dir: PathBuf) -> Result<Self, ApiError> {
+    pub async fn new(
+        db: SqlitePool,
+        docker: Docker,
+        data_dir: PathBuf,
+        tunnels: Arc<tunnels::Registry>,
+    ) -> Result<Self, ApiError> {
         // Uploads land here; whatever is left over is from installs interrupted by a restart.
         let tmp = data_dir.join("tmp");
         match tokio::fs::remove_dir_all(&tmp).await {
@@ -78,6 +86,7 @@ impl Manager {
             data_dir,
             lock: Mutex::new(()),
             upstreams: RwLock::new(upstreams),
+            tunnels,
         })
     }
 
@@ -164,6 +173,11 @@ impl Manager {
         }
 
         let _guard = self.lock.lock().await;
+        if self.tunnels.contains(name) {
+            return Err(ApiError::Conflict(format!(
+                "a dev tunnel named {name} is connected"
+            )));
+        }
         let previous = repo::find(&self.db, name).await?;
 
         let image_id = runtime::load_image(

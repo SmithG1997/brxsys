@@ -30,3 +30,14 @@ services:
       - ./data:/data
       # Runs the package containers. The entrypoint joins the socket's group, whatever its gid on this host.
       - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      default:
+      # Dev clients on this host reach the system here (see dev-client/).
+      brxsys:
+        aliases:
+          - brxsys-system
+
+networks:
+  # Shared with dev clients running on this host. Create it once: docker network create brxsys
+  brxsys:
+    external: true
