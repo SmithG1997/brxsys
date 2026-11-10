@@ -44,10 +44,24 @@ export type Session = {
   running: boolean
 }
 
+export type TextBlock = { type: 'text'; text: string }
+export type ThinkingBlock = { type: 'thinking'; thinking: string }
+/** A call of one of the tools packages give the agent, in a reply. */
+export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+/** What a call gave, in the user message after the reply. */
+export type ToolResultBlock = {
+  type: 'tool_result'
+  tool_use_id: string
+  content: TextBlock[]
+  is_error?: boolean
+}
+
 export type ContentBlock =
-  | { type: 'text'; text: string }
-  | { type: 'thinking'; thinking: string }
-  | { type: string; [key: string]: unknown }
+  | TextBlock
+  | ThinkingBlock
+  | ToolUseBlock
+  | ToolResultBlock
+  | { type: 'unknown'; [key: string]: unknown }
 
 export type Message = {
   id: number
@@ -61,6 +75,7 @@ export type RunEvent =
   | { type: 'message'; message: Message }
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
   | { type: 'error'; message: string }
   | { type: 'done' }
 
@@ -147,16 +162,49 @@ export const api = {
 /** The text of a message's text blocks. */
 export function messageText(message: Pick<Message, 'content'>): string {
   return message.content
-    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .filter((block): block is TextBlock => block.type === 'text')
     .map((block) => block.text)
     .join('\n\n')
 }
 
-/** The reasoning that came with a reply, if the provider showed any. */
-export function messageThinking(message: Pick<Message, 'content'>): string {
-  return message.content
-    .filter((block): block is { type: 'thinking'; thinking: string } => block.type === 'thinking')
-    .map((block) => block.thinking)
-    .filter(Boolean)
-    .join('\n\n')
+/** Whether it's only the results of the reply's tool calls, not something the user wrote. */
+export function isToolResults(message: Pick<Message, 'role' | 'content'>): boolean {
+  return (
+    message.role === 'user' &&
+    message.content.length > 0 &&
+    message.content.every((block) => block.type === 'tool_result')
+  )
+}
+
+/** The tool calls' results, by call id. */
+export function toolResults(messages: Pick<Message, 'content'>[]): Map<string, ToolResultBlock> {
+  const results = new Map<string, ToolResultBlock>()
+  for (const message of messages) {
+    for (const block of message.content) {
+      if (block.type === 'tool_result') results.set(block.tool_use_id, block)
+    }
+  }
+  return results
+}
+
+/** A run's reply as it comes: text and thinking run on until another kind of block comes. */
+export function addToReply(blocks: ContentBlock[], event: RunEvent): ContentBlock[] {
+  const last = blocks.at(-1)
+  if (event.type === 'text') {
+    return last?.type === 'text'
+      ? [...blocks.slice(0, -1), { type: 'text', text: last.text + event.text }]
+      : [...blocks, { type: 'text', text: event.text }]
+  }
+  if (event.type === 'thinking') {
+    return last?.type === 'thinking'
+      ? [
+          ...blocks.slice(0, -1),
+          { type: 'thinking', thinking: last.thinking + event.thinking },
+        ]
+      : [...blocks, { type: 'thinking', thinking: event.thinking }]
+  }
+  if (event.type === 'tool_use') {
+    return [...blocks, { type: 'tool_use', id: event.id, name: event.name, input: event.input }]
+  }
+  return blocks
 }

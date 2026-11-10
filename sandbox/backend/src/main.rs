@@ -1,6 +1,8 @@
 mod error;
 mod incus;
+mod shells;
 mod system;
+mod tools;
 mod user;
 mod vms;
 
@@ -22,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 pub struct AppState {
     pub incus: incus::Incus,
     pub vms: Arc<vms::Vms>,
+    pub shells: Arc<shells::Shells>,
 }
 
 #[derive(Serialize)]
@@ -96,7 +99,11 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .route("/status", get(status))
         .merge(vms::router());
-    let router = Router::new().nest("/api", api).with_state(state);
+    // The app's own API under /api; the tool API (for the agent) at its own paths.
+    let router = Router::new()
+        .nest("/api", api)
+        .merge(tools::router())
+        .with_state(state);
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
@@ -149,7 +156,9 @@ async fn main() {
     let state = AppState {
         incus: incus::Incus::new(incus_dir.join("unix.socket")),
         vms: Arc::new(vms::Vms::new(vnc_dir)),
+        shells: Arc::default(),
     };
+    state.shells.sweep();
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

@@ -8,7 +8,7 @@ use std::{fmt, path::PathBuf};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Method, Request,
+    HeaderMap, Method, Request, StatusCode,
     header::{CONTENT_TYPE, HOST},
 };
 use hyper_util::rt::TokioIo;
@@ -66,12 +66,14 @@ impl Incus {
         })
     }
 
-    pub async fn request(
+    /// One request as it is; its answer's status, headers and body.
+    async fn send(
         &self,
         method: Method,
         path: &str,
-        body: Option<&Value>,
-    ) -> Result<Answer, Error> {
+        headers: &[(&str, String)],
+        body: Bytes,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), Error> {
         let stream = self.connect().await?;
         let talk = |err: hyper::Error| Error::unreachable(format!("couldn't talk to Incus: {err}"));
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -79,39 +81,118 @@ impl Incus {
             .map_err(talk)?;
         tokio::spawn(connection);
 
-        let body = body.map(|body| body.to_string()).unwrap_or_default();
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, "incus")
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .expect("a valid request");
+            .header(HOST, "incus");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let request = request
+            .body(Full::new(body))
+            .map_err(|err| Error::unreachable(format!("couldn't make the request: {err}")))?;
         let response = sender.send_request(request).await.map_err(talk)?;
-        let body = response
-            .into_body()
+        let (parts, body) = response.into_parts();
+        let body = body
             .collect()
             .await
             .map_err(|err| Error::unreachable(format!("couldn't read Incus' answer: {err}")))?
             .to_bytes();
+        Ok((parts.status, parts.headers, body))
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Answer, Error> {
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let json = [(CONTENT_TYPE.as_str(), "application/json".to_owned())];
+        let (_, _, body) = self.send(method, path, &json, Bytes::from(body)).await?;
         let answer: Value = serde_json::from_slice(&body)
             .map_err(|err| Error::unreachable(format!("Incus answered something else: {err}")))?;
-        match answer["type"].as_str() {
-            Some("error") => Err(Error {
-                status: answer["error_code"]
-                    .as_u64()
-                    .map_or(500, |code| code as u16),
-                message: answer["error"]
-                    .as_str()
-                    .unwrap_or("unknown error")
-                    .to_owned(),
-            }),
-            Some("async") => Ok(Answer::Async {
-                operation: answer["operation"].as_str().unwrap_or_default().to_owned(),
-                metadata: answer["metadata"].clone(),
-            }),
-            _ => Ok(Answer::Sync(answer["metadata"].clone())),
+        answer_of(&answer)
+    }
+
+    /// A file in an instance (through its agent, in a VM): its contents, or a directory's entries.
+    pub async fn read_file(&self, instance: &str, path: &str) -> Result<Entry, Error> {
+        let url = files_url(instance, path);
+        let (status, headers, body) = self.send(Method::GET, &url, &[], Bytes::new()).await?;
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        // Errors, and a directory's entries, come as JSON answers.
+        let is_json = header(CONTENT_TYPE.as_str()).starts_with("application/json");
+        if !status.is_success() || is_json {
+            let answer: Value = serde_json::from_slice(&body).map_err(|err| {
+                Error::unreachable(format!("Incus answered something else: {err}"))
+            })?;
+            if let Answer::Sync(entries) = answer_of(&answer)? {
+                let entries = entries
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.as_str().map(str::to_owned))
+                    .collect();
+                return Ok(Entry::Directory(entries));
+            }
         }
+        let number = |name: &str, radix| u32::from_str_radix(&header(name), radix).ok();
+        Ok(match header("x-incus-type").as_str() {
+            "directory" => Entry::Directory(Vec::new()),
+            "symlink" => Entry::Symlink(String::from_utf8_lossy(&body).trim().to_owned()),
+            _ => Entry::File {
+                contents: body,
+                owner: Owner {
+                    uid: number("x-incus-uid", 10).unwrap_or(0),
+                    gid: number("x-incus-gid", 10).unwrap_or(0),
+                    mode: number("x-incus-mode", 8).unwrap_or(0o644),
+                },
+            },
+        })
+    }
+
+    /// Writes a file in an instance, replacing it if it's there. Its directory must exist.
+    pub async fn write_file(
+        &self,
+        instance: &str,
+        path: &str,
+        contents: Bytes,
+        owner: Owner,
+    ) -> Result<(), Error> {
+        let url = files_url(instance, path);
+        let headers = [
+            ("x-incus-type", "file".to_owned()),
+            ("x-incus-write", "overwrite".to_owned()),
+            ("x-incus-uid", owner.uid.to_string()),
+            ("x-incus-gid", owner.gid.to_string()),
+            ("x-incus-mode", format!("{:04o}", owner.mode)),
+            (CONTENT_TYPE.as_str(), "application/octet-stream".to_owned()),
+        ];
+        let (_, _, body) = self.send(Method::POST, &url, &headers, contents).await?;
+        let answer: Value = serde_json::from_slice(&body)
+            .map_err(|err| Error::unreachable(format!("Incus answered something else: {err}")))?;
+        answer_of(&answer).map(|_| ())
+    }
+
+    /// Makes a directory in an instance, owned by root; its parent must exist.
+    pub async fn make_dir(&self, instance: &str, path: &str) -> Result<(), Error> {
+        let url = files_url(instance, path);
+        let headers = [
+            ("x-incus-type", "directory".to_owned()),
+            ("x-incus-uid", "0".to_owned()),
+            ("x-incus-gid", "0".to_owned()),
+            ("x-incus-mode", "0755".to_owned()),
+        ];
+        let (_, _, body) = self.send(Method::POST, &url, &headers, Bytes::new()).await?;
+        let answer: Value = serde_json::from_slice(&body)
+            .map_err(|err| Error::unreachable(format!("Incus answered something else: {err}")))?;
+        answer_of(&answer).map(|_| ())
     }
 
     /// `GET` an API path, e.g. `/1.0`; returns its `metadata`.
@@ -163,5 +244,76 @@ impl Incus {
             .await
             .map_err(|err| Error::unreachable(format!("couldn't connect to Incus: {err}")))?;
         Ok(socket)
+    }
+}
+
+/// What an answer says: its metadata, the operation it started, or its error.
+fn answer_of(answer: &Value) -> Result<Answer, Error> {
+    match answer["type"].as_str() {
+        Some("error") => Err(Error {
+            status: answer["error_code"]
+                .as_u64()
+                .map_or(500, |code| code as u16),
+            message: answer["error"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_owned(),
+        }),
+        Some("async") => Ok(Answer::Async {
+            operation: answer["operation"].as_str().unwrap_or_default().to_owned(),
+            metadata: answer["metadata"].clone(),
+        }),
+        _ => Ok(Answer::Sync(answer["metadata"].clone())),
+    }
+}
+
+/// What's at a path in an instance.
+pub enum Entry {
+    File { contents: Bytes, owner: Owner },
+    /// Its entries' names.
+    Directory(Vec<String>),
+    /// Where it points.
+    Symlink(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl Owner {
+    pub const ROOT: Self = Self {
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+    };
+}
+
+fn files_url(instance: &str, path: &str) -> String {
+    format!("/1.0/instances/{instance}/files?path={}", encode(path))
+}
+
+/// Percent-encodes a query value, keeping `/` as it is.
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_paths() {
+        assert_eq!(encode("/root/a b&c=é.txt"), "/root/a%20b%26c%3D%C3%A9.txt");
     }
 }

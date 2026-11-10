@@ -67,13 +67,14 @@ struct MessageRow {
     created_at: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Message {
     id: i64,
     /// `user` or `assistant`.
     pub role: String,
-    /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`, as in the provider API; a reply
-    /// may start with a `thinking` block.
+    /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`, as in the provider API. A reply
+    /// may have `thinking` and `tool_use` blocks, and a user message may hold only the
+    /// `tool_result`s of the reply before it.
     pub content: Value,
     created_at: String,
 }
@@ -302,6 +303,7 @@ async fn send(
 
     let request = runs::Request {
         session: id,
+        user: user.0,
         provider,
         model: model_id,
         effort,
@@ -309,12 +311,7 @@ async fn send(
     };
     let events = state
         .runs
-        .start(
-            state.db.clone(),
-            state.providers.clone(),
-            request,
-            RunEvent::Message(sent.into()),
-        )
+        .start(state.run_context(), request, RunEvent::Message(sent.into()))
         .ok_or_else(already_running)?;
     Ok(runs::sse(events).into_response())
 }
@@ -345,14 +342,15 @@ fn already_running() -> ApiError {
     ApiError::Conflict("a reply is still on the way".into())
 }
 
-/// Stores a run's reply and marks the session's activity.
-pub async fn store_reply(
+/// Stores a message of a run (a reply, or tool results) and marks the session's activity.
+pub async fn store_message(
     db: &sqlx::SqlitePool,
     session: i64,
+    role: &str,
     content: &Value,
 ) -> Result<Message, ApiError> {
     let mut tx = db.begin().await?;
-    let reply = insert_message(&mut *tx, session, "assistant", content).await?;
+    let reply = insert_message(&mut *tx, session, role, content).await?;
     touch(&mut *tx, session, &reply.created_at).await?;
     tx.commit().await?;
     Ok(reply)

@@ -3,5 +3,10 @@
   "version": "0.1.0",
   "icon": "icon.svg",
   "port": 8080,
-  "permissions": ["privileged"]
+  "permissions": [
+    "privileged"
+  ],
+  "labels": {
+    "brxsys.ai-tools": "1"
+  }
 }

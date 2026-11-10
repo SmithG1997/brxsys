@@ -1,5 +1,6 @@
 mod account;
 mod claude;
+mod mcp;
 mod messages;
 mod models;
 mod system;
@@ -83,10 +84,13 @@ async fn main() {
     let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
     let claude = env::var_os("CLAUDE_BIN").map_or_else(|| "claude".into(), PathBuf::from);
     let workdir = data_dir.join("work");
+    let bridge = mcp::Bridge::start()
+        .await
+        .expect("failed to start the MCP bridge");
     std::fs::create_dir_all(&workdir).expect("failed to create the work dir");
     let state = AppState {
         account: account::Account::load(data_dir.join("claude-token"), claude),
-        sessions: claude::Sessions::new(workdir),
+        sessions: claude::Sessions::new(workdir, bridge),
     };
 
     let listener = tokio::net::TcpListener::bind(addr)

@@ -11,9 +11,10 @@
 //!   `stop`, or an `error`. A request that can't be answered at all (unknown model, bad request) is
 //!   refused with an HTTP error and `{ "error": "..." }` instead.
 //!
-//! Tools come later. They're planned as additions: `tools` in the request, `tool_use` and
-//! `tool_result` content blocks, a `tool_use` event and stop reason. So the types are open where
-//! that matters: unknown block, event and stop kinds read as `Unknown`, for callers to skip.
+//! Tools: the request's `tools` may be called. The answer then has `tool_use` events and stops
+//! with `tool_use`; the caller runs the calls and asks again with the reply and a user message of
+//! `tool_result` blocks. The types are open where that matters: unknown block, event and stop
+//! kinds read as `Unknown`, for callers to skip.
 
 mod messages;
 mod models;

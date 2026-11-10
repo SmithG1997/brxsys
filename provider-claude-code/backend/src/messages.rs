@@ -57,11 +57,25 @@ fn check(request: &MessagesRequest) -> Result<(), String> {
             effort.as_str()
         ));
     }
-    if !request.tools.is_empty() {
-        return Err("tools aren't supported yet".into());
+    if let Some(tool) = request.tools.iter().find(|tool| !valid_tool_name(&tool.name)) {
+        return Err(format!("invalid tool name {:?}", tool.name));
     }
     match request.messages.last() {
-        Some(last) if last.role == Role::User && !last.text().trim().is_empty() => Ok(()),
-        _ => Err("the conversation must end with a user message with text".into()),
+        Some(last)
+            if last.role == Role::User
+                && (!last.text().trim().is_empty() || last.tool_results().next().is_some()) =>
+        {
+            Ok(())
+        }
+        _ => Err("the conversation must end with a user message with text or tool results".into()),
     }
+}
+
+/// What Claude takes, with room for the MCP server's prefix.
+fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() + crate::mcp::TOOL_PREFIX.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }

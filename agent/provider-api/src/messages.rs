@@ -17,7 +17,9 @@ pub struct MessagesRequest {
     /// The whole conversation, oldest first, ending with the user's message: providers keep no
     /// state they need (see `session`).
     pub messages: Vec<Message>,
-    /// Tools the model may call. None yet: a provider refuses a request that has some.
+    /// Tools the model may call. A reply that calls some ends with `tool_use` events and the stop
+    /// reason `tool_use`; the next request then carries the reply and a user message with a
+    /// `tool_result` for each call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
     /// The caller's id for this conversation. A provider may use it to continue where the last
@@ -53,6 +55,28 @@ impl Message {
     }
 }
 
+impl Message {
+    /// The tool calls in it, in order.
+    pub fn tool_uses(&self) -> impl Iterator<Item = (&str, &str, &Value)> {
+        self.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } => Some((id.as_str(), name.as_str(), input)),
+            _ => None,
+        })
+    }
+
+    /// The tool results in it, in order.
+    pub fn tool_results(&self) -> impl Iterator<Item = (&str, &[ContentBlock], bool)> {
+        self.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some((tool_use_id.as_str(), content.as_slice(), *is_error)),
+            _ => None,
+        })
+    }
+}
+
 /// A piece of a message, shaped like Anthropic's: `{"type": "text", "text": "..."}`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -65,12 +89,29 @@ pub enum ContentBlock {
     Thinking {
         thinking: String,
     },
+    /// A call of one of the request's tools, in an assistant message.
+    ToolUse {
+        /// The provider's id for the call, unique in the conversation.
+        id: String,
+        name: String,
+        /// An object, as the tool's `input_schema` describes.
+        input: Value,
+    },
+    /// What a tool call gave, in the user message after the call.
+    ToolResult {
+        tool_use_id: String,
+        /// Text blocks.
+        content: Vec<ContentBlock>,
+        /// Whether the call failed; the content says why.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_error: bool,
+    },
     /// A kind from a newer version of the API.
     #[serde(other)]
     Unknown,
 }
 
-/// A tool the model may call. Not used yet.
+/// A tool the model may call.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Tool {
     pub name: String,
@@ -87,6 +128,13 @@ pub enum Event {
     Text { text: String },
     /// More of the reasoning.
     Thinking { thinking: String },
+    /// A complete tool call, in the order of the reply. The answer then ends with the stop reason
+    /// `tool_use`.
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
     /// Tokens the answer took, sent once before `stop`.
     Usage(Usage),
     /// The answer is complete; the last event.
@@ -107,6 +155,7 @@ impl Event {
         match self {
             Self::Text { .. } => "text",
             Self::Thinking { .. } => "thinking",
+            Self::ToolUse { .. } => "tool_use",
             Self::Usage(_) => "usage",
             Self::Stop { .. } => "stop",
             Self::Error { .. } => "error",
@@ -134,6 +183,8 @@ pub struct Usage {
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     EndTurn,
+    /// The reply calls tools: their results are wanted next.
+    ToolUse,
     MaxTokens,
     Refusal,
     #[serde(other)]
@@ -179,7 +230,28 @@ mod tests {
                 cache_write: 0
             })
         );
-        let later: Event = serde_json::from_value(json!({"type": "tool_use", "id": "x"})).unwrap();
+        let later: Event = serde_json::from_value(json!({"type": "citation", "id": "x"})).unwrap();
         assert_eq!(later, Event::Unknown);
+    }
+
+    #[test]
+    fn reads_and_writes_tool_blocks() {
+        let message: Message = serde_json::from_value(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]},
+            {"type": "tool_result", "tool_use_id": "t2", "content": [], "is_error": true},
+        ]}))
+        .unwrap();
+        let results: Vec<_> = message.tool_results().map(|(id, _, error)| (id, error)).collect();
+        assert_eq!(results, [("t1", false), ("t2", true)]);
+        assert_eq!(
+            serde_json::to_value(&message.content[0]).unwrap(),
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]})
+        );
+        let call: Event = serde_json::from_value(
+            json!({"type": "tool_use", "id": "t1", "name": "x", "input": {"a": 1}}),
+        )
+        .unwrap();
+        assert_eq!(call.name(), "tool_use");
+        assert!(!call.is_last());
     }
 }

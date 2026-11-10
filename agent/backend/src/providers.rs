@@ -2,7 +2,7 @@
 //! the system's proxy (see `brxsys-provider-api`). A provider that doesn't say what models it has,
 //! or has none (e.g. it isn't signed in), isn't offered.
 
-use std::{env, time::Duration};
+use std::time::Duration;
 
 use axum::{Json, Router, extract::State, routing::get};
 use brxsys_provider_api::{
@@ -10,20 +10,21 @@ use brxsys_provider_api::{
     sse,
 };
 use futures_util::{Stream, StreamExt, future::join_all};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::{AppState, user::User};
+use crate::{
+    AppState,
+    system_api::{Package, SystemApi},
+    user::User,
+};
 
 /// How long a provider gets to list its models; a slow one is left out rather than holding up the
 /// page.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Talks to the system: its address and the package's token come in BRXSYS_URL and BRXSYS_TOKEN.
 #[derive(Clone)]
 pub struct Providers {
-    system: Option<(String, String)>,
-    http: reqwest::Client,
+    api: SystemApi,
 }
 
 #[derive(Serialize)]
@@ -36,50 +37,18 @@ pub struct Provider {
     models: Vec<Model>,
 }
 
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    kind: String,
-}
-
 impl Providers {
-    pub fn from_env() -> Self {
-        let var = |name| {
-            env::var(name)
-                .ok()
-                .filter(|value: &String| !value.is_empty())
-        };
-        let system = var("BRXSYS_URL")
-            .map(|url| url.trim_end_matches('/').to_owned())
-            .zip(var("BRXSYS_TOKEN"));
-        if system.is_none() {
-            tracing::warn!("BRXSYS_URL or BRXSYS_TOKEN isn't set; no providers can be found");
-        }
-        Self {
-            system,
-            // No overall timeout: answers stream for as long as the model writes.
-            http: reqwest::Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .build()
-                .expect("failed to build the HTTP client"),
-        }
+    pub fn new(api: SystemApi) -> Self {
+        Self { api }
     }
 
     /// The providers that answer with models, by name.
     pub async fn list(&self) -> Vec<Provider> {
-        let Some((url, token)) = &self.system else {
+        let Ok((url, token)) = self.api.system() else {
             return Vec::new();
         };
-        let packages: Vec<Package> = match self
-            .http
-            .get(format!("{url}/api/packages?label={LABEL}={VERSION}"))
-            .timeout(LIST_TIMEOUT)
-            .bearer_auth(token)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-        {
-            Ok(response) => response.json().await.unwrap_or_default(),
+        let packages = match self.api.packages(LABEL, VERSION).await {
+            Ok(packages) => packages,
             Err(err) => {
                 tracing::warn!(%err, "couldn't list the providers");
                 return Vec::new();
@@ -88,6 +57,7 @@ impl Providers {
 
         let answers = join_all(packages.into_iter().map(|package| async move {
             let list = self
+                .api
                 .http
                 .get(format!("{url}/pkg/{}{MODELS_PATH}", package.name))
                 .timeout(LIST_TIMEOUT)
@@ -126,10 +96,11 @@ impl Providers {
         request: &MessagesRequest,
     ) -> Result<impl Stream<Item = Event> + use<>, String> {
         let (url, token) = self
-            .system
-            .as_ref()
-            .ok_or("BRXSYS_URL or BRXSYS_TOKEN isn't set, so no provider can be reached")?;
+            .api
+            .system()
+            .map_err(|err| format!("{err}, so no provider can be reached"))?;
         let response = self
+            .api
             .http
             .post(format!("{url}/pkg/{provider}{MESSAGES_PATH}"))
             .bearer_auth(token)

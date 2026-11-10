@@ -695,3 +695,99 @@ body,
 .chat-markdown th {
   font-weight: 600;
 }
+
+/* A tool call of a reply: one line, opened for its input and output. */
+.chat-tool {
+  align-self: flex-start;
+  max-width: 85%;
+  min-width: 0;
+  border: 1px solid var(--bx-line);
+  border-radius: 10px;
+  background: var(--bx-surface);
+  font-size: var(--bx-text-small);
+}
+
+.chat-tool summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  color: var(--bx-text-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.chat-tool summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-tool-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--bx-text-3);
+}
+
+.chat-tool--failed .chat-tool-icon {
+  color: var(--bx-rose);
+}
+
+.chat-tool-name {
+  flex: none;
+  font-weight: 600;
+}
+
+.chat-tool-summary {
+  overflow: hidden;
+  font-family: var(--bx-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-tool-body {
+  display: grid;
+  gap: 8px;
+  padding: 0 10px 10px;
+}
+
+.chat-tool-input {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.chat-tool-input div {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px;
+}
+
+.chat-tool-input dt {
+  color: var(--bx-text-3);
+}
+
+.chat-tool-input dd,
+.chat-tool-output {
+  margin: 0;
+  font-family: var(--bx-font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-tool-output {
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bx-surface-2);
+}
+
+.chat-tool--failed .chat-tool-output {
+  color: var(--bx-rose);
+}
+
+.chat-tool-note {
+  margin: 0;
+  color: var(--bx-text-3);
+}

@@ -6,6 +6,8 @@ mod providers;
 mod runs;
 mod sessions;
 mod system;
+mod system_api;
+mod tools;
 mod user;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -23,7 +25,18 @@ use tracing_subscriber::EnvFilter;
 pub struct AppState {
     pub db: SqlitePool,
     pub providers: providers::Providers,
+    pub tools: tools::Tools,
     pub runs: Arc<runs::Runs>,
+}
+
+impl AppState {
+    pub fn run_context(&self) -> runs::Context {
+        runs::Context {
+            db: self.db.clone(),
+            providers: self.providers.clone(),
+            tools: self.tools.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -96,9 +109,11 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, "listening");
     tokio::spawn(system::register_pages());
 
+    let system_api = system_api::SystemApi::from_env();
     let state = AppState {
         db,
-        providers: providers::Providers::from_env(),
+        providers: providers::Providers::new(system_api.clone()),
+        tools: tools::Tools::new(system_api),
         runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))

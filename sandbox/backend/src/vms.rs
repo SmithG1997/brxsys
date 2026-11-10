@@ -102,21 +102,21 @@ struct Creation {
 }
 
 #[derive(Serialize)]
-struct VmView {
-    name: String,
+pub struct VmView {
+    pub name: String,
     /// Incus' status in lowercase (running, stopped, starting, stopping, frozen, error), or
     /// `creating` and `failed` while it's being made.
-    status: String,
-    image: Option<String>,
-    cpus: Option<u32>,
+    pub status: String,
+    pub image: Option<String>,
+    pub cpus: Option<u32>,
     /// Bytes.
-    memory: Option<u64>,
+    pub memory: Option<u64>,
     /// Bytes.
-    disk: Option<u64>,
+    pub disk: Option<u64>,
     /// Its IPv4 addresses on the sandbox's network.
-    addresses: Vec<String>,
+    pub addresses: Vec<String>,
     /// Whether Incus' agent in it answers, which the terminal needs: once it has booted.
-    agent: bool,
+    pub agent: bool,
     progress: Option<String>,
     error: Option<String>,
     created_at: Option<String>,
@@ -215,7 +215,7 @@ fn parse_size(size: &str) -> Option<u64> {
 
 /// What Incus takes as an instance name, kept to lowercase as it's part of the URLs: letters,
 /// digits and dashes, starting with a letter and not ending with a dash, at most 63 characters.
-fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     name.len() <= 63
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && !name.ends_with('-')
@@ -248,6 +248,11 @@ async fn images(_user: User) -> Json<&'static [Image]> {
 }
 
 async fn list(_user: User, State(state): State<AppState>) -> Result<Json<Vec<VmView>>, ApiError> {
+    Ok(Json(all(&state).await?))
+}
+
+/// The VMs, by name, also those being made.
+pub async fn all(state: &AppState) -> Result<Vec<VmView>, ApiError> {
     let instances = state.incus.get("/1.0/instances?recursion=2").await?;
     let mut vms: BTreeMap<String, VmView> = instances
         .as_array()
@@ -261,10 +266,10 @@ async fn list(_user: User, State(state): State<AppState>) -> Result<Json<Vec<VmV
     for (name, creation) in state.vms.creating.lock().unwrap().iter() {
         vms.insert(name.clone(), VmView::creating(name, creation));
     }
-    Ok(Json(vms.into_values().collect()))
+    Ok(vms.into_values().collect())
 }
 
-async fn find(state: &AppState, name: &str) -> Result<VmView, ApiError> {
+pub async fn find(state: &AppState, name: &str) -> Result<VmView, ApiError> {
     if let Some(creation) = state.vms.creating.lock().unwrap().get(name) {
         return Ok(VmView::creating(name, creation));
     }

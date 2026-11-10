@@ -2,7 +2,10 @@ import { Banner, Button, EmptyState, Modal, useToast } from '@brxsys/ui-kit'
 import { Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  addToReply,
   api,
+  isToolResults,
+  type ContentBlock,
   type Folder,
   type Message,
   type ModelChoice,
@@ -137,13 +140,14 @@ export function ChatPage() {
         for await (const event of await start()) {
           if (event.type === 'message') {
             append(session, event.message)
-            if (event.message.role === 'user') setPending(null)
-            // The reply is stored: it shows as a message now.
-            else updateRun(session, (run) => ({ ...run, text: '', thinking: '' }))
-          } else if (event.type === 'text') {
-            updateRun(session, (run) => ({ ...run, text: run.text + event.text }))
-          } else if (event.type === 'thinking') {
-            updateRun(session, (run) => ({ ...run, thinking: run.thinking + event.thinking }))
+            if (event.message.role === 'assistant') {
+              // The reply is stored: it shows as a message now.
+              updateRun(session, (run) => ({ ...run, reply: [] }))
+            } else if (!isToolResults(event.message)) {
+              setPending(null)
+            }
+          } else if (event.type === 'text' || event.type === 'thinking' || event.type === 'tool_use') {
+            updateRun(session, (run) => ({ ...run, reply: addToReply(run.reply, event) }))
           } else if (event.type === 'error') {
             updateRun(session, (run) => ({ ...run, error: event.message }))
           }
@@ -152,7 +156,7 @@ export function ChatPage() {
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
-        updateRun(session, (run) => ({ ...run, running: false, text: '', thinking: '' }))
+        updateRun(session, (run) => ({ ...run, running: false, reply: [] }))
         setPending((current) => (current?.session === session ? null : current))
         // Its activity time and running mark changed.
         api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
@@ -305,7 +309,7 @@ export function ChatPage() {
             messages={messages}
             error={current?.error ?? null}
             pending={pending && pending.session === active ? pending.text : null}
-            reply={activeRun?.running ? { text: activeRun.text, thinking: activeRun.thinking } : null}
+            reply={activeRun?.running ? activeRun.reply : null}
             runError={activeRun?.error ?? null}
             running={activeRun?.running ?? false}
             onSend={(text) => void send(text)}
@@ -342,14 +346,13 @@ type Loaded = { session: number; messages: Message[] | null; error: string | nul
 /** A run followed on this page. */
 type Live = {
   running: boolean
-  /** The reply until it's stored. */
-  text: string
-  thinking: string
+  /** The reply until it's stored; each reply of the run in turn. */
+  reply: ContentBlock[]
   /** Why the last run failed. */
   error: string | null
 }
 
-const IDLE: Live = { running: false, text: '', thinking: '', error: null }
+const IDLE: Live = { running: false, reply: [], error: null }
 
 /** A new session's title: the start of its first message. */
 function titleFrom(text: string) {

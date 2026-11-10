@@ -1,8 +1,15 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
 import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { messageText, messageThinking, type Message } from '../api'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  isToolResults,
+  toolResults,
+  type ContentBlock,
+  type Message,
+  type ToolResultBlock,
+} from '../api'
 import { Markdown } from './Markdown'
+import { ToolCall } from './ToolCall'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
@@ -10,8 +17,8 @@ export type ConversationProps = {
   error: string | null
   /** The user's message until it's stored. */
   pending: string | null
-  /** The reply as it comes, until it's stored. */
-  reply: { text: string; thinking: string } | null
+  /** The reply as it comes, until it's stored; null when there's no run. */
+  reply: ContentBlock[] | null
   /** Why the last reply failed. */
   runError: string | null
   /** Whether a reply is on the way: sending waits, and the composer offers Stop. */
@@ -48,6 +55,11 @@ export function Conversation({
   }, [messages, pending, reply, runError])
 
   const empty = messages?.length === 0 && pending === null && reply === null
+  const results = useMemo(() => toolResults(messages ?? []), [messages])
+  // Calls of the run that haven't given a result yet: they're running.
+  const waiting = running && (messages ?? []).some((message) =>
+    message.content.some((block) => block.type === 'tool_use' && !results.has(block.id)),
+  )
 
   return (
     <section className="chat-main">
@@ -59,16 +71,22 @@ export function Conversation({
           </div>
         )}
         {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
-        {messages?.map((message) => (
-          <Bubble
-            key={message.id}
-            role={message.role}
-            text={messageText(message)}
-            thinking={messageThinking(message)}
-          />
-        ))}
+        {messages?.map(
+          (message) =>
+            !isToolResults(message) && (
+              <Blocks
+                key={message.id}
+                role={message.role}
+                blocks={message.content}
+                results={results}
+                running={running}
+              />
+            ),
+        )}
         {pending !== null && <Bubble role="user" text={pending} pending />}
-        {reply && <Bubble role="assistant" text={reply.text} thinking={reply.thinking} writing />}
+        {reply && (reply.length > 0 || !waiting) && (
+          <Blocks role="assistant" blocks={reply} results={results} running writing />
+        )}
         {runError && (
           <Banner className="chat-run-error" title="The reply failed">
             {runError}
@@ -88,6 +106,51 @@ export function Conversation({
         />
       </div>
     </section>
+  )
+}
+
+/** A message's blocks in order: reasoning folded away, text as bubbles, tool calls as rows. */
+function Blocks({
+  role,
+  blocks,
+  results,
+  running,
+  writing = false,
+}: {
+  role: Message['role']
+  blocks: ContentBlock[]
+  results: Map<string, ToolResultBlock>
+  /** The run goes on: calls without a result are running. */
+  running: boolean
+  /** Still coming: the last text ends in a caret, or there are dots before the first block. */
+  writing?: boolean
+}) {
+  const shown = blocks.filter((block) => block.type !== 'tool_result')
+  if (writing && shown.length === 0) return <Bubble role={role} text="" writing />
+  return (
+    <>
+      {shown.map((block, index) => {
+        const last = writing && index === shown.length - 1
+        if (block.type === 'text') {
+          return <Bubble key={index} role={role} text={block.text} writing={last} />
+        }
+        if (block.type === 'thinking') {
+          return <Bubble key={index} role={role} text="" thinking={block.thinking} />
+        }
+        if (block.type === 'tool_use') {
+          return (
+            <ToolCall
+              key={block.id}
+              name={block.name}
+              input={block.input}
+              result={results.get(block.id) ?? null}
+              running={running}
+            />
+          )
+        }
+        return null
+      })}
+    </>
   )
 }
 

@@ -33,7 +33,7 @@ fi
 
 (cd /app/sandbox/frontend && as_dev pnpm dev) &
 frontend=$!
-(cd /app/sandbox/backend && as_dev_backend watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/sandbox/backend && as_dev_backend watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock --watch ../../agent/tool-api/src -- cargo run) &
 backend=$!
 
 # Ends with the dev tools; incusd going down only shows in the app.

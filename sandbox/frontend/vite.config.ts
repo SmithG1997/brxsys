@@ -51,11 +51,16 @@ export default defineConfig(({ command }) => ({
     // The dev server is only reached through the dev tunnel, and other packages (the agent) will call
     // it with the system's host, e.g. brxsys-system:8080, which Vite refuses by default.
     allowedHosts: true,
+    // The backend serves the app's API (api/) and the tool API (ai/) for the agent.
     proxy: {
       [`${publicPath}api`]: {
         target: backendUrl,
         // The VMs' terminal and screen are websockets.
         ws: true,
+        rewrite: (path) => path.slice(publicPath.length - 1),
+      },
+      [`${publicPath}ai/`]: {
+        target: backendUrl,
         rewrite: (path) => path.slice(publicPath.length - 1),
       },
     },

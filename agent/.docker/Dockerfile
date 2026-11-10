@@ -32,8 +32,10 @@ RUN case "${TARGETARCH}" in \
     esac \
  && echo "${arch}-unknown-linux-musl" > /rust-target \
  && rustup target add "$(cat /rust-target)"
-# The backend uses the provider-api crate next to it by path, so both keep their places.
+# The backend uses the provider-api and tool-api crates next to it by path, so they keep their
+# places.
 COPY agent/provider-api/ /src/agent/provider-api/
+COPY agent/tool-api/ /src/agent/tool-api/
 COPY agent/backend/ /src/agent/backend/
 WORKDIR /src/agent/backend
 # The caches are per arch, as both platforms may build at once. Cargo's own lock is outside the

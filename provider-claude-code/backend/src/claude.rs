@@ -1,50 +1,106 @@
-//! Answering through `claude -p`: one process per request, with no tools, streaming stream-json.
+//! Answering through `claude -p`, streaming stream-json. Built-in tools are off; the request's
+//! tools are given to it as MCP tools (see `mcp.rs`).
 //!
-//! A caller's `session` maps to a Claude Code session. When a request continues the conversation
-//! exactly as the last answer left it, that session is resumed with only the new message, so
-//! Claude Code keeps its history and prompt cache. Otherwise (no session id, a restart, an edited
-//! or compacted conversation) a new session starts from the conversation written out as text.
+//! A caller's `session` maps to a Claude Code session, three ways:
+//! - **Waiting:** a reply that calls tools ends the answer, but `claude` goes on: it waits inside
+//!   the tool calls. When the next request brings exactly their results, they answer the calls and
+//!   the same process streams on.
+//! - **Resumed:** when a request continues the conversation as the last answer left it, with a new
+//!   message, that session is resumed with only the message, so Claude Code keeps its history and
+//!   prompt cache.
+//! - **Fresh:** otherwise (no session id, a restart, an edited or compacted conversation), a new
+//!   session starts from the conversation written out as text, tool calls included.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use brxsys_provider_api::{Event, MessagesRequest, Role, StopReason, Usage};
-use serde_json::Value;
+use brxsys_provider_api::{ContentBlock, Event, Message, MessagesRequest, Role, StopReason, Usage};
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    process::{Child, Command},
     sync::mpsc,
+    task::JoinHandle,
 };
 
-use crate::account::Account;
+use crate::{
+    account::Account,
+    mcp::{self, Bridge},
+};
 
 /// How much of stderr is kept, for when `claude` fails without saying why on stdout.
 const STDERR_TAIL: usize = 2000;
+/// How long a `claude` waits in its tool calls for their results before it's given up. More than
+/// the agent waits for a tool.
+const WAIT_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// What `claude` waits for one MCP call, in ms: longer than the wait above, so it's never what ends
+/// it.
+const MCP_TOOL_TIMEOUT: &str = "3600000";
 
 pub struct Sessions {
     /// Where every run starts. Claude Code files its sessions by working directory, so it must
-    /// stay the same for them to resume; with no tools, it's never read.
+    /// stay the same for them to resume; with no file tools, it's never read.
     workdir: PathBuf,
+    bridge: Arc<Bridge>,
     conversations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Conversation>>>>,
 }
 
-/// A caller's conversation as Claude Code has it: its session, and the turns it holds.
+/// A caller's conversation as Claude Code has it.
 #[derive(Default)]
 struct Conversation {
+    /// Its session, and the messages the session holds.
     claude_session: Option<String>,
-    turns: Vec<Turn>,
+    transcript: Vec<Fingerprint>,
+    waiting: Option<Waiting>,
+    /// Counts the waits, so the limit of an old one doesn't end a newer one.
+    waits: u64,
 }
 
-type Turn = (Role, String);
+/// A `claude` waiting in tool calls for their results.
+struct Waiting {
+    process: Process,
+    /// The calls' ids.
+    calls: Vec<String>,
+    number: u64,
+}
+
+/// What tells messages apart, for whether a request goes on from where Claude Code is.
+#[derive(PartialEq, Eq, Debug)]
+struct Fingerprint {
+    role: Role,
+    text: String,
+    tool_uses: Vec<String>,
+    tool_results: Vec<String>,
+}
+
+impl Fingerprint {
+    fn of(message: &Message) -> Self {
+        Self {
+            role: message.role,
+            text: message.text(),
+            tool_uses: message.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+            tool_results: message
+                .tool_results()
+                .map(|(id, _, _)| id.to_owned())
+                .collect(),
+        }
+    }
+}
+
+fn fingerprints(messages: &[Message]) -> Vec<Fingerprint> {
+    messages.iter().map(Fingerprint::of).collect()
+}
 
 impl Sessions {
-    pub fn new(workdir: PathBuf) -> Arc<Self> {
+    pub fn new(workdir: PathBuf, bridge: Arc<Bridge>) -> Arc<Self> {
         Arc::new(Self {
             workdir,
+            bridge,
             conversations: Mutex::default(),
         })
     }
@@ -73,13 +129,7 @@ pub async fn answer(
             .await;
         return;
     };
-
-    let mut turns: Vec<Turn> = request
-        .messages
-        .iter()
-        .map(|message| (message.role, message.text()))
-        .collect();
-    let (_, prompt) = turns.pop().expect("checked by the handler");
+    let (last, earlier) = request.messages.split_last().expect("checked by the handler");
 
     // One answer at a time per conversation: a new request waits for the last one, which ends as
     // soon as its caller has gone.
@@ -91,65 +141,159 @@ pub async fn answer(
         Some(conversation) => Some(conversation.lock().await),
         None => None,
     };
-
-    let resume = held
+    let goes_on = held
         .as_deref()
-        .and_then(|held| held.claude_session.clone().filter(|_| held.turns == turns));
-    let claude_session = resume
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let input = match resume {
-        Some(_) => prompt.clone(),
-        None => render(&turns, &prompt),
+        .is_some_and(|held| held.transcript == fingerprints(earlier));
+
+    // The results for a waiting `claude`: they answer its calls.
+    let waiting = held.as_deref_mut().and_then(|held| held.waiting.take());
+    let mut process = match waiting {
+        Some(waiting) if goes_on && answers(last, &waiting.calls) => {
+            let endpoint = waiting.process.endpoint.as_ref().map(|opened| &opened.endpoint);
+            for (id, content, is_error) in last.tool_results() {
+                if let Some(endpoint) = endpoint {
+                    endpoint.answer(id, content, is_error);
+                }
+            }
+            tracing::debug!(session = request.session.as_deref(), "continuing");
+            Some(waiting.process)
+        }
+        // Anything else: it isn't wanted any more.
+        _ => None,
     };
-    tracing::debug!(
-        session = request.session.as_deref(),
-        resume = resume.is_some(),
-        turns = turns.len(),
-        "answering"
-    );
+
+    let claude_session = match process {
+        Some(_) => held
+            .as_deref()
+            .and_then(|held| held.claude_session.clone())
+            .unwrap_or_default(),
+        None => {
+            let resume = held
+                .as_deref()
+                .and_then(|held| held.claude_session.clone())
+                .filter(|_| goes_on && last.tool_results().next().is_none());
+            let claude_session = resume
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let input = match resume {
+                Some(_) => last.text(),
+                None => render(earlier, last),
+            };
+            tracing::debug!(
+                session = request.session.as_deref(),
+                resume = resume.is_some(),
+                messages = request.messages.len(),
+                "answering"
+            );
+            let start = Start {
+                claude: account.claude().into(),
+                workdir: sessions.workdir.clone(),
+                token,
+                session: claude_session.clone(),
+                resume: resume.is_some(),
+            };
+            match start.spawn(&request, &input, &sessions.bridge) {
+                Ok(started) => process = Some(started),
+                Err(message) => {
+                    let _ = tx
+                        .send(Event::Error {
+                            message,
+                            retryable: true,
+                        })
+                        .await;
+                }
+            }
+            claude_session
+        }
+    };
     if let Some(held) = held.as_deref_mut() {
         // Until this answer is complete, the session isn't known to match anything.
         held.claude_session = None;
     }
-
-    let run = Run {
-        claude: account.claude().into(),
-        workdir: sessions.workdir.clone(),
-        token,
-        session: claude_session.clone(),
-        resume: resume.is_some(),
+    let Some(mut process) = process else {
+        return;
     };
-    match run.stream(&request, &input, &tx).await {
-        Ok(reply) => {
-            if let Some(held) = held.as_deref_mut() {
-                turns.push((Role::User, prompt));
-                turns.push((Role::Assistant, reply));
-                held.turns = turns;
+
+    let mut reply = Vec::new();
+    let outcome = process.stream(&tx, &mut reply).await;
+    let reply = Message {
+        role: Role::Assistant,
+        content: reply,
+    };
+    match outcome {
+        Outcome::Paused | Outcome::Done => {
+            if let (Some(held), Some(conversation)) = (held.as_deref_mut(), &conversation) {
+                let mut transcript = fingerprints(&request.messages);
+                transcript.push(Fingerprint::of(&reply));
+                held.transcript = transcript;
                 held.claude_session = Some(claude_session);
+                if let Outcome::Paused = outcome {
+                    held.waits += 1;
+                    let number = held.waits;
+                    let calls = reply.tool_uses().map(|(id, _, _)| id.to_owned()).collect();
+                    held.waiting = Some(Waiting {
+                        process,
+                        calls,
+                        number,
+                    });
+                    tokio::spawn(give_up(Arc::clone(conversation), number));
+                }
             }
         }
-        Err(Failure::Failed { message, retryable }) => {
+        Outcome::Failed { message, retryable } => {
             tracing::warn!(%message, "claude failed");
             let _ = tx.send(Event::Error { message, retryable }).await;
         }
-        Err(Failure::CallerLeft) => {}
+        Outcome::CallerLeft => {}
     }
 }
 
-enum Failure {
-    Failed { message: String, retryable: bool },
+/// Whether the message is exactly the results of the calls.
+fn answers(message: &Message, calls: &[String]) -> bool {
+    let mut results: Vec<_> = message.tool_results().map(|(id, _, _)| id).collect();
+    let mut calls: Vec<_> = calls.iter().map(String::as_str).collect();
+    results.sort_unstable();
+    calls.sort_unstable();
+    message.role == Role::User
+        && message.content.len() == results.len()
+        && !results.is_empty()
+        && results == calls
+}
+
+/// Ends a wait that's still on after the limit; the session then starts fresh.
+async fn give_up(conversation: Arc<tokio::sync::Mutex<Conversation>>, number: u64) {
+    tokio::time::sleep(WAIT_LIMIT).await;
+    let mut held = conversation.lock().await;
+    if held
+        .waiting
+        .as_ref()
+        .is_some_and(|waiting| waiting.number == number)
+    {
+        tracing::debug!("giving up on a wait for tool results");
+        held.waiting = None;
+        held.claude_session = None;
+    }
+}
+
+enum Outcome {
+    /// The reply calls tools, and `claude` waits for their results.
+    Paused,
+    Done,
+    Failed {
+        message: String,
+        retryable: bool,
+    },
     CallerLeft,
 }
 
-fn failed(message: String) -> Failure {
-    Failure::Failed {
+fn failed(message: String) -> Outcome {
+    Outcome::Failed {
         message,
         retryable: true,
     }
 }
 
-struct Run {
+struct Start {
     claude: PathBuf,
     workdir: PathBuf,
     token: String,
@@ -157,25 +301,19 @@ struct Run {
     resume: bool,
 }
 
-impl Run {
-    /// Runs `claude` and sends its answer's events. Returns the reply's text.
-    async fn stream(
+impl Start {
+    fn spawn(
         &self,
         request: &MessagesRequest,
         input: &str,
-        tx: &mpsc::Sender<Event>,
-    ) -> Result<String, Failure> {
+        bridge: &Arc<Bridge>,
+    ) -> Result<Process, String> {
         let mut command = Command::new(&self.claude);
         command
             .args(["-p", "--output-format", "stream-json", "--verbose"])
             .arg("--include-partial-messages")
-            // No tools, MCP servers, skills or settings: Claude only answers.
-            .args([
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--disable-slash-commands",
-            ])
+            // No built-in tools, other MCP servers, skills or settings: only the request's tools.
+            .args(["--tools", "", "--disable-slash-commands"])
             .args(["--setting-sources", ""])
             .args(["--model", &request.model])
             .args([
@@ -188,10 +326,22 @@ impl Run {
             ])
             .current_dir(&self.workdir)
             .env("CLAUDE_CODE_OAUTH_TOKEN", &self.token)
+            .env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let endpoint = (!request.tools.is_empty()).then(|| bridge.open(request.tools.clone()));
+        match &endpoint {
+            Some(endpoint) => {
+                command
+                    .args(["--mcp-config", &endpoint.config(), "--strict-mcp-config"])
+                    .arg(format!("--allowedTools=mcp__{}", mcp::SERVER));
+            }
+            None => {
+                command.arg("--strict-mcp-config");
+            }
+        }
         if let Some(effort) = request.effort {
             command.args(["--effort", effort.as_str()]);
         }
@@ -205,7 +355,7 @@ impl Run {
 
         let mut child = command
             .spawn()
-            .map_err(|err| failed(format!("couldn't start Claude Code: {err}")))?;
+            .map_err(|err| format!("couldn't start Claude Code: {err}"))?;
         // The prompt goes in on stdin, so its length isn't limited by the command line.
         let mut stdin = child.stdin.take().expect("piped");
         let input = input.to_owned();
@@ -220,64 +370,147 @@ impl Run {
             let start = text.len().saturating_sub(STDERR_TAIL);
             text[text.floor_char_boundary(start)..].trim().to_owned()
         });
-
-        let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
-        let mut parser = Parser::default();
-        loop {
-            let line = tokio::select! {
-                line = lines.next_line() => line,
-                // Returning drops the child, which kills it.
-                () = tx.closed() => return Err(Failure::CallerLeft),
-            };
-            let Ok(Some(line)) = line else { break };
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            for event in parser.feed(&message) {
-                if tx.send(event).await.is_err() {
-                    return Err(Failure::CallerLeft);
+        // Read on their own, as the process outlives the request while it waits in tool calls.
+        let (lines_tx, lines) = mpsc::unbounded_channel();
+        let stdout = child.stdout.take().expect("piped");
+        tokio::spawn(async move {
+            let mut stdout = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = stdout.next_line().await {
+                if let Ok(message) = serde_json::from_str::<Value>(&line)
+                    && lines_tx.send(message).is_err()
+                {
+                    break;
                 }
             }
-            if let Some(result) = parser.result.take() {
-                return result;
+        });
+        Ok(Process {
+            child,
+            lines,
+            stderr,
+            parser: Parser::default(),
+            endpoint,
+        })
+    }
+}
+
+/// A running `claude`.
+struct Process {
+    /// Killed when dropped.
+    child: Child,
+    lines: mpsc::UnboundedReceiver<Value>,
+    stderr: JoinHandle<String>,
+    /// Kept across answers: it knows which messages were streamed.
+    parser: Parser,
+    endpoint: Option<mcp::Opened>,
+}
+
+impl Process {
+    /// Sends `claude`'s answer's events, gathering the reply's blocks.
+    async fn stream(&mut self, tx: &mpsc::Sender<Event>, reply: &mut Vec<ContentBlock>) -> Outcome {
+        loop {
+            let line = tokio::select! {
+                line = self.lines.recv() => line,
+                () = tx.closed() => return Outcome::CallerLeft,
+            };
+            let Some(line) = line else { break };
+            let (events, end) = self.parser.feed(&line);
+            for event in events {
+                if let (Event::ToolUse { id, name, input }, Some(endpoint)) =
+                    (&event, &self.endpoint)
+                {
+                    endpoint.endpoint.expect(id, name, input);
+                }
+                gather(reply, &event);
+                if tx.send(event).await.is_err() {
+                    return Outcome::CallerLeft;
+                }
+            }
+            if let Some(end) = end {
+                return end;
             }
         }
 
-        let status = child.wait().await.ok();
-        let stderr = stderr.await.unwrap_or_default();
-        Err(failed(match (stderr.is_empty(), status) {
+        let status = self.child.wait().await.ok();
+        let stderr = (&mut self.stderr).await.unwrap_or_default();
+        failed(match (stderr.is_empty(), status) {
             (false, _) => format!("Claude Code failed: {stderr}"),
             (true, Some(status)) => format!("Claude Code ended without an answer ({status})"),
             (true, None) => "Claude Code ended without an answer".into(),
-        }))
+        })
+    }
+}
+
+/// Adds an event to the reply's blocks, as the agent stores them: text and thinking run on until
+/// another kind of block comes.
+fn gather(reply: &mut Vec<ContentBlock>, event: &Event) {
+    match event {
+        Event::Text { text } => match reply.last_mut() {
+            Some(ContentBlock::Text { text: last }) => last.push_str(text),
+            _ => reply.push(ContentBlock::Text { text: text.clone() }),
+        },
+        Event::Thinking { thinking } => match reply.last_mut() {
+            Some(ContentBlock::Thinking { thinking: last }) => last.push_str(thinking),
+            _ => reply.push(ContentBlock::Thinking {
+                thinking: thinking.clone(),
+            }),
+        },
+        Event::ToolUse { id, name, input } => reply.push(ContentBlock::ToolUse {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        }),
+        _ => {}
     }
 }
 
 /// Turns `claude`'s stream-json lines into events.
 #[derive(Default)]
 struct Parser {
-    /// Whether the current assistant message came as deltas (`--include-partial-messages`).
-    streamed: bool,
-    /// The reply's text, from the complete assistant messages.
-    reply: Vec<String>,
+    /// The messages that came as deltas (`--include-partial-messages`), by id: their complete
+    /// `assistant` lines aren't sent again.
+    streamed: HashSet<String>,
+    message: Option<String>,
+    /// The tool call being written: its id, name and input so far.
+    tool: Option<(String, String, String)>,
+    tool_uses: usize,
     stop_reason: Option<String>,
-    /// Set by the `result` line: the reply, or why it failed.
-    result: Option<Result<String, Failure>>,
+    usage: Usage,
 }
 
 impl Parser {
-    fn feed(&mut self, message: &Value) -> Vec<Event> {
+    /// The events of a line, and how the answer ended if it did.
+    fn feed(&mut self, message: &Value) -> (Vec<Event>, Option<Outcome>) {
         match message["type"].as_str() {
             Some("stream_event") => self.stream_event(&message["event"]),
-            Some("assistant") => self.assistant(&message["message"], &message["error"]),
+            Some("assistant") => (self.assistant(&message["message"], &message["error"]), None),
             Some("result") => self.finish(message),
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         }
     }
 
-    fn stream_event(&mut self, event: &Value) -> Vec<Event> {
+    fn stream_event(&mut self, event: &Value) -> (Vec<Event>, Option<Outcome>) {
         match event["type"].as_str() {
-            Some("message_start") => self.streamed = false,
+            Some("message_start") => {
+                let message = &event["message"];
+                self.message = message["id"].as_str().map(str::to_owned);
+                self.tool_uses = 0;
+                self.stop_reason = None;
+                let usage = &message["usage"];
+                let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+                self.usage = Usage {
+                    input: count("input_tokens"),
+                    output: count("output_tokens"),
+                    cache_read: count("cache_read_input_tokens"),
+                    cache_write: count("cache_creation_input_tokens"),
+                };
+            }
+            Some("content_block_start") => {
+                let block = &event["content_block"];
+                if block["type"] == "tool_use" {
+                    let field = |key: &str| block[key].as_str().unwrap_or_default().to_owned();
+                    self.tool = Some((field("id"), field("name"), String::new()));
+                }
+            }
             Some("content_block_delta") => {
                 let delta = &event["delta"];
                 let field = |key: &str| delta[key].as_str().map(str::to_owned);
@@ -286,28 +519,66 @@ impl Parser {
                     Some("thinking_delta") => {
                         field("thinking").map(|thinking| Event::Thinking { thinking })
                     }
+                    Some("input_json_delta") => {
+                        if let (Some(tool), Some(json)) = (&mut self.tool, field("partial_json")) {
+                            tool.2.push_str(&json);
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(event) = event {
-                    self.streamed = true;
-                    return vec![event];
+                    self.streamed.extend(self.message.clone());
+                    return (vec![event], None);
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some((id, name, input)) = self.tool.take() {
+                    self.streamed.extend(self.message.clone());
+                    // Only the request's tools: they're the MCP server's.
+                    if let Some(name) = name.strip_prefix(mcp::TOOL_PREFIX) {
+                        let input = match input.trim() {
+                            "" => json!({}),
+                            input => serde_json::from_str(input).unwrap_or_else(|_| json!({})),
+                        };
+                        self.tool_uses += 1;
+                        let name = name.to_owned();
+                        return (vec![Event::ToolUse { id, name, input }], None);
+                    }
                 }
             }
             Some("message_delta") => {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_owned());
                 }
+                if let Some(output) = event["usage"]["output_tokens"].as_u64() {
+                    self.usage.output = output;
+                }
+            }
+            // A reply that calls tools ends the answer here; `claude` goes on to call them.
+            Some("message_stop")
+                if self.stop_reason.as_deref() == Some("tool_use") && self.tool_uses > 0 =>
+            {
+                let events = vec![
+                    Event::Usage(self.usage),
+                    Event::Stop {
+                        reason: StopReason::ToolUse,
+                    },
+                ];
+                return (events, Some(Outcome::Paused));
             }
             _ => {}
         }
-        Vec::new()
+        (Vec::new(), None)
     }
 
-    /// A complete assistant message. Its text is the reply's, and it's sent when it didn't come as
+    /// A complete assistant message (or a part of one). Its text is sent when it didn't come as
     /// deltas. One with an error (e.g. "Not logged in") is left to the result.
     fn assistant(&mut self, message: &Value, error: &Value) -> Vec<Event> {
-        let streamed = std::mem::replace(&mut self.streamed, false);
-        if !error.is_null() {
+        let streamed = message["id"]
+            .as_str()
+            .is_some_and(|id| self.streamed.contains(id));
+        if streamed || !error.is_null() {
             return Vec::new();
         }
         let text: String = message["content"]
@@ -318,17 +589,13 @@ impl Parser {
             .filter_map(|block| block["text"].as_str())
             .collect();
         if text.is_empty() {
-            return Vec::new();
-        }
-        self.reply.push(text.clone());
-        if streamed {
             Vec::new()
         } else {
             vec![Event::Text { text }]
         }
     }
 
-    fn finish(&mut self, result: &Value) -> Vec<Event> {
+    fn finish(&mut self, result: &Value) -> (Vec<Event>, Option<Outcome>) {
         if result["is_error"].as_bool().unwrap_or(false) {
             let message = result["result"]
                 .as_str()
@@ -338,12 +605,8 @@ impl Parser {
             // A refused sign-in won't get better by trying again.
             let status = result["api_error_status"].as_u64();
             let retryable = !matches!(status, Some(401 | 403));
-            self.result = Some(Err(Failure::Failed { message, retryable }));
-            return Vec::new();
+            return (Vec::new(), Some(Outcome::Failed { message, retryable }));
         }
-        self.result = Some(Ok(self.reply.join("\n\n")));
-        let usage = &result["usage"];
-        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
         let stop_reason = self
             .stop_reason
             .as_deref()
@@ -353,72 +616,114 @@ impl Parser {
             Some("refusal") => StopReason::Refusal,
             _ => StopReason::EndTurn,
         };
-        vec![
-            Event::Usage(Usage {
-                input: count("input_tokens"),
-                output: count("output_tokens"),
-                cache_read: count("cache_read_input_tokens"),
-                cache_write: count("cache_creation_input_tokens"),
-            }),
-            Event::Stop { reason },
-        ]
+        let events = vec![Event::Usage(self.usage), Event::Stop { reason }];
+        (events, Some(Outcome::Done))
     }
 }
 
-/// A conversation Claude Code hasn't seen, as one prompt: the earlier turns, then the new message.
-fn render(turns: &[Turn], prompt: &str) -> String {
-    if turns.is_empty() {
-        return prompt.to_owned();
+/// A conversation Claude Code hasn't seen, as one prompt: the earlier messages, then the last.
+fn render(earlier: &[Message], last: &Message) -> String {
+    if earlier.is_empty() && last.tool_results().next().is_none() {
+        return last.text();
     }
     let mut text = String::from(
-        "This conversation started elsewhere. Here it is so far; continue it by answering the \
-         last message.\n\n<conversation>\n",
+        "This conversation started elsewhere. Here it is so far, with earlier tool calls and their \
+         results written out as text; call tools only as tools, never by writing them out. \
+         Continue it by answering the last message.\n\n<conversation>\n",
     );
-    for (role, content) in turns {
-        let tag = match role {
+    for message in earlier {
+        let tag = match message.role {
             Role::User => "user",
             Role::Assistant => "assistant",
         };
-        text.push_str(&format!("<{tag}>\n{content}\n</{tag}>\n"));
+        text.push_str(&format!("<{tag}>\n{}</{tag}>\n", blocks_as_text(message)));
     }
     text.push_str("</conversation>\n\n");
-    text.push_str(prompt);
+    text.push_str(&blocks_as_text(last));
+    text
+}
+
+fn blocks_as_text(message: &Message) -> String {
+    let mut text = String::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text: part } => {
+                text.push_str(part);
+                text.push('\n');
+            }
+            ContentBlock::ToolUse { id, name, input } => {
+                text.push_str(&format!(
+                    "<tool_call id=\"{id}\" name=\"{name}\">{input}</tool_call>\n"
+                ));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let error = if *is_error { " error=\"true\"" } else { "" };
+                let output: Vec<_> = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                text.push_str(&format!(
+                    "<tool_result id=\"{tool_use_id}\"{error}>\n{}\n</tool_result>\n",
+                    output.join("\n")
+                ));
+            }
+            ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
+        }
+    }
     text
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn text(text: &str) -> Event {
         Event::Text { text: text.into() }
     }
 
-    fn ok(parser: &mut Parser) -> Option<String> {
-        match parser.result.take() {
-            Some(Ok(reply)) => Some(reply),
-            _ => None,
+    fn feed_all(parser: &mut Parser, lines: &[Value]) -> (Vec<Event>, Option<Outcome>) {
+        let mut events = Vec::new();
+        for line in lines {
+            let (more, end) = parser.feed(line);
+            events.extend(more);
+            if end.is_some() {
+                return (events, end);
+            }
         }
+        (events, None)
+    }
+
+    fn delta(delta: Value) -> Value {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": delta}})
+    }
+
+    fn start(id: &str) -> Value {
+        json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": id, "usage": {"input_tokens": 3, "cache_read_input_tokens": 1}}}})
     }
 
     #[test]
     fn streams_deltas_and_finishes() {
         let mut parser = Parser::default();
-        let mut events = Vec::new();
-        for line in [
-            json!({"type": "system", "subtype": "init"}),
-            json!({"type": "stream_event", "event": {"type": "message_start"}}),
-            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hm"}}}),
-            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hel"}}}),
-            json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "lo"}}}),
-            json!({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}}),
-            json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "Hello"}]}}),
-            json!({"type": "result", "is_error": false, "usage": {"input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 1}}),
-        ] {
-            events.extend(parser.feed(&line));
-        }
+        let (events, end) = feed_all(
+            &mut parser,
+            &[
+                json!({"type": "system", "subtype": "init"}),
+                start("m1"),
+                delta(json!({"type": "thinking_delta", "thinking": "hm"})),
+                delta(json!({"type": "text_delta", "text": "Hel"})),
+                delta(json!({"type": "text_delta", "text": "lo"})),
+                json!({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}}),
+                json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "Hello"}]}}),
+                json!({"type": "result", "is_error": false}),
+            ],
+        );
         assert_eq!(
             events,
             [
@@ -438,43 +743,122 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(ok(&mut parser).as_deref(), Some("Hello"));
+        assert!(matches!(end, Some(Outcome::Done)));
+    }
+
+    #[test]
+    fn pauses_at_tool_calls() {
+        let mut parser = Parser::default();
+        let block_start = |id: &str, name: &str| {
+            json!({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}})
+        };
+        let block_stop = json!({"type": "stream_event", "event": {"type": "content_block_stop"}});
+        let (events, end) = feed_all(
+            &mut parser,
+            &[
+                start("m1"),
+                delta(json!({"type": "text_delta", "text": "Looking."})),
+                block_stop.clone(),
+                block_start("t1", "mcp__agent__shell"),
+                delta(json!({"type": "input_json_delta", "partial_json": "{\"command\":"})),
+                delta(json!({"type": "input_json_delta", "partial_json": " \"ls\"}"})),
+                block_stop.clone(),
+                block_start("t2", "mcp__agent__vm_list"),
+                block_stop,
+                json!({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}}),
+                json!({"type": "stream_event", "event": {"type": "message_stop"}}),
+            ],
+        );
+        assert_eq!(events[0], text("Looking."));
+        assert_eq!(
+            events[1],
+            Event::ToolUse {
+                id: "t1".into(),
+                name: "shell".into(),
+                input: json!({"command": "ls"})
+            }
+        );
+        assert_eq!(
+            events[2],
+            Event::ToolUse {
+                id: "t2".into(),
+                name: "vm_list".into(),
+                input: json!({})
+            }
+        );
+        assert_eq!(
+            events.last(),
+            Some(&Event::Stop {
+                reason: StopReason::ToolUse
+            })
+        );
+        assert!(matches!(end, Some(Outcome::Paused)));
+
+        // The complete message, after the answer ended, isn't sent again.
+        let late = json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "Looking."}]}});
+        assert!(parser.feed(&late).0.is_empty());
     }
 
     #[test]
     fn sends_whole_messages_that_didnt_stream() {
         let mut parser = Parser::default();
-        let message =
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Hi"}]}});
-        assert_eq!(parser.feed(&message), [text("Hi")]);
+        let message = json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "text", "text": "Hi"}]}});
+        assert_eq!(parser.feed(&message).0, [text("Hi")]);
     }
 
     #[test]
     fn reports_errors_from_the_result() {
         let mut parser = Parser::default();
         let error = "Failed to authenticate. API Error: 401 OAuth access token is invalid.";
-        let mut events = parser.feed(&json!({"type": "assistant", "error": "authentication_failed", "message": {"content": [{"type": "text", "text": error}]}}));
-        events.extend(parser.feed(
-            &json!({"type": "result", "is_error": true, "result": error, "api_error_status": 401}),
-        ));
+        let (events, end) = feed_all(
+            &mut parser,
+            &[
+                json!({"type": "assistant", "error": "authentication_failed", "message": {"content": [{"type": "text", "text": error}]}}),
+                json!({"type": "result", "is_error": true, "result": error, "api_error_status": 401}),
+            ],
+        );
         assert!(events.is_empty());
         assert!(matches!(
-            parser.result,
-            Some(Err(Failure::Failed { ref message, retryable: false })) if message == error
+            end,
+            Some(Outcome::Failed { ref message, retryable: false }) if message == error
+        ));
+    }
+
+    fn message(role: Role, content: Value) -> Message {
+        serde_json::from_value(json!({"role": role, "content": content})).unwrap()
+    }
+
+    #[test]
+    fn writes_out_earlier_messages() {
+        let user = |text: &str| message(Role::User, json!([{"type": "text", "text": text}]));
+        assert_eq!(render(&[], &user("hi")), "hi");
+        let call = message(
+            Role::Assistant,
+            json!([{"type": "text", "text": "b"}, {"type": "tool_use", "id": "t1", "name": "shell", "input": {"command": "ls"}}]),
+        );
+        let result = message(
+            Role::User,
+            json!([{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "x"}], "is_error": true}]),
+        );
+        let text = render(&[user("a"), call], &result);
+        assert!(text.contains(
+            "<assistant>\nb\n<tool_call id=\"t1\" name=\"shell\">{\"command\":\"ls\"}</tool_call>\n</assistant>"
+        ));
+        assert!(text.ends_with(
+            "</conversation>\n\n<tool_result id=\"t1\" error=\"true\">\nx\n</tool_result>\n"
         ));
     }
 
     #[test]
-    fn writes_out_earlier_turns() {
-        assert_eq!(render(&[], "hi"), "hi");
-        let text = render(
-            &[(Role::User, "a".into()), (Role::Assistant, "b".into())],
-            "c",
-        );
-        assert!(
-            text.ends_with(
-                "<user>\na\n</user>\n<assistant>\nb\n</assistant>\n</conversation>\n\nc"
-            )
-        );
+    fn knows_the_results_of_calls() {
+        let calls = ["t1".to_owned(), "t2".to_owned()];
+        let result = |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": []});
+        assert!(answers(
+            &message(Role::User, json!([result("t2"), result("t1")])),
+            &calls
+        ));
+        assert!(!answers(&message(Role::User, json!([result("t1")])), &calls));
+        let with_text = json!([result("t1"), result("t2"), {"type": "text", "text": "and"}]);
+        assert!(!answers(&message(Role::User, with_text), &calls));
     }
 }
