@@ -4,3 +4,4 @@ packages:
   - system/frontend
   - demo-app/frontend
   - agent/frontend
+  - provider-claude-code/frontend
