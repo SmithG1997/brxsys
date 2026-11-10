@@ -1,0 +1,696 @@
+//! The agent's own tools: files in the shared folder, `/shared`, which every package has mounted and
+//! which outlives them. The model sees them as `shared_<name>`, as if they were a package's, and
+//! writes paths as they are in the agent's container. Paths must stay under `/shared`, through links
+//! too: a link may point elsewhere, but these tools don't follow it there.
+
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use brxsys_tool_api::{ToolDefinition, ToolOutput};
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// What the tools' names start with, as a package's name would.
+pub const NAME: &str = "shared";
+/// The folder as the model sees it.
+const SHARED: &str = "/shared";
+
+/// Lines `read_file` returns unless asked for fewer, and how long one may be.
+const DEFAULT_LINES: usize = 2000;
+const MAX_LINE_CHARS: usize = 2000;
+/// What `read_file` returns at most.
+const MAX_READ_BYTES: usize = 256 * 1024;
+/// What the file tools handle at most.
+const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// What `list` and `search` return at most.
+const MAX_ENTRIES: usize = 1000;
+const MAX_MATCHES: usize = 200;
+const MAX_MATCH_CHARS: usize = 300;
+/// A directory `list` and `search` don't go into.
+const SKIPPED_DIR: &str = ".git";
+
+#[derive(Clone)]
+pub struct Shared {
+    /// Where `/shared` is here; elsewhere only in tests.
+    root: PathBuf,
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        }),
+        requires_approval: false,
+    }
+}
+
+pub fn definitions() -> Vec<ToolDefinition> {
+    let path = json!({ "type": "string", "description": "An absolute path under /shared." });
+    let dir = json!({
+        "type": "string",
+        "description": "An absolute path under /shared.",
+        "default": SHARED,
+    });
+    vec![
+        tool(
+            "list",
+            &format!(
+                "List a directory in the shared folder. Directories end with /, links show where \
+                 they point, files show their size. With recursive, lists everything under it \
+                 (not going into {SKIPPED_DIR}), up to {MAX_ENTRIES} entries."
+            ),
+            json!({ "path": dir, "recursive": { "type": "boolean", "default": false } }),
+            &[],
+        ),
+        tool(
+            "read_file",
+            "Read a text file in the shared folder. Returns its lines numbered, like `cat -n`; a \
+             long file is read in parts with offset and limit.",
+            json!({
+                "path": path,
+                "offset": { "type": "integer", "minimum": 1, "description": "The first line to read (1 is the first)." },
+                "limit": { "type": "integer", "minimum": 1, "description": format!("How many lines; {DEFAULT_LINES} by default.") },
+            }),
+            &["path"],
+        ),
+        tool(
+            "write_file",
+            "Write a file in the shared folder, replacing it if it's there, or creating it and its \
+             directories. For changing part of a file, use shared_edit_file.",
+            json!({ "path": path, "content": { "type": "string" } }),
+            &["path", "content"],
+        ),
+        tool(
+            "edit_file",
+            "Replace text in a file in the shared folder. old_text must be in the file exactly \
+             once (give enough of the surroundings to make it unique), unless replace_all is set, \
+             which replaces every one. Read the file first: the text must match exactly, \
+             whitespace included.",
+            json!({
+                "path": path,
+                "old_text": { "type": "string" },
+                "new_text": { "type": "string" },
+                "replace_all": { "type": "boolean", "default": false },
+            }),
+            &["path", "old_text", "new_text"],
+        ),
+        tool(
+            "search",
+            &format!(
+                "Search the text files under a directory of the shared folder (or one file) for a \
+                 regular expression, line by line. Returns path:line: text for each matching \
+                 line, up to {MAX_MATCHES}. Doesn't go into {SKIPPED_DIR}."
+            ),
+            json!({
+                "pattern": { "type": "string", "description": "A regular expression (Rust regex syntax)." },
+                "path": dir,
+                "files": { "type": "string", "description": "Only files whose name matches this, with * and ?, e.g. *.md." },
+                "ignore_case": { "type": "boolean", "default": false },
+            }),
+            &["pattern"],
+        ),
+        tool(
+            "move",
+            "Move or rename a file or directory in the shared folder. The destination mustn't \
+             exist; its directories are created.",
+            json!({ "from": path, "to": path }),
+            &["from", "to"],
+        ),
+        tool(
+            "delete",
+            "Delete a file, link or empty directory in the shared folder. With recursive, deletes \
+             a directory with everything in it.",
+            json!({ "path": path, "recursive": { "type": "boolean", "default": false } }),
+            &["path"],
+        ),
+    ]
+}
+
+fn shared() -> String {
+    SHARED.into()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    #[serde(default = "shared")]
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteInput {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditInput {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchInput {
+    pattern: String,
+    #[serde(default = "shared")]
+    path: String,
+    files: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveInput {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteInput {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+fn input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, String> {
+    serde_json::from_value(input).map_err(|err| format!("invalid input: {err}"))
+}
+
+impl Shared {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Runs one of the tools, by its name without the prefix. Whatever goes wrong is its error.
+    pub async fn call(&self, name: &str, input: Value) -> ToolOutput {
+        let shared = self.clone();
+        let name = name.to_owned();
+        match tokio::task::spawn_blocking(move || shared.run(&name, input)).await {
+            Ok(Ok(text)) => ToolOutput::text(text),
+            Ok(Err(error)) => ToolOutput::error(error),
+            Err(err) => ToolOutput::error(format!("the tool failed: {err}")),
+        }
+    }
+
+    fn run(&self, name: &str, value: Value) -> Result<String, String> {
+        match name {
+            "list" => self.list(input(value)?),
+            "read_file" => self.read_file(input(value)?),
+            "write_file" => self.write_file(input(value)?),
+            "edit_file" => self.edit_file(input(value)?),
+            "search" => self.search(input(value)?),
+            "move" => self.move_entry(input(value)?),
+            "delete" => self.delete(input(value)?),
+            _ => Err(format!("there's no tool {NAME}_{name}")),
+        }
+    }
+
+    /// Where a path the model wrote is here. It must be under `/shared` once `.` and `..` are
+    /// taken out, and so must what it leads to through links: all of it when `follow`, else up to
+    /// its parent, for calls that act on a link itself.
+    fn resolve(&self, path: &str, follow: bool) -> Result<PathBuf, String> {
+        let outside = || format!("{path} isn't in {SHARED}");
+        if !path.starts_with('/') || path.contains('\0') {
+            return Err(format!("{path:?} isn't an absolute path"));
+        }
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for component in Path::new(path).components() {
+            match component {
+                Component::Normal(part) => parts.push(part),
+                Component::ParentDir => {
+                    parts.pop().ok_or_else(outside)?;
+                }
+                _ => {}
+            }
+        }
+        if parts.first().and_then(|first| first.to_str()) != Some(&SHARED[1..]) {
+            return Err(outside());
+        }
+        let local: PathBuf = std::iter::once(self.root.as_os_str())
+            .chain(parts[1..].iter().copied())
+            .collect();
+
+        let root = fs::canonicalize(&self.root)
+            .map_err(|err| format!("the shared folder isn't there: {err}"))?;
+        let checked = if follow { local.as_path() } else { local.parent().unwrap_or(&local) };
+        // The part that exists, with its links followed.
+        let mut existing = checked;
+        let real = loop {
+            match fs::canonicalize(existing) {
+                Ok(real) => break real,
+                // A link to nothing: writing through it would make its target.
+                Err(_) if existing.is_symlink() => {
+                    return Err(format!("{path} goes through a link to nothing"));
+                }
+                Err(_) => existing = existing.parent().ok_or_else(outside)?,
+            }
+        };
+        if !real.starts_with(&root) {
+            return Err(format!("{path} leads out of {SHARED} through a link"));
+        }
+        Ok(local)
+    }
+
+    /// A path that changes what it names, which mustn't be the shared folder itself.
+    fn resolve_inner(&self, path: &str) -> Result<PathBuf, String> {
+        let local = self.resolve(path, false)?;
+        if local == self.root {
+            return Err(format!("that's {SHARED} itself"));
+        }
+        Ok(local)
+    }
+
+    fn list(&self, input: ListInput) -> Result<String, String> {
+        let dir = self.resolve(&input.path, true)?;
+        if !fs::metadata(&dir).map_err(|err| failed(&input.path, err))?.is_dir() {
+            return Err(format!("{} isn't a directory", input.path));
+        }
+        let mut lines = Vec::new();
+        let complete = walk(&dir, Path::new(""), input.recursive, &mut |rel, meta| {
+            if lines.len() == MAX_ENTRIES {
+                return false;
+            }
+            let name = rel.display();
+            lines.push(if meta.is_dir() {
+                format!("{name}/")
+            } else if meta.is_symlink() {
+                let target = fs::read_link(dir.join(rel)).unwrap_or_default();
+                format!("{name} -> {}", target.display())
+            } else {
+                format!("{name} ({})", size(meta.len()))
+            });
+            true
+        })
+        .map_err(|err| failed(&input.path, err))?;
+        if lines.is_empty() {
+            return Ok(format!("{} is empty", input.path));
+        }
+        if !complete {
+            lines.push(format!("[cut at {MAX_ENTRIES} entries]"));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn read_file(&self, input: ReadInput) -> Result<String, String> {
+        let text = text_file(&self.resolve(&input.path, true)?, &input.path)?;
+        Ok(numbered(
+            &text,
+            input.offset.unwrap_or(1),
+            input.limit.unwrap_or(DEFAULT_LINES),
+        ))
+    }
+
+    fn write_file(&self, input: WriteInput) -> Result<String, String> {
+        let file = self.resolve(&input.path, true)?;
+        if input.content.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("that's more than {MAX_FILE_BYTES} bytes"));
+        }
+        if file.is_dir() {
+            return Err(format!("{} is a directory", input.path));
+        }
+        make_parents(&file, &input.path)?;
+        fs::write(&file, &input.content).map_err(|err| failed(&input.path, err))?;
+        Ok(format!("wrote {}", input.path))
+    }
+
+    fn edit_file(&self, input: EditInput) -> Result<String, String> {
+        if input.old_text.is_empty() {
+            return Err("old_text is empty".into());
+        }
+        let file = self.resolve(&input.path, true)?;
+        let text = text_file(&file, &input.path)?;
+        let count = text.matches(&input.old_text).count();
+        match (count, input.replace_all) {
+            (0, _) => {
+                return Err(format!(
+                    "old_text isn't in {}: read the file and copy the text exactly",
+                    input.path
+                ));
+            }
+            (1, _) | (_, true) => {}
+            (count, false) => {
+                return Err(format!(
+                    "old_text is in {} {count} times: give more of the surroundings, or set \
+                     replace_all",
+                    input.path
+                ));
+            }
+        }
+        let edited = text.replace(&input.old_text, &input.new_text);
+        fs::write(&file, edited).map_err(|err| failed(&input.path, err))?;
+        Ok(format!(
+            "edited {}: {count} replacement{}",
+            input.path,
+            if count == 1 { "" } else { "s" }
+        ))
+    }
+
+    fn search(&self, input: SearchInput) -> Result<String, String> {
+        let pattern = RegexBuilder::new(&input.pattern)
+            .case_insensitive(input.ignore_case)
+            .build()
+            .map_err(|err| format!("invalid pattern: {err}"))?;
+        let files = input.files.as_deref().map(glob).transpose()?;
+        let start = self.resolve(&input.path, true)?;
+        let shown = input.path.trim_end_matches('/');
+        let mut matches = Vec::new();
+        let mut search_file = |file: &Path, shown: &str| {
+            let Some(text) = searchable(file) else {
+                return true;
+            };
+            for (index, line) in text.lines().enumerate() {
+                if pattern.is_match(line) {
+                    if matches.len() == MAX_MATCHES {
+                        return false;
+                    }
+                    let line = match line.char_indices().nth(MAX_MATCH_CHARS) {
+                        Some((cut, _)) => format!("{}[...]", &line[..cut]),
+                        None => line.to_owned(),
+                    };
+                    matches.push(format!("{shown}:{}: {line}", index + 1));
+                }
+            }
+            true
+        };
+
+        let meta = fs::metadata(&start).map_err(|err| failed(&input.path, err))?;
+        let complete = if meta.is_dir() {
+            walk(&start, Path::new(""), true, &mut |rel, meta| {
+                let named = |files: &Regex| {
+                    rel.file_name()
+                        .is_some_and(|name| files.is_match(&name.to_string_lossy()))
+                };
+                if !meta.is_file() || !files.as_ref().is_none_or(named) {
+                    return true;
+                }
+                search_file(&start.join(rel), &format!("{shown}/{}", rel.display()))
+            })
+            .map_err(|err| failed(&input.path, err))?
+        } else {
+            search_file(&start, shown)
+        };
+        if matches.is_empty() {
+            return Ok("no matches".into());
+        }
+        if !complete {
+            matches.push(format!("[stopped at {MAX_MATCHES} matches: narrow the search]"));
+        }
+        Ok(matches.join("\n"))
+    }
+
+    fn move_entry(&self, input: MoveInput) -> Result<String, String> {
+        let from = self.resolve_inner(&input.from)?;
+        let to = self.resolve_inner(&input.to)?;
+        fs::symlink_metadata(&from).map_err(|err| failed(&input.from, err))?;
+        if fs::symlink_metadata(&to).is_ok() {
+            return Err(format!("{} is already there", input.to));
+        }
+        make_parents(&to, &input.to)?;
+        fs::rename(&from, &to).map_err(|err| failed(&input.from, err))?;
+        Ok(format!("moved {} to {}", input.from, input.to))
+    }
+
+    fn delete(&self, input: DeleteInput) -> Result<String, String> {
+        let path = self.resolve_inner(&input.path)?;
+        let meta = fs::symlink_metadata(&path).map_err(|err| failed(&input.path, err))?;
+        let deleted = match (meta.is_dir(), input.recursive) {
+            (true, true) => fs::remove_dir_all(&path),
+            (true, false) => fs::remove_dir(&path),
+            (false, _) => fs::remove_file(&path),
+        };
+        deleted.map_err(|err| match err.kind() {
+            io::ErrorKind::DirectoryNotEmpty => format!(
+                "{} isn't empty: set recursive to delete it with everything in it",
+                input.path
+            ),
+            _ => failed(&input.path, err),
+        })?;
+        Ok(format!("deleted {}", input.path))
+    }
+}
+
+/// What went wrong with a path, for the model.
+fn failed(path: &str, err: io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => format!("{path} doesn't exist"),
+        io::ErrorKind::NotADirectory => format!("a part of {path} isn't a directory"),
+        _ => format!("{path}: {err}"),
+    }
+}
+
+/// Visits what's under `dir`, sorted by name, each with its path relative to where it started and
+/// its metadata (a link's own, not followed). With `recursive`, goes into directories first (not
+/// into links, nor [`SKIPPED_DIR`]), skipping those it can't read. Stops when `visit` says so, and
+/// then returns false.
+fn walk(
+    dir: &Path,
+    rel: &Path,
+    recursive: bool,
+    visit: &mut dyn FnMut(&Path, &fs::Metadata) -> bool,
+) -> io::Result<bool> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(Result::ok).collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let rel = rel.join(entry.file_name());
+        if !visit(&rel, &meta) {
+            return Ok(false);
+        }
+        if recursive
+            && meta.is_dir()
+            && entry.file_name() != SKIPPED_DIR
+            && let Ok(false) = walk(&entry.path(), &rel, true, visit)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A file's text, for the file tools.
+fn text_file(file: &Path, path: &str) -> Result<String, String> {
+    let meta = fs::metadata(file).map_err(|err| failed(path, err))?;
+    if meta.is_dir() {
+        return Err(format!("{path} is a directory: use {NAME}_list"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{path} is too big ({} bytes)", meta.len()));
+    }
+    let contents = fs::read(file).map_err(|err| failed(path, err))?;
+    if is_binary(&contents) {
+        return Err(format!("{path} is a binary file ({} bytes)", contents.len()));
+    }
+    // Not lossily: writing an edit back would change the bytes that aren't text.
+    String::from_utf8(contents).map_err(|_| format!("{path} isn't UTF-8 text"))
+}
+
+/// A file's text if it's one to search: not too big, and not binary.
+fn searchable(file: &Path) -> Option<String> {
+    let meta = fs::metadata(file).ok()?;
+    if meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let contents = fs::read(file).ok()?;
+    (!is_binary(&contents)).then(|| String::from_utf8_lossy(&contents).into_owned())
+}
+
+fn is_binary(contents: &[u8]) -> bool {
+    contents[..contents.len().min(8192)].contains(&0)
+}
+
+/// Makes the directories a new file or directory goes in.
+fn make_parents(local: &Path, path: &str) -> Result<(), String> {
+    match local.parent() {
+        Some(parent) => fs::create_dir_all(parent).map_err(|err| failed(path, err)),
+        None => Ok(()),
+    }
+}
+
+/// A file-name pattern with `*` and `?`, as a regular expression.
+fn glob(pattern: &str) -> Result<Regex, String> {
+    let mut expression = String::from("^");
+    for c in pattern.chars() {
+        match c {
+            '*' => expression.push_str(".*"),
+            '?' => expression.push('.'),
+            c => expression.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    expression.push('$');
+    Regex::new(&expression).map_err(|err| format!("invalid files pattern: {err}"))
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// Lines from `offset` (1-based), numbered, as many as fit.
+fn numbered(text: &str, offset: usize, limit: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return "[the file is empty]".into();
+    }
+    let first = offset.max(1);
+    if first > lines.len() {
+        return format!("[the file has {} lines]", lines.len());
+    }
+    let mut out = String::new();
+    let mut last = first - 1;
+    for (index, line) in lines.iter().enumerate().skip(first - 1).take(limit) {
+        let line = match line.char_indices().nth(MAX_LINE_CHARS) {
+            Some((cut, _)) => format!("{}[... line cut]", &line[..cut]),
+            None => (*line).to_owned(),
+        };
+        let entry = format!("{:>6}\t{line}\n", index + 1);
+        if out.len() + entry.len() > MAX_READ_BYTES {
+            break;
+        }
+        out.push_str(&entry);
+        last = index + 1;
+    }
+    if last < lines.len() {
+        out.push_str(&format!(
+            "[lines {first}-{last} of {}: read on with offset {}]",
+            lines.len(),
+            last + 1
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn shared() -> (tempfile::TempDir, Shared) {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(dir.path().join("shared"));
+        fs::create_dir(&shared.root).unwrap();
+        (dir, shared)
+    }
+
+    #[test]
+    fn keeps_paths_in_the_shared_folder() {
+        let (dir, shared) = shared();
+        fs::write(dir.path().join("secret"), "x").unwrap();
+        symlink(dir.path().join("secret"), shared.root.join("out")).unwrap();
+        symlink(dir.path().join("missing"), shared.root.join("dangling")).unwrap();
+        fs::create_dir(shared.root.join("a")).unwrap();
+        symlink("a", shared.root.join("in")).unwrap();
+
+        assert_eq!(shared.resolve("/shared/a/../b", true), Ok(shared.root.join("b")));
+        assert_eq!(shared.resolve("/shared", true), Ok(shared.root.clone()));
+        for path in ["shared/a", "/data/x", "/shared/../data", "/sharedx/a", "/"] {
+            assert!(shared.resolve(path, true).is_err(), "{path}");
+        }
+        assert!(shared.resolve("/shared/out", true).is_err());
+        assert!(shared.resolve("/shared/dangling", true).is_err());
+        assert!(shared.resolve("/shared/in", true).is_ok());
+        // A link itself can be moved or deleted.
+        assert!(shared.run("delete", json!({"path": "/shared/out"})).is_ok());
+        assert!(dir.path().join("secret").exists());
+        assert!(shared.run("delete", json!({"path": "/shared"})).is_err());
+    }
+
+    #[test]
+    fn writes_edits_and_reads_files() {
+        let (_dir, shared) = shared();
+        let write = json!({"path": "/shared/a/b/notes.md", "content": "one\ntwo\none\n"});
+        assert_eq!(shared.run("write_file", write), Ok("wrote /shared/a/b/notes.md".into()));
+
+        let edit = |old: &str, all: bool| {
+            shared.run(
+                "edit_file",
+                json!({"path": "/shared/a/b/notes.md", "old_text": old, "new_text": "1", "replace_all": all}),
+            )
+        };
+        assert!(edit("one", false).unwrap_err().contains("2 times"));
+        assert!(edit("three", false).unwrap_err().contains("isn't in"));
+        assert_eq!(edit("one", true), Ok("edited /shared/a/b/notes.md: 2 replacements".into()));
+
+        let read = shared.run("read_file", json!({"path": "/shared/a/b/notes.md", "offset": 2}));
+        assert_eq!(read, Ok("     2\ttwo\n     3\t1\n".into()));
+        let dir = shared.run("read_file", json!({"path": "/shared/a"}));
+        assert!(dir.unwrap_err().contains("is a directory"));
+    }
+
+    #[test]
+    fn lists_searches_moves_and_deletes() {
+        let (_dir, shared) = shared();
+        fs::create_dir_all(shared.root.join("p/.git")).unwrap();
+        fs::write(shared.root.join("p/.git/HEAD"), "needle").unwrap();
+        fs::write(shared.root.join("p/a.md"), "hay\nneedle here\n").unwrap();
+        fs::write(shared.root.join("p/b.txt"), "Needle").unwrap();
+        fs::write(shared.root.join("p/c.bin"), b"needle\0").unwrap();
+
+        assert_eq!(shared.run("list", json!({})), Ok("p/".into()));
+        let all = shared.run("list", json!({"path": "/shared/p/", "recursive": true}));
+        assert_eq!(all, Ok(".git/\na.md (16 B)\nb.txt (6 B)\nc.bin (7 B)".into()));
+
+        let search = |input: Value| shared.run("search", input);
+        assert_eq!(
+            search(json!({"pattern": "needle"})),
+            Ok("/shared/p/a.md:2: needle here".into())
+        );
+        assert_eq!(
+            search(json!({"pattern": "needle", "ignore_case": true, "files": "*.txt"})),
+            Ok("/shared/p/b.txt:1: Needle".into())
+        );
+        assert_eq!(
+            search(json!({"pattern": "hay", "path": "/shared/p/a.md"})),
+            Ok("/shared/p/a.md:1: hay".into())
+        );
+        assert_eq!(search(json!({"pattern": "nothing"})), Ok("no matches".into()));
+
+        let moved = shared.run("move", json!({"from": "/shared/p/a.md", "to": "/shared/q/a.md"}));
+        assert_eq!(moved, Ok("moved /shared/p/a.md to /shared/q/a.md".into()));
+        let taken = shared.run("move", json!({"from": "/shared/p/b.txt", "to": "/shared/q/a.md"}));
+        assert!(taken.unwrap_err().contains("already there"));
+
+        let not_empty = shared.run("delete", json!({"path": "/shared/p"}));
+        assert!(not_empty.unwrap_err().contains("set recursive"));
+        assert!(shared.run("delete", json!({"path": "/shared/p", "recursive": true})).is_ok());
+        assert_eq!(shared.run("list", json!({})), Ok("q/".into()));
+        assert!(shared.run("list", json!({"path": "/shared/p"})).unwrap_err().contains("doesn't exist"));
+    }
+
+    #[test]
+    fn numbers_lines() {
+        assert_eq!(numbered("a\nb\nc\n", 2, 1), "     2\tb\n[lines 2-2 of 3: read on with offset 3]");
+        assert_eq!(numbered("", 1, 10), "[the file is empty]");
+    }
+}

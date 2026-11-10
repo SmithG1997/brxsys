@@ -5,6 +5,7 @@ mod patch;
 mod providers;
 mod runs;
 mod sessions;
+mod shared;
 mod system;
 mod system_api;
 mod tools;
@@ -98,6 +99,7 @@ async fn main() {
         .expect("LISTEN_ADDR must be a valid socket address");
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
     let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
+    let shared_dir = PathBuf::from(env::var_os("SHARED_DIR").unwrap_or_else(|| "/shared".into()));
 
     let db = db::open(&data_dir.join("state.db"))
         .await
@@ -113,7 +115,7 @@ async fn main() {
     let state = AppState {
         db,
         providers: providers::Providers::new(system_api.clone()),
-        tools: tools::Tools::new(system_api),
+        tools: tools::Tools::new(system_api, shared::Shared::new(shared_dir)),
         runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))

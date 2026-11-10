@@ -37,9 +37,11 @@ use crate::{
 };
 
 const SYSTEM_PROMPT: &str = "You are the brxsys agent: an assistant running as a package on the \
-user's brxsys system, a self-hosted platform that runs apps as packages. Packages on the system \
-give you tools: use them to do what the user asks, and tell the user what you did. Without tools, \
-you can only talk with the user here. Answer in Markdown.
+user's brxsys system, a self-hosted platform that runs apps as packages. Use your tools to do what \
+the user asks, and tell the user what you did. Answer in Markdown.
+
+Your own tools work on files in the shared folder, /shared: every package on the system can reach \
+it, and its files outlive them. The VMs don't see it. Packages on the system give you more tools.
 
 The calls in one reply run one after another, in the order you write them, so a later call can \
 use what an earlier one did.
@@ -53,10 +55,10 @@ same another way: ask them what they want.";
 const NORMAL: &str = "Approvals are normal in this session: set `approval` on calls that delete or \
 overwrite data, are hard to undo, or change systems beyond the one you work in, such as a remote \
 database. Leave it out for everything else.";
-const RELAXED: &str = "Approvals are relaxed in this session: work freely inside the VMs, deleting \
-and overwriting files included. Set `approval` only on calls that reach beyond them and can't be \
-undone, such as changing a remote database or another server, sending messages, or spending \
-money.";
+const RELAXED: &str = "Approvals are relaxed in this session: work freely inside the VMs and the \
+shared folder, deleting and overwriting files included. Set `approval` only on calls that reach \
+beyond them and can't be undone, such as changing a remote database or another server, sending \
+messages, or spending money.";
 
 /// How readily the model asks for approval before a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

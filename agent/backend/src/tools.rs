@@ -1,6 +1,7 @@
-//! Tools from packages: packages (or dev tunnels) with the `brxsys.ai-tools` label, called through
-//! the system's proxy (see `brxsys-tool-api`). They're looked up at the start of each run, so a run
-//! has the same tools throughout, and a package that doesn't answer is left out of it.
+//! A run's tools: the agent's own (see `shared.rs`), and those from packages (or dev tunnels) with
+//! the `brxsys.ai-tools` label, called through the system's proxy (see `brxsys-tool-api`). They're
+//! looked up at the start of each run, so a run has the same tools throughout, and a package that
+//! doesn't answer is left out of it.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -9,7 +10,7 @@ use brxsys_tool_api::{Content, LABEL, TOOLS_PATH, ToolCall, ToolDefinition, Tool
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use crate::system_api::SystemApi;
+use crate::{shared::{self, Shared}, system_api::SystemApi};
 
 /// How long a package gets to list its tools.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +30,7 @@ Leave it out otherwise.";
 #[derive(Clone)]
 pub struct Tools {
     api: SystemApi,
+    shared: Shared,
 }
 
 /// The tools a run has.
@@ -38,9 +40,10 @@ pub struct Toolset {
 }
 
 struct Entry {
-    /// As the model knows it: `<package>_<name>`.
+    /// As the model knows it: `<package>_<name>`, or `shared_<name>` for the agent's own.
     name: String,
-    package: String,
+    /// `None` for the agent's own.
+    package: Option<String>,
     definition: ToolDefinition,
     /// Whether the model is given the approval field (it isn't when the tool always needs
     /// approval, or has a field of that name itself).
@@ -48,20 +51,24 @@ struct Entry {
 }
 
 impl Tools {
-    pub fn new(api: SystemApi) -> Self {
-        Self { api }
+    pub fn new(api: SystemApi, shared: Shared) -> Self {
+        Self { api, shared }
     }
 
-    /// The tools the packages have now.
+    /// The agent's own tools and those the packages have now.
     pub async fn discover(&self) -> Toolset {
+        Toolset::new(shared::definitions(), self.packages().await)
+    }
+
+    async fn packages(&self) -> Vec<(String, Vec<ToolDefinition>)> {
         let Ok((url, token)) = self.api.system() else {
-            return Toolset::default();
+            return Vec::new();
         };
         let packages = match self.api.packages(LABEL, VERSION).await {
             Ok(packages) => packages,
             Err(err) => {
                 tracing::warn!(%err, "couldn't list the tool packages");
-                return Toolset::default();
+                return Vec::new();
             }
         };
         let lists = join_all(packages.into_iter().map(|package| async move {
@@ -87,7 +94,7 @@ impl Tools {
             }
         }))
         .await;
-        Toolset::new(lists.into_iter().flatten().collect())
+        lists.into_iter().flatten().collect()
     }
 
     /// Runs one of the set's tools. Whatever goes wrong is the tool's error, for the model.
@@ -108,7 +115,12 @@ impl Tools {
         {
             fields.remove(APPROVAL_FIELD);
         }
-        let output = self.send(entry, &input, session, user).await;
+        let Some(package) = &entry.package else {
+            return self.shared.call(&entry.definition.name, input).await;
+        };
+        let output = self
+            .send(package, &entry.definition.name, &input, session, user)
+            .await;
         output.unwrap_or_else(|err| {
             tracing::info!(tool = name, %err, "a tool call failed");
             ToolOutput::error(err)
@@ -117,7 +129,8 @@ impl Tools {
 
     async fn send(
         &self,
-        entry: &Entry,
+        package: &str,
+        name: &str,
         input: &Value,
         session: i64,
         user: i64,
@@ -131,40 +144,41 @@ impl Tools {
         let response = self
             .api
             .http
-            .post(format!(
-                "{url}/pkg/{}{TOOLS_PATH}/{}",
-                entry.package, entry.definition.name
-            ))
+            .post(format!("{url}/pkg/{package}{TOOLS_PATH}/{name}"))
             .timeout(CALL_TIMEOUT)
             .bearer_auth(token)
             .json(&call)
             .send()
             .await
-            .map_err(|err| format!("couldn't reach {}: {err}", entry.package))?;
+            .map_err(|err| format!("couldn't reach {package}: {err}"))?;
         let status = response.status();
         if !status.is_success() {
             let body: Value = response.json().await.unwrap_or_default();
             return Err(body["error"]
                 .as_str()
-                .map_or_else(|| format!("{} answered {status}", entry.package), str::to_owned));
+                .map_or_else(|| format!("{package} answered {status}"), str::to_owned));
         }
         response
             .json()
             .await
-            .map_err(|err| format!("{} answered something else: {err}", entry.package))
+            .map_err(|err| format!("{package} answered something else: {err}"))
     }
 }
 
 impl Toolset {
-    /// Each package's tools under `<package>_<name>`; the first of two with the same name wins.
-    fn new(packages: Vec<(String, Vec<ToolDefinition>)>) -> Self {
+    /// The agent's own tools under `shared_<name>`, then each package's under `<package>_<name>`;
+    /// the first of two with the same name wins.
+    fn new(own: Vec<ToolDefinition>, packages: Vec<(String, Vec<ToolDefinition>)>) -> Self {
         let mut names = HashSet::new();
         let mut tools = Vec::new();
-        for (package, definitions) in packages {
+        let sources = std::iter::once((None, own))
+            .chain(packages.into_iter().map(|(package, list)| (Some(package), list)));
+        for (package, definitions) in sources {
             for definition in definitions {
-                let name = exposed_name(&package, &definition.name);
+                let prefix = package.as_deref().unwrap_or(shared::NAME);
+                let name = exposed_name(prefix, &definition.name);
                 if definition.name.is_empty() || !names.insert(name.clone()) {
-                    tracing::warn!(package, tool = definition.name, "skipping a tool");
+                    tracing::warn!(package = prefix, tool = definition.name, "skipping a tool");
                     continue;
                 }
                 let asks = !definition.requires_approval
@@ -280,16 +294,23 @@ mod tests {
 
     #[test]
     fn names_tools_by_package() {
-        let toolset = Toolset::new(vec![
-            ("dev_sandbox".into(), vec![tool("shell"), tool("read.file"), tool("")]),
-            ("sandbox".into(), vec![tool("shell")]),
-            ("dev".into(), vec![tool("sandbox_shell")]),
-        ]);
+        let toolset = Toolset::new(
+            vec![tool("list")],
+            vec![
+                ("dev_sandbox".into(), vec![tool("shell"), tool("read.file"), tool("")]),
+                ("sandbox".into(), vec![tool("shell")]),
+                ("dev".into(), vec![tool("sandbox_shell")]),
+                // The agent's own come first.
+                ("shared".into(), vec![tool("list")]),
+            ],
+        );
         let names: Vec<_> = toolset.definitions().into_iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            ["dev_sandbox_read_file", "dev_sandbox_shell", "sandbox_shell"]
+            ["dev_sandbox_read_file", "dev_sandbox_shell", "sandbox_shell", "shared_list"]
         );
+        assert!(toolset.tools.iter().any(|entry| entry.package.is_none()));
+        assert_eq!(toolset.tools.len(), 4);
         assert_eq!(exposed_name(&"p".repeat(70), "x").len(), MAX_NAME_LEN);
     }
 
@@ -299,7 +320,7 @@ mod tests {
         always.requires_approval = true;
         let mut own = tool("own");
         own.input_schema = json!({"type": "object", "properties": {"approval": {"type": "boolean"}}});
-        let toolset = Toolset::new(vec![("p".into(), vec![tool("shell"), always, own])]);
+        let toolset = Toolset::new(vec![], vec![("p".into(), vec![tool("shell"), always, own])]);
         let schemas: HashMap<_, _> = toolset
             .definitions()
             .into_iter()
