@@ -1,0 +1,294 @@
+//! Chat sessions and their messages. For now the agent only echoes: sending a message stores it
+//! and a reply with the same text.
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, patch},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{FromRow, SqliteExecutor};
+
+use crate::{AppState, error::ApiError, folders, patch::Patch, user::User};
+
+const MAX_TITLE_LEN: usize = 200;
+const MAX_MESSAGE_LEN: usize = 100_000;
+
+/// The session columns, as a macro so queries stay `&'static str` (sqlx only takes dynamic SQL
+/// marked safe).
+macro_rules! session_columns {
+    () => {
+        "id, folder_id, title, created_at, updated_at"
+    };
+}
+
+#[derive(Serialize, FromRow)]
+pub struct Session {
+    id: i64,
+    folder_id: Option<i64>,
+    title: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(FromRow)]
+struct MessageRow {
+    id: i64,
+    role: String,
+    content: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+pub struct Message {
+    id: i64,
+    /// `user` or `assistant`.
+    role: String,
+    /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`.
+    content: Value,
+    created_at: String,
+}
+
+impl TryFrom<MessageRow> for Message {
+    type Error = ApiError;
+
+    fn try_from(row: MessageRow) -> Result<Self, ApiError> {
+        Ok(Self {
+            id: row.id,
+            role: row.role,
+            content: serde_json::from_str(&row.content).map_err(ApiError::internal)?,
+            created_at: row.created_at,
+        })
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/sessions", get(list).post(create))
+        .route("/sessions/{id}", patch(update).delete(delete))
+        .route("/sessions/{id}/messages", get(messages).post(send))
+}
+
+async fn list(user: User, State(state): State<AppState>) -> Result<Json<Vec<Session>>, ApiError> {
+    let sessions = sqlx::query_as(concat!(
+        "SELECT ",
+        session_columns!(),
+        " FROM sessions WHERE user_id = ? ORDER BY updated_at DESC, id DESC"
+    ))
+    .bind(user.0)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(sessions))
+}
+
+#[derive(Deserialize)]
+struct CreateSession {
+    title: String,
+    #[serde(default)]
+    folder_id: Option<i64>,
+}
+
+async fn create(
+    user: User,
+    State(state): State<AppState>,
+    Json(body): Json<CreateSession>,
+) -> Result<(StatusCode, Json<Session>), ApiError> {
+    let title = validate_title(&body.title)?;
+    if let Some(folder) = body.folder_id {
+        folders::ensure_owned(&state.db, user, folder).await?;
+    }
+    let session = sqlx::query_as(concat!(
+        "INSERT INTO sessions (user_id, folder_id, title) VALUES (?, ?, ?) RETURNING ",
+        session_columns!()
+    ))
+    .bind(user.0)
+    .bind(body.folder_id)
+    .bind(title)
+    .fetch_one(&state.db)
+    .await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+#[derive(Deserialize)]
+struct UpdateSession {
+    #[serde(default)]
+    title: Option<String>,
+    /// `null` moves the session out of its folder, to the top of the tree.
+    #[serde(default)]
+    folder_id: Patch<i64>,
+}
+
+async fn update(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateSession>,
+) -> Result<Json<Session>, ApiError> {
+    let mut tx = state.db.begin().await?;
+    ensure_owned(&mut *tx, user, id).await?;
+    if let Some(title) = &body.title {
+        sqlx::query("UPDATE sessions SET title = ? WHERE id = ?")
+            .bind(validate_title(title)?)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Patch::Set(folder) = body.folder_id {
+        if let Some(folder) = folder {
+            folders::ensure_owned(&mut *tx, user, folder).await?;
+        }
+        sqlx::query("UPDATE sessions SET folder_id = ? WHERE id = ?")
+            .bind(folder)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let session = fetch(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(session))
+}
+
+async fn delete(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = sqlx::query("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user.0)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    if deleted == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn messages(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<Message>>, ApiError> {
+    ensure_owned(&state.db, user, id).await?;
+    let rows: Vec<MessageRow> = sqlx::query_as(
+        "SELECT id, role, content, created_at FROM messages WHERE session_id = ? ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    let messages = rows
+        .into_iter()
+        .map(Message::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok(Json(messages))
+}
+
+#[derive(Deserialize)]
+struct SendMessage {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Sent {
+    /// With its new `updated_at`.
+    session: Session,
+    /// The user's message and the reply.
+    messages: Vec<Message>,
+}
+
+async fn send(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<SendMessage>,
+) -> Result<Json<Sent>, ApiError> {
+    let text = body.text.trim();
+    if text.is_empty() || text.len() > MAX_MESSAGE_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "a message must be 1-{MAX_MESSAGE_LEN} bytes"
+        )));
+    }
+
+    let mut tx = state.db.begin().await?;
+    ensure_owned(&mut *tx, user, id).await?;
+    let sent = insert_message(&mut *tx, id, "user", text).await?;
+    let reply = insert_message(&mut *tx, id, "assistant", &reply_to(text)).await?;
+    sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
+        .bind(&reply.created_at)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let session = fetch(&mut *tx, id).await?;
+    tx.commit().await?;
+
+    Ok(Json(Sent {
+        session,
+        messages: vec![sent, reply],
+    }))
+}
+
+/// The agent's answer. A stand-in until there's a loop and a provider: it says the text back.
+fn reply_to(text: &str) -> String {
+    text.to_owned()
+}
+
+async fn insert_message<'e>(
+    db: impl SqliteExecutor<'e>,
+    session: i64,
+    role: &str,
+    text: &str,
+) -> Result<Message, ApiError> {
+    let content = json!([{ "type": "text", "text": text }]).to_string();
+    let row: MessageRow = sqlx::query_as(
+        "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)
+         RETURNING id, role, content, created_at",
+    )
+    .bind(session)
+    .bind(role)
+    .bind(content)
+    .fetch_one(db)
+    .await?;
+    row.try_into()
+}
+
+async fn fetch<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Session, ApiError> {
+    Ok(sqlx::query_as(concat!(
+        "SELECT ",
+        session_columns!(),
+        " FROM sessions WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Not found unless the session exists and is the user's.
+async fn ensure_owned<'e>(
+    db: impl SqliteExecutor<'e>,
+    user: User,
+    id: i64,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT 1 FROM sessions WHERE id = ? AND user_id = ?")
+        .bind(id)
+        .bind(user.0)
+        .fetch_optional(db)
+        .await?
+        .map(|_| ())
+        .ok_or(ApiError::NotFound)
+}
+
+fn validate_title(title: &str) -> Result<&str, ApiError> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().count() > MAX_TITLE_LEN
+        || title.chars().any(char::is_control)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "invalid title: must be 1-{MAX_TITLE_LEN} characters on one line"
+        )));
+    }
+    Ok(title)
+}

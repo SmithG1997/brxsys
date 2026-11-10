@@ -1,14 +1,26 @@
+mod db;
+mod error;
+mod folders;
+mod patch;
+mod sessions;
 mod system;
+mod user;
 
 use std::{env, net::SocketAddr, path::PathBuf};
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
+use sqlx::SqlitePool;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
 use tracing_subscriber::EnvFilter;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: SqlitePool,
+}
 
 #[derive(Serialize)]
 struct Health {
@@ -23,8 +35,12 @@ async fn health() -> Json<Health> {
     })
 }
 
-fn app(static_dir: Option<PathBuf>) -> Router {
-    let api = Router::new().route("/health", get(health));
+fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .merge(folders::router())
+        .merge(sessions::router())
+        .with_state(state);
     let router = Router::new().nest("/api", api);
 
     // In dev, Vite serves the frontend and proxies /api here.
@@ -63,6 +79,11 @@ async fn main() {
         .parse()
         .expect("LISTEN_ADDR must be a valid socket address");
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
+    let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
+
+    let db = db::open(&data_dir.join("state.db"))
+        .await
+        .expect("failed to open the database");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -70,7 +91,7 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, "listening");
     tokio::spawn(system::register_pages());
 
-    axum::serve(listener, app(static_dir))
+    axum::serve(listener, app(AppState { db }, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");

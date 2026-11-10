@@ -1,4 +1,5 @@
-import { Card, CardHeader, Container, PageHeader } from '@brxsys/ui-kit'
+import { Card, CardHeader } from '@brxsys/ui-kit'
+import { ChatPage } from './chat/ChatPage'
 
 /** The app's settings page (`/settings`), which the system shows in the app's settings. Paths are
  * relative to wherever the app is served, so only the end is checked. */
@@ -16,9 +17,5 @@ export default function App() {
     )
   }
 
-  return (
-    <Container className="page">
-      <PageHeader title="Agent" />
-    </Container>
-  )
+  return <ChatPage />
 }

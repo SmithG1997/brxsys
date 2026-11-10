@@ -1,0 +1,387 @@
+/* The chat page: the conversation in a card as wide as a page's content (the kit's container),
+   centered, with the sessions tree in the margin on its left. The left column is at least as
+   wide as the tree, so on a narrow frame the card moves right first, and only shrinks after. */
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+.chat-page {
+  --chat-sidebar-width: 262px;
+  --chat-sidebar-gap: 20px;
+
+  display: grid;
+  grid-template-columns:
+    minmax(calc(var(--chat-sidebar-width) + var(--chat-sidebar-gap)), 1fr)
+    minmax(0, 1192px)
+    1fr;
+  height: 100%;
+  padding: 30px 24px 26px;
+}
+
+.chat-card {
+  display: flex;
+  grid-column: 2;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px;
+  border-radius: var(--bx-radius-card);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+}
+
+.chat-loading {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  color: var(--bx-text-3);
+}
+
+.chat-load-error {
+  align-self: flex-start;
+  flex: 1;
+}
+
+/* Sidebar */
+
+.chat-sidebar {
+  display: flex;
+  flex-direction: column;
+  grid-column: 1;
+  justify-self: end;
+  width: var(--chat-sidebar-width);
+  min-height: 0;
+  margin-right: var(--chat-sidebar-gap);
+  padding: 10px 0 14px;
+}
+
+.chat-sidebar .bx-icon-button--ghost:hover {
+  background: var(--bx-surface-3);
+}
+
+.chat-sidebar-header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 8px;
+}
+
+.chat-sidebar-header h2 {
+  flex: 1;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}
+
+.chat-sidebar-divider {
+  height: 1px;
+  margin: 10px 4px 12px;
+  background: var(--bx-line);
+}
+
+.chat-sidebar-hint {
+  padding: 12px 8px 0;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
+/* Tree */
+
+.tree,
+.tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding-right: 6px;
+  border-radius: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tree-row:hover {
+  background: color-mix(in srgb, var(--bx-surface) 55%, transparent);
+}
+
+.tree-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.tree-chevron,
+.tree-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.tree-chevron {
+  width: 12px;
+  color: var(--bx-text-3);
+}
+
+.tree-chevron .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.tree-icon {
+  width: 16px;
+  margin-right: 4px;
+  color: var(--bx-text-2);
+}
+
+.tree-icon .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.tree-icon--open {
+  color: var(--bx-accent-text);
+}
+
+.tree-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bx-green);
+}
+
+/* Blue means working: the session's reply is on the way. */
+.tree-dot--working {
+  background: var(--bx-blue);
+}
+
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tree-folder .tree-label {
+  color: var(--bx-text);
+  font-weight: 700;
+}
+
+.tree-session .tree-label {
+  color: var(--bx-text-2);
+  font-weight: 500;
+}
+
+.tree-session--selected,
+.tree-session--selected:hover {
+  background: var(--bx-surface);
+}
+
+.tree-session--selected .tree-label {
+  color: var(--bx-text);
+  font-weight: 600;
+}
+
+.tree-meta {
+  flex-shrink: 0;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
+/* The row's actions take the place of its meta while it's hovered or focused from the keyboard. */
+.tree-actions {
+  display: none;
+  flex-shrink: 0;
+}
+
+.tree-row:hover .tree-actions,
+.tree-row:has(:focus-visible) .tree-actions,
+.tree-row:focus-visible .tree-actions {
+  display: inline-flex;
+}
+
+.tree-row:hover .tree-meta,
+.tree-row:has(:focus-visible) .tree-meta,
+.tree-row:focus-visible .tree-meta {
+  display: none;
+}
+
+.tree-actions .bx-icon-button {
+  width: 24px;
+  height: 24px;
+}
+
+.tree-actions .bx-icon-button .lucide {
+  width: 13px;
+  height: 13px;
+}
+
+.tree-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1.5px solid var(--bx-accent);
+  border-radius: 8px;
+  outline: 0;
+  background: var(--bx-surface);
+  font-size: 13.5px;
+}
+
+.tree-row--drop,
+.tree-row--drop:hover {
+  outline: 1.5px dashed var(--bx-accent);
+  outline-offset: -1.5px;
+  background: var(--bx-accent-soft);
+}
+
+.tree-drop-root {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  margin: 6px 0 0 8px;
+  padding: 0 14px;
+  border: 1.5px dashed var(--bx-accent);
+  border-radius: 8px;
+  color: var(--bx-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tree-drop-root--active {
+  background: var(--bx-accent-soft);
+}
+
+/* Conversation */
+
+.chat-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 16px 40px;
+  overflow-y: auto;
+}
+
+.chat-empty {
+  margin: auto;
+  border: 0;
+}
+
+.chat-bubble {
+  max-width: 70%;
+  padding: 10px 15px;
+  border-radius: 18px;
+  font-size: var(--bx-text-body);
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-bubble--user {
+  align-self: flex-end;
+  background: var(--bx-accent);
+  color: var(--bx-on-color);
+}
+
+.chat-bubble--assistant {
+  align-self: flex-start;
+  background: var(--bx-surface-2);
+  color: var(--bx-text);
+}
+
+.chat-bubble--pending {
+  opacity: 0.7;
+}
+
+.chat-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-shrink: 0;
+  margin-top: 12px;
+  padding: 8px 8px 8px 22px;
+  border: 1px solid var(--bx-surface-3);
+  border-radius: 27px;
+  background: var(--bx-surface);
+  cursor: text;
+}
+
+.chat-composer:focus-within {
+  border-color: var(--bx-accent);
+}
+
+.chat-composer-icon {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin-bottom: 12px;
+  color: var(--bx-accent);
+}
+
+.chat-composer-input {
+  flex: 1;
+  min-width: 0;
+  max-height: 200px;
+  margin: 8px 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: var(--bx-text-lead);
+  line-height: 22px;
+  resize: none;
+}
+
+.chat-composer-input::placeholder {
+  color: var(--bx-text-3);
+  opacity: 1;
+}
+
+.chat-send {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bx-accent);
+  color: var(--bx-on-color);
+  cursor: pointer;
+  transition: opacity var(--bx-transition);
+}
+
+.chat-send:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.chat-send .lucide {
+  width: 16px;
+  height: 16px;
+}
