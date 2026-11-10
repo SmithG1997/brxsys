@@ -9,8 +9,7 @@ export type PackageSectionProps = {
   reload: () => void
 }
 
-/** A package's settings sections in menu order. The first is at /settings/packages/<name>, the
- * others at /settings/packages/<name>/<id>. */
+/** The system's sections of a package's settings, in menu order. */
 export const PACKAGE_SECTIONS = [
   { id: 'general', label: 'General', Icon: Info, Component: GeneralSection },
   { id: 'snapshots', label: 'Snapshots', Icon: History, Component: SnapshotsSection },
@@ -18,7 +17,32 @@ export const PACKAGE_SECTIONS = [
 
 export type PackageSectionId = (typeof PACKAGE_SECTIONS)[number]['id']
 
-export function packageSectionPath(name: string, section: PackageSectionId) {
-  const base = `/settings/packages/${encodeURIComponent(name)}`
-  return section === PACKAGE_SECTIONS[0].id ? base : `${base}/${section}`
+/** What a package's settings page shows: one of the system's sections, or one of the settings
+ * pages the package registered, by id. */
+export type PackageSettingsView = { section: PackageSectionId } | { page: number }
+
+const BASE = '/settings/packages'
+
+/**
+ * - `/settings/packages/<name>`: the first section;
+ * - `/settings/packages/<name>/<section>`: another section;
+ * - `/settings/packages/<name>/pages/<id>`: a settings page of the package.
+ */
+export function packageSettingsPath(name: string, view: PackageSettingsView) {
+  const base = `${BASE}/${encodeURIComponent(name)}`
+  if ('page' in view) return `${base}/pages/${view.page}`
+  return view.section === PACKAGE_SECTIONS[0].id ? base : `${base}/${view.section}`
+}
+
+export function parsePackageSettingsPath(
+  path: string,
+): { name: string; view: PackageSettingsView } | null {
+  const match = /^\/settings\/packages\/([^/]+)(?:\/([^/]+)(?:\/(\d+))?)?\/?$/.exec(path)
+  if (!match) return null
+  const [, encoded, segment, pageId] = match
+  const name = decodeURIComponent(encoded)
+  if (segment === 'pages') return pageId ? { name, view: { page: Number(pageId) } } : null
+  if (pageId) return null
+  const section = PACKAGE_SECTIONS.find(({ id }) => id === (segment ?? PACKAGE_SECTIONS[0].id))
+  return section ? { name, view: { section: section.id } } : null
 }

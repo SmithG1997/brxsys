@@ -1,10 +1,12 @@
-//! Pages: URLs inside a package that the shell lists and can pin to its top bar. Packages
-//! register their own pages, idempotently: a page is identified by its package and path, so
-//! registering it again only updates its title.
+//! Pages: URLs inside a package that the shell shows. Packages register their own pages,
+//! idempotently: a page is identified by its package, kind and path, so registering it again only
+//! updates its title. Two kinds:
+//! - `page`: listed in the shell, and can be pinned to its top bar;
+//! - `settings`: a section of the package's settings page, next to the system's own.
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query as UrlQuery, State},
     http::StatusCode,
     routing::{get, patch},
 };
@@ -28,6 +30,7 @@ enum Pages {
     Table,
     Id,
     Package,
+    Kind,
     Path,
     Title,
     PinnedAt,
@@ -35,9 +38,10 @@ enum Pages {
     UpdatedAt,
 }
 
-const COLUMNS: [Pages; 7] = [
+const COLUMNS: [Pages; 8] = [
     Pages::Id,
     Pages::Package,
+    Pages::Kind,
     Pages::Path,
     Pages::Title,
     Pages::PinnedAt,
@@ -45,10 +49,28 @@ const COLUMNS: [Pages; 7] = [
     Pages::UpdatedAt,
 ];
 
+#[derive(Deserialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Page,
+    Settings,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Settings => "settings",
+        }
+    }
+}
+
 #[derive(FromRow)]
 struct PageRow {
     id: i64,
     package: String,
+    kind: String,
     path: String,
     title: String,
     pinned_at: Option<String>,
@@ -60,6 +82,8 @@ struct PageRow {
 struct PageView {
     id: i64,
     package: String,
+    /// `page` or `settings`.
+    kind: String,
     path: String,
     title: String,
     /// Where the browser opens it, through the proxy.
@@ -80,6 +104,7 @@ impl From<PageRow> for PageView {
             updated_at: utc(&row.updated_at),
             id: row.id,
             package: row.package,
+            kind: row.kind,
             path: row.path,
             title: row.title,
         }
@@ -92,14 +117,28 @@ pub fn router() -> Router<AppState> {
         .route("/{id}", patch(update).delete(remove))
 }
 
-/// Every page; pinned ones first, in the order they were pinned.
+#[derive(Deserialize)]
+struct ListQuery {
+    kind: Option<Kind>,
+    package: Option<String>,
+}
+
+/// Every page, or those of one kind or package; pinned ones first, in the order they were pinned,
+/// then by title.
 async fn list(
     _caller: Caller,
     State(state): State<AppState>,
+    UrlQuery(query): UrlQuery<ListQuery>,
 ) -> Result<Json<Vec<PageView>>, ApiError> {
-    let (sql, values) = Query::select()
-        .columns(COLUMNS)
-        .from(Pages::Table)
+    let mut select = Query::select();
+    select.columns(COLUMNS).from(Pages::Table);
+    if let Some(kind) = query.kind {
+        select.and_where(Expr::col(Pages::Kind).eq(kind.as_str()));
+    }
+    if let Some(package) = &query.package {
+        select.and_where(Expr::col(Pages::Package).eq(package.as_str()));
+    }
+    let (sql, values) = select
         .order_by_expr(Expr::col(Pages::PinnedAt).is_null(), Order::Asc)
         .order_by(Pages::PinnedAt, Order::Asc)
         .order_by(Pages::Title, Order::Asc)
@@ -115,6 +154,8 @@ async fn list(
 struct RegisterRequest {
     /// Defaults to the calling package. Users (and dev apps calling with a user token) name it.
     package: Option<String>,
+    #[serde(default)]
+    kind: Kind,
     path: String,
     title: String,
 }
@@ -144,14 +185,15 @@ async fn register(
 
     let (sql, values) = Query::insert()
         .into_table(Pages::Table)
-        .columns([Pages::Package, Pages::Path, Pages::Title])
+        .columns([Pages::Package, Pages::Kind, Pages::Path, Pages::Title])
         .values_panic([
             package.as_str().into(),
+            req.kind.as_str().into(),
             req.path.as_str().into(),
             title.into(),
         ])
         .on_conflict(
-            OnConflict::columns([Pages::Package, Pages::Path])
+            OnConflict::columns([Pages::Package, Pages::Kind, Pages::Path])
                 .update_column(Pages::Title)
                 .value(Pages::UpdatedAt, Expr::current_timestamp())
                 .to_owned(),
@@ -161,7 +203,7 @@ async fn register(
     let row: PageRow = sqlx::query_as_with(sql, values)
         .fetch_one(&state.db)
         .await?;
-    tracing::info!(package, path = req.path, by = %caller, "registered page");
+    tracing::info!(package, kind = req.kind.as_str(), path = req.path, by = %caller, "registered page");
     Ok(Json(row.into()))
 }
 
@@ -195,6 +237,18 @@ async fn update(
         true => Expr::cust("COALESCE(pinned_at, CURRENT_TIMESTAMP)"),
         false => Expr::cust("NULL"),
     };
+    let (sql, values) = Query::select()
+        .column(Pages::Kind)
+        .from(Pages::Table)
+        .and_where(Expr::col(Pages::Id).eq(id))
+        .build_sqlite();
+    let kind: String = sqlx::query_scalar_with(sql, values)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if kind != Kind::Page.as_str() {
+        return Err(ApiError::BadRequest("only pages can be pinned".into()));
+    }
     let (sql, values) = Query::update()
         .table(Pages::Table)
         .value(Pages::PinnedAt, pinned_at)

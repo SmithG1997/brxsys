@@ -30,7 +30,7 @@ import {
   type UploadProgress,
 } from '../../packages'
 import { navigate } from '../../router'
-import { packageSectionPath } from './package/sections'
+import { packageSettingsPath } from './package/sections'
 
 /** How often the list refreshes, so container states (crashes, restarts) show up. */
 const REFRESH_MS = 5000
@@ -131,7 +131,7 @@ export function PackagesSection() {
 /** Opens the package's settings; the whole row is the link. */
 function PackageRow({ pkg }: { pkg: Package }) {
   const status = statusPill(pkg.status)
-  const open = () => navigate(packageSectionPath(pkg.name, 'general'))
+  const open = () => navigate(packageSettingsPath(pkg.name, { section: 'general' }))
   return (
     <ListItem
       className="package-row"

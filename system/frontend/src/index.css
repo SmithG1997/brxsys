@@ -326,3 +326,44 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+.package-menu-divider {
+  margin: 6px 14px;
+  border: 0;
+  border-top: 1px solid var(--bx-line);
+}
+
+/* A page as tall as the viewport below the top bar: the settings layout stretches to the bottom,
+   and a package's settings iframe fills its column. */
+.page--fill {
+  flex: 1;
+  min-height: 0;
+}
+
+.page--fill .settings-layout {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+
+.page--fill .settings-nav {
+  align-self: start;
+}
+
+.page--fill .settings-content {
+  min-height: 0;
+}
+
+@media (max-width: 800px) {
+  .page--fill .settings-layout {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+}
+
+.settings-frame {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}

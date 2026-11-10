@@ -8,12 +8,17 @@ use serde::Serialize;
 #[derive(Serialize)]
 struct Page<'a> {
     package: &'a str,
+    /// `page` (can be pinned in the shell) or `settings` (a section of the app's settings).
+    kind: &'a str,
     path: &'a str,
     title: &'a str,
 }
 
-/// The pages this app shows in the system.
-const PAGES: &[(&str, &str)] = &[("/", "Demo")];
+/// The pages this app shows in the system: kind, path and title.
+const PAGES: &[(&str, &str, &str)] = &[
+    ("page", "/", "Demo"),
+    ("settings", "/settings", "Preferences"),
+];
 
 /// Registers the app's pages, retrying until the system takes them: it may not be up yet, or the
 /// dev tunnel may still be connecting. Registering is idempotent, so this runs on every start.
@@ -31,7 +36,7 @@ pub async fn register_pages() {
     let client = reqwest::Client::new();
     let endpoint = format!("{}/api/pages", url.trim_end_matches('/'));
 
-    for &(path, title) in PAGES {
+    for &(kind, path, title) in PAGES {
         let mut delay = Duration::from_secs(1);
         loop {
             let result = client
@@ -39,6 +44,7 @@ pub async fn register_pages() {
                 .bearer_auth(&token)
                 .json(&Page {
                     package: &package,
+                    kind,
                     path,
                     title,
                 })
@@ -47,7 +53,7 @@ pub async fn register_pages() {
                 .and_then(reqwest::Response::error_for_status);
             match result {
                 Ok(_) => {
-                    tracing::info!(path, title, "registered page");
+                    tracing::info!(kind, path, title, "registered page");
                     break;
                 }
                 Err(err) => {

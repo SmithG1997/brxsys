@@ -4,3 +4,9 @@
   padding-top: 32px;
   padding-bottom: 48px;
 }
+
+/* Inside the system's settings column, which already sets the margins. A little room is kept for
+   the cards' shadows, which the iframe would cut off at its edges. */
+.settings {
+  padding: 2px 2px 16px;
+}

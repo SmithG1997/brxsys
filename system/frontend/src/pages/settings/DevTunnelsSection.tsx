@@ -14,8 +14,10 @@ import {
 import { Cable } from '@brxsys/ui-kit/icons'
 import { useEffect, useState } from 'react'
 import { useAuth } from '../../auth/AuthContext'
+import { navigate } from '../../router'
+import { packageSettingsPath } from './package/sections'
 
-type DevTunnel = {
+export type DevTunnel = {
   name: string
   version: string
   /** Who connected it. */
@@ -108,14 +110,25 @@ export function DevTunnelsSection() {
                 .filter(Boolean)
                 .join(' · ')}
               actions={
-                <Button
-                  size="sm"
-                  variant="soft-danger"
-                  loading={disconnecting === tunnel.name}
-                  onClick={() => void disconnect(tunnel.name)}
-                >
-                  Disconnect
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant="soft"
+                    onClick={() =>
+                      navigate(packageSettingsPath(tunnel.name, { section: 'general' }))
+                    }
+                  >
+                    Settings
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="soft-danger"
+                    loading={disconnecting === tunnel.name}
+                    onClick={() => void disconnect(tunnel.name)}
+                  >
+                    Disconnect
+                  </Button>
+                </>
               }
             />
           ))}

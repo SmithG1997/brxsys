@@ -8,7 +8,7 @@ import { NotFoundPage } from './pages/NotFoundPage'
 import { PackagePage } from './pages/PackagePage'
 import { PackageSettingsPage } from './pages/PackageSettingsPage'
 import { SettingsPage } from './pages/SettingsPage'
-import { PACKAGE_SECTIONS, type PackageSectionId } from './pages/settings/package/sections'
+import { parsePackageSettingsPath } from './pages/settings/package/sections'
 import { SETTINGS_SECTIONS } from './pages/settings/sections'
 import { usePath } from './router'
 
@@ -18,14 +18,6 @@ function packagePageId(path: string): number | null {
   return match ? Number(match[1]) : null
 }
 
-/** The package and section in /settings/packages/<name>[/<section>]. */
-function packageSettings(path: string): { name: string; section: PackageSectionId } | null {
-  const match = /^\/settings\/packages\/([^/]+)(?:\/([^/]+))?\/?$/.exec(path)
-  if (!match) return null
-  const section = PACKAGE_SECTIONS.find(({ id }) => id === (match[2] ?? PACKAGE_SECTIONS[0].id))
-  return section ? { name: decodeURIComponent(match[1]), section: section.id } : null
-}
-
 function Page({ path }: { path: string }) {
   if (path === '/') return <HomePage />
   if (path === '/settings' || path === '/settings/') {
@@ -33,9 +25,9 @@ function Page({ path }: { path: string }) {
   }
   const section = SETTINGS_SECTIONS.find((section) => path === `/settings/${section.id}`)
   if (section) return <SettingsPage section={section.id} />
-  const pkg = packageSettings(path)
+  const pkg = parsePackageSettingsPath(path)
   // Keyed by name, so another package's page starts fresh instead of showing this one's data.
-  if (pkg) return <PackageSettingsPage key={pkg.name} name={pkg.name} section={pkg.section} />
+  if (pkg) return <PackageSettingsPage key={pkg.name} name={pkg.name} view={pkg.view} />
   return <NotFoundPage />
 }
 
@@ -54,10 +46,12 @@ function App() {
       return <LoginPage />
     case 'authenticated': {
       const pageId = packagePageId(path)
+      // A package's settings page reaches down to the bottom, as the package's iframe fills it.
+      const fill = 'page' in (parsePackageSettingsPath(path)?.view ?? {})
       return (
         <PagesProvider>
           {pageId === null ? (
-            <AppShell>
+            <AppShell fill={fill}>
               <Page path={path} />
             </AppShell>
           ) : (

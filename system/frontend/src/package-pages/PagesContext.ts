@@ -4,6 +4,8 @@ import { createContext, use } from 'react'
 export type Page = {
   id: number
   package: string
+  /** `page`s are listed and can be pinned; `settings` pages are sections of the package's settings. */
+  kind: 'page' | 'settings'
   path: string
   title: string
   /** Where it opens, through the system's proxy. */
@@ -15,7 +17,7 @@ export type Page = {
 }
 
 export type PagesContextValue = {
-  /** Every page, pinned ones first in pin order; null until loaded. */
+  /** Every page (not settings pages), pinned ones first in pin order; null until loaded. */
   pages: Page[] | null
   error: string | null
   reload: () => Promise<void>

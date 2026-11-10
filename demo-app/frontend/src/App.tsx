@@ -1,8 +1,12 @@
-import { Container, PageHeader } from '@brxsys/ui-kit'
+import { Card, CardHeader, Container, DescriptionList, PageHeader } from '@brxsys/ui-kit'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { session } from './session'
 
 type Me = { user: { id: number; username: string } | null }
+
+/** The app's settings page (`/settings`), which the system shows in the app's settings. Paths are
+ * relative to wherever the app is served, so only the end is checked. */
+const isSettings = () => /\/settings\/?$/.test(window.location.pathname)
 
 export default function App() {
   const state = useSyncExternalStore(session.subscribe, session.getState)
@@ -21,6 +25,21 @@ export default function App() {
       cancelled = true
     }
   }, [token])
+
+  if (isSettings()) {
+    // No page margins: the system's settings column already places it.
+    return (
+      <div className="settings">
+        <Card>
+          <CardHeader
+            title="Preferences"
+            description="The demo app's own settings, shown in the system's settings."
+          />
+          <DescriptionList items={[{ label: 'Signed in as', value: me?.user?.username ?? '…' }]} />
+        </Card>
+      </div>
+    )
+  }
 
   return (
     <Container className="page">

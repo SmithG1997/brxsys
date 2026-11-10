@@ -10,7 +10,7 @@ export function PagesProvider({ children }: { children: ReactNode }) {
 
   const load = useCallback(
     (isCurrent: () => boolean = () => true) =>
-      authFetch<Page[]>('/api/pages').then(
+      authFetch<Page[]>('/api/pages?kind=page').then(
         (list) => {
           if (!isCurrent()) return
           setPages(list)
