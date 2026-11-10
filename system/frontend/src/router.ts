@@ -18,8 +18,19 @@ export function usePath(): string {
   return useSyncExternalStore(subscribe, () => window.location.pathname)
 }
 
+function currentUrl() {
+  const { pathname, search, hash } = window.location
+  return pathname + search + hash
+}
+
+/** The current path with its query and fragment, e.g. for a page that hands them on. */
+export function useUrl(): string {
+  return useSyncExternalStore(subscribe, currentUrl)
+}
+
+/** Goes to `path`, which may have a query and a fragment. */
 export function navigate(path: string, { replace = false } = {}) {
-  if (path === window.location.pathname) return
+  if (path === currentUrl()) return
   if (replace) window.history.replaceState(null, '', path)
   else window.history.pushState(null, '', path)
   window.dispatchEvent(new Event(NAVIGATE_EVENT))

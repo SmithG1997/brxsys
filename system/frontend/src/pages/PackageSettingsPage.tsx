@@ -6,11 +6,14 @@ import { useAuth } from '../auth/AuthContext'
 import { PackageFrame } from '../components/PackageFrame'
 import { Redirect } from '../components/Redirect'
 import type { Page } from '../package-pages/PagesContext'
+import { frameUrl, pageRoute, parseFrameUrl } from '../package-pages/routes'
 import type { Package } from '../packages'
 import { navigate } from '../router'
 import {
   PACKAGE_SECTIONS,
   packageSettingsPath,
+  settingsPagePath,
+  settingsPageRest,
   type PackageSettingsView,
 } from './settings/package/sections'
 
@@ -67,12 +70,14 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
   }, [authFetch, name, reloads])
 
   const back = () => navigate('/settings/packages')
-  const go = (next: PackageSettingsView) => navigate(packageSettingsPath(name, next))
+  const go = (next: PackageSettingsView, options?: { replace?: boolean }) =>
+    navigate(packageSettingsPath(name, next), options)
   const found = target && target !== 'missing' ? target : null
   const tunnel = found?.kind === 'tunnel' ? found : null
   const pkg = found?.kind === 'package' ? found : null
   const section = 'section' in view ? PACKAGE_SECTIONS.find(({ id }) => id === view.section) : null
-  const settingsPage = 'page' in view ? settingsPages?.find(({ id }) => id === view.page) : null
+  const settingsPage =
+    'page' in view ? settingsPages?.find((page) => page.name === view.page) : null
 
   const content = () => {
     if (loadError && !target) return null
@@ -92,14 +97,26 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
         />
       )
     }
-    if (settingsPage) {
+    if (settingsPage && 'page' in view) {
       return (
         <PackageFrame
           key={settingsPage.id}
           className="settings-frame"
-          pkg={settingsPage.package}
-          url={settingsPage.url}
+          pkg={name}
+          src={frameUrl(name, settingsPagePath(settingsPage.path, view.rest))}
           title={settingsPage.title}
+          onNavigate={(url) => {
+            const shown = parseFrameUrl(url)
+            if (!shown) return
+            const rest =
+              shown.pkg === name ? settingsPageRest(settingsPage.path, shown.path) : null
+            if (rest !== null) {
+              go({ page: view.page, rest }, { replace: true })
+            } else {
+              // It left its settings page: show where it went as a page.
+              navigate(pageRoute(shown.pkg, shown.path))
+            }
+          }}
         />
       )
     }
@@ -115,7 +132,9 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
     if (pkg && section) return <section.Component pkg={pkg} reload={reload} />
     // A dev tunnel has none of the system's sections: open its first settings page.
     if (settingsPages.length > 0) {
-      return <Redirect to={packageSettingsPath(name, { page: settingsPages[0].id })} />
+      return (
+        <Redirect to={packageSettingsPath(name, { page: settingsPages[0].name!, rest: '' })} />
+      )
     }
     return <EmptyState icon={<Settings2 />} title={`${name} has no settings`} />
   }
@@ -163,8 +182,8 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
                   <NavItem
                     key={page.id}
                     icon={<Settings2 />}
-                    active={'page' in view && view.page === page.id}
-                    onClick={() => go({ page: page.id })}
+                    active={'page' in view && view.page === page.name}
+                    onClick={() => go({ page: page.name!, rest: '' })}
                   >
                     {page.title}
                   </NavItem>

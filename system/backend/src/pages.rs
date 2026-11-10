@@ -1,8 +1,11 @@
-//! Pages: URLs inside a package that the shell shows. Packages register their own pages,
-//! idempotently: a page is identified by its package, kind and path, so registering it again only
-//! updates its title. Two kinds:
-//! - `page`: listed in the shell, and can be pinned to its top bar;
-//! - `settings`: a section of the package's settings page, next to the system's own.
+//! Pages: URLs inside a package that the shell shows. The shell can open any URL of a package, so
+//! these are the ones it lists. Packages register their own pages, idempotently, so they can do it
+//! every time they start. Two kinds:
+//! - `page`: listed in the shell, and can be pinned to its top bar. Identified by its package and
+//!   path: registering it again only updates its title.
+//! - `settings`: a section of the package's settings page, next to the system's own. Identified by
+//!   its package and name, which is its route there: registering it again updates its path and
+//!   title.
 
 use axum::{
     Json, Router,
@@ -24,6 +27,10 @@ use crate::{
 
 const MAX_TITLE_LEN: usize = 64;
 const MAX_PATH_LEN: usize = 1024;
+const MAX_NAME_LEN: usize = 64;
+
+/// The system's own sections of a package's settings, which share the routes with settings pages.
+const RESERVED_NAMES: &[&str] = &["general", "snapshots"];
 
 #[derive(Iden)]
 enum Pages {
@@ -31,6 +38,7 @@ enum Pages {
     Id,
     Package,
     Kind,
+    Name,
     Path,
     Title,
     PinnedAt,
@@ -38,10 +46,11 @@ enum Pages {
     UpdatedAt,
 }
 
-const COLUMNS: [Pages; 8] = [
+const COLUMNS: [Pages; 9] = [
     Pages::Id,
     Pages::Package,
     Pages::Kind,
+    Pages::Name,
     Pages::Path,
     Pages::Title,
     Pages::PinnedAt,
@@ -71,6 +80,7 @@ struct PageRow {
     id: i64,
     package: String,
     kind: String,
+    name: Option<String>,
     path: String,
     title: String,
     pinned_at: Option<String>,
@@ -84,6 +94,8 @@ struct PageView {
     package: String,
     /// `page` or `settings`.
     kind: String,
+    /// Settings pages' route in the package's settings.
+    name: Option<String>,
     path: String,
     title: String,
     /// Where the browser opens it, through the proxy.
@@ -105,6 +117,7 @@ impl From<PageRow> for PageView {
             id: row.id,
             package: row.package,
             kind: row.kind,
+            name: row.name,
             path: row.path,
             title: row.title,
         }
@@ -156,12 +169,14 @@ struct RegisterRequest {
     package: Option<String>,
     #[serde(default)]
     kind: Kind,
+    /// Settings pages only.
+    name: Option<String>,
     path: String,
     title: String,
 }
 
-/// Adds the page, or updates its title if the package already has one at this path. Its pin is
-/// kept, so a package can register its pages every time it starts.
+/// Adds the page, or updates the package's page at this path, or its settings page of this name.
+/// Its pin is kept.
 async fn register(
     caller: Caller,
     State(state): State<AppState>,
@@ -176,6 +191,26 @@ async fn register(
         )));
     }
     validate_path(&req.path).map_err(ApiError::BadRequest)?;
+    match (req.kind, &req.name) {
+        (Kind::Page, None) => {}
+        (Kind::Page, Some(_)) => {
+            return Err(ApiError::BadRequest(
+                "only settings pages take a name".into(),
+            ));
+        }
+        (Kind::Settings, None) => {
+            return Err(ApiError::BadRequest("settings pages need a name".into()));
+        }
+        (Kind::Settings, Some(name)) => {
+            validate_name(name).map_err(ApiError::BadRequest)?;
+            // The rest of the settings route is appended to the path.
+            if req.path.contains(['?', '#']) {
+                return Err(ApiError::BadRequest(
+                    "a settings page's path can't have a query or a fragment".into(),
+                ));
+            }
+        }
+    }
     let title = req.title.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_LEN {
         return Err(ApiError::BadRequest(format!(
@@ -183,27 +218,50 @@ async fn register(
         )));
     }
 
+    // The unique keys are partial indexes, one per kind. The upsert's target has to repeat the
+    // index's condition, as a literal: SQLite can't tell that a bound value matches it.
+    let on_conflict = match req.kind {
+        Kind::Page => OnConflict::columns([Pages::Package, Pages::Path])
+            .target_and_where(Expr::cust("kind = 'page'"))
+            .update_column(Pages::Title)
+            .value(Pages::UpdatedAt, Expr::current_timestamp())
+            .to_owned(),
+        Kind::Settings => OnConflict::columns([Pages::Package, Pages::Name])
+            .target_and_where(Expr::cust("kind = 'settings'"))
+            .update_columns([Pages::Path, Pages::Title])
+            .value(Pages::UpdatedAt, Expr::current_timestamp())
+            .to_owned(),
+    };
     let (sql, values) = Query::insert()
         .into_table(Pages::Table)
-        .columns([Pages::Package, Pages::Kind, Pages::Path, Pages::Title])
+        .columns([
+            Pages::Package,
+            Pages::Kind,
+            Pages::Name,
+            Pages::Path,
+            Pages::Title,
+        ])
         .values_panic([
             package.as_str().into(),
             req.kind.as_str().into(),
+            req.name.as_deref().into(),
             req.path.as_str().into(),
             title.into(),
         ])
-        .on_conflict(
-            OnConflict::columns([Pages::Package, Pages::Kind, Pages::Path])
-                .update_column(Pages::Title)
-                .value(Pages::UpdatedAt, Expr::current_timestamp())
-                .to_owned(),
-        )
+        .on_conflict(on_conflict)
         .returning(Query::returning().columns(COLUMNS))
         .build_sqlite();
     let row: PageRow = sqlx::query_as_with(sql, values)
         .fetch_one(&state.db)
         .await?;
-    tracing::info!(package, kind = req.kind.as_str(), path = req.path, by = %caller, "registered page");
+    tracing::info!(
+        package,
+        kind = req.kind.as_str(),
+        name = req.name,
+        path = req.path,
+        by = %caller,
+        "registered page"
+    );
     Ok(Json(row.into()))
 }
 
@@ -217,6 +275,27 @@ fn validate_path(path: &str) -> Result<(), String> {
         return Err(format!(
             "the path must be at most {MAX_PATH_LEN} characters, without spaces"
         ));
+    }
+    Ok(())
+}
+
+/// A settings page's name: lowercase letters, digits and inner dashes, as it's part of a route.
+fn validate_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        });
+    if !valid {
+        return Err(format!(
+            "the name must be 1-{MAX_NAME_LEN} lowercase letters, digits and dashes between them"
+        ));
+    }
+    if RESERVED_NAMES.contains(&name) {
+        return Err(format!("{name:?} is taken by the system's own settings"));
     }
     Ok(())
 }
@@ -305,6 +384,25 @@ mod tests {
         }
         for invalid in ["", "x", "//evil.example", "/a b", "/a\n"] {
             assert!(validate_path(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn names() {
+        for valid in ["account", "a1", "dev-tools"] {
+            assert!(validate_name(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "Account",
+            "-a",
+            "a-",
+            "a--b",
+            "a/b",
+            "general",
+            "snapshots",
+        ] {
+            assert!(validate_name(invalid).is_err(), "{invalid:?}");
         }
     }
 }

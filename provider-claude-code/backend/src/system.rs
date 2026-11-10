@@ -10,12 +10,16 @@ struct Page<'a> {
     package: &'a str,
     /// `page` (can be pinned in the shell) or `settings` (a section of the app's settings).
     kind: &'a str,
+    /// Settings pages' route in the app's settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     path: &'a str,
     title: &'a str,
 }
 
-/// The pages this app shows in the system: kind, path and title.
-const PAGES: &[(&str, &str, &str)] = &[("settings", "/settings", "Account")];
+/// The pages this app shows in the system: kind, name (settings pages only), path and title.
+const PAGES: &[(&str, Option<&str>, &str, &str)] =
+    &[("settings", Some("account"), "/settings", "Account")];
 
 /// Registers the app's pages, retrying until the system takes them: it may not be up yet, or the
 /// dev tunnel may still be connecting. Registering is idempotent, so this runs on every start.
@@ -33,7 +37,7 @@ pub async fn register_pages() {
     let client = reqwest::Client::new();
     let endpoint = format!("{}/api/pages", url.trim_end_matches('/'));
 
-    for &(kind, path, title) in PAGES {
+    for &(kind, name, path, title) in PAGES {
         let mut delay = Duration::from_secs(1);
         loop {
             let result = client
@@ -42,6 +46,7 @@ pub async fn register_pages() {
                 .json(&Page {
                     package: &package,
                     kind,
+                    name,
                     path,
                     title,
                 })

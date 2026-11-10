@@ -2,8 +2,20 @@ import { Avatar, Brand, Container, IconButton, Nav, NavItem, cx, useTheme } from
 import { LogOut, Moon, Settings, Sun } from '@brxsys/ui-kit/icons'
 import type { ReactNode } from 'react'
 import { useAuth } from '../auth/AuthContext'
-import { usePages } from '../package-pages/PagesContext'
+import { usePages, type Page } from '../package-pages/PagesContext'
+import { registeredPageRoute } from '../package-pages/routes'
 import { navigate, usePath } from '../router'
+
+/** The pinned page the current path is in: the one with the longest route it's at or under. */
+function activePage(pinned: Page[], path: string): Page | undefined {
+  const within = (route: string) => {
+    const base = route.replace(/\/$/, '')
+    return path === base || path.startsWith(`${base}/`)
+  }
+  return pinned
+    .filter((page) => within(registeredPageRoute(page)))
+    .sort((a, b) => registeredPageRoute(b).length - registeredPageRoute(a).length)[0]
+}
 
 /**
  * The top bar and page frame around every signed-in page. `fullBleed` gives the content all of
@@ -26,6 +38,7 @@ export function AppShell({
   const path = usePath()
   const inSettings = path.startsWith('/settings')
   const pinned = pages?.filter((page) => page.pinned) ?? []
+  const active = activePage(pinned, path)
 
   return (
     <div className={cx('shell', (fullBleed || fill) && 'shell--full')}>
@@ -35,8 +48,8 @@ export function AppShell({
           {pinned.map((page) => (
             <NavItem
               key={page.id}
-              active={path === `/pages/${page.id}`}
-              onClick={() => navigate(`/pages/${page.id}`)}
+              active={page === active}
+              onClick={() => navigate(registeredPageRoute(page))}
             >
               {page.title}
             </NavItem>

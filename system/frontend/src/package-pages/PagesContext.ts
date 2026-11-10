@@ -6,6 +6,8 @@ export type Page = {
   package: string
   /** `page`s are listed and can be pinned; `settings` pages are sections of the package's settings. */
   kind: 'page' | 'settings'
+  /** Settings pages' route in the package's settings: /settings/packages/<package>/<name>. */
+  name: string | null
   path: string
   title: string
   /** Where it opens, through the system's proxy. */

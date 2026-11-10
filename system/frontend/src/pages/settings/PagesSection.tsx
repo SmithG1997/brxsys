@@ -13,6 +13,7 @@ import {
 import { PanelsTopLeft, Pin, PinOff, Search } from '@brxsys/ui-kit/icons'
 import { useEffect, useState } from 'react'
 import { usePages, type Page } from '../../package-pages/PagesContext'
+import { registeredPageRoute } from '../../package-pages/routes'
 import { navigate } from '../../router'
 
 /** Packages register their pages when they start, so the list keeps refreshing. */
@@ -87,7 +88,7 @@ export function PagesSection() {
                 description={page.package}
                 actions={
                   <>
-                    <Button size="sm" variant="ghost" onClick={() => navigate(`/pages/${page.id}`)}>
+                    <Button size="sm" variant="ghost" onClick={() => navigate(registeredPageRoute(page))}>
                       Open
                     </Button>
                     <Button

@@ -2,6 +2,7 @@ import { BrandMark, IconCircle } from '@brxsys/ui-kit'
 import { ArrowRight, Box, Pin, type LucideIcon } from '@brxsys/ui-kit/icons'
 import { Redirect } from '../components/Redirect'
 import { usePages } from '../package-pages/PagesContext'
+import { registeredPageRoute } from '../package-pages/routes'
 import { navigate } from '../router'
 
 const STEPS: { to: string; Icon: LucideIcon; title: string; text: string }[] = [
@@ -21,7 +22,7 @@ export function HomePage() {
   }
 
   const first = pages?.find((page) => page.pinned)
-  if (first) return <Redirect to={`/pages/${first.id}`} />
+  if (first) return <Redirect to={registeredPageRoute(first)} />
 
   return (
     <div className="home">
