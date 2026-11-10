@@ -1,4 +1,6 @@
 mod account;
+mod claude;
+mod messages;
 mod models;
 mod system;
 
@@ -15,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Clone)]
 pub struct AppState {
     pub account: Arc<account::Account>,
+    pub sessions: Arc<claude::Sessions>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +41,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let router = Router::new()
         .nest("/api", api)
         .merge(models::router())
+        .merge(messages::router())
         .with_state(state);
 
     // In dev, Vite serves the frontend and proxies /api here.
@@ -78,8 +82,11 @@ async fn main() {
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
     let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
     let claude = env::var_os("CLAUDE_BIN").map_or_else(|| "claude".into(), PathBuf::from);
+    let workdir = data_dir.join("work");
+    std::fs::create_dir_all(&workdir).expect("failed to create the work dir");
     let state = AppState {
         account: account::Account::load(data_dir.join("claude-token"), claude),
+        sessions: claude::Sessions::new(workdir),
     };
 
     let listener = tokio::net::TcpListener::bind(addr)

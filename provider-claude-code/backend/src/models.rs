@@ -15,6 +15,14 @@ const MODELS: [(&str, &str, Effort); 4] = [
     ("claude-haiku-5-5", "Claude Haiku 5.5", Effort::Medium),
 ];
 
+/// A model's name and effort levels, if it's one of the list.
+pub fn find(id: &str) -> Option<(&'static str, &'static [Effort])> {
+    MODELS
+        .iter()
+        .find(|(model, ..)| *model == id)
+        .map(|&(_, name, _)| (name, Effort::ALL.as_slice()))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new().route(MODELS_PATH, get(list))
 }

@@ -1,11 +1,12 @@
-//! Chat sessions and their messages. For now the agent only echoes: sending a message stores it
-//! and a reply with the same text.
+//! Chat sessions and their messages. Sending a message starts a run (see `runs.rs`), which the
+//! session's provider answers.
 
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, patch},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +14,14 @@ use sqlx::{FromRow, SqliteExecutor};
 
 use brxsys_provider_api::Effort;
 
-use crate::{AppState, error::ApiError, folders, patch::Patch, user::User};
+use crate::{
+    AppState,
+    error::ApiError,
+    folders,
+    patch::Patch,
+    runs::{self, RunEvent},
+    user::User,
+};
 
 const MAX_TITLE_LEN: usize = 200;
 const MAX_ID_LEN: usize = 200;
@@ -39,6 +47,9 @@ pub struct Session {
     model: ModelChoice,
     created_at: String,
     updated_at: String,
+    /// Whether a reply is on the way.
+    #[sqlx(skip)]
+    running: bool,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default)]
@@ -56,13 +67,14 @@ struct MessageRow {
     created_at: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Message {
     id: i64,
     /// `user` or `assistant`.
-    role: String,
-    /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`.
-    content: Value,
+    pub role: String,
+    /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`, as in the provider API; a reply
+    /// may start with a `thinking` block.
+    pub content: Value,
     created_at: String,
 }
 
@@ -84,10 +96,12 @@ pub fn router() -> Router<AppState> {
         .route("/sessions", get(list).post(create))
         .route("/sessions/{id}", patch(update).delete(delete))
         .route("/sessions/{id}/messages", get(messages).post(send))
+        .route("/sessions/{id}/events", get(events))
+        .route("/sessions/{id}/stop", post(stop))
 }
 
 async fn list(user: User, State(state): State<AppState>) -> Result<Json<Vec<Session>>, ApiError> {
-    let sessions = sqlx::query_as(concat!(
+    let mut sessions: Vec<Session> = sqlx::query_as(concat!(
         "SELECT ",
         session_columns!(),
         " FROM sessions WHERE user_id = ? ORDER BY updated_at DESC, id DESC"
@@ -95,6 +109,9 @@ async fn list(user: User, State(state): State<AppState>) -> Result<Json<Vec<Sess
     .bind(user.0)
     .fetch_all(&state.db)
     .await?;
+    for session in &mut sessions {
+        session.running = state.runs.is_running(session.id);
+    }
     Ok(Json(sessions))
 }
 
@@ -187,7 +204,10 @@ async fn update(
     }
     let session = fetch(&mut *tx, id).await?;
     tx.commit().await?;
-    Ok(Json(session))
+    Ok(Json(Session {
+        running: state.runs.is_running(id),
+        ..session
+    }))
 }
 
 async fn delete(
@@ -204,6 +224,8 @@ async fn delete(
     if deleted == 0 {
         return Err(ApiError::NotFound);
     }
+    // A run of a deleted session has nowhere to put its reply.
+    state.runs.stop(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -213,75 +235,146 @@ async fn messages(
     Path(id): Path<i64>,
 ) -> Result<Json<Vec<Message>>, ApiError> {
     ensure_owned(&state.db, user, id).await?;
+    Ok(Json(load_messages(&state.db, id).await?))
+}
+
+async fn load_messages<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Vec<Message>, ApiError> {
     let rows: Vec<MessageRow> = sqlx::query_as(
         "SELECT id, role, content, created_at FROM messages WHERE session_id = ? ORDER BY id",
     )
     .bind(id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
-    let messages = rows
-        .into_iter()
-        .map(Message::try_from)
-        .collect::<Result<_, _>>()?;
-    Ok(Json(messages))
+    rows.into_iter().map(Message::try_from).collect()
 }
 
 #[derive(Deserialize)]
 struct SendMessage {
     text: String,
+    /// What to answer with, as the page shows it; stored on the session.
+    #[serde(flatten)]
+    model: ModelChoice,
 }
 
-#[derive(Serialize)]
-struct Sent {
-    /// With its new `updated_at`.
-    session: Session,
-    /// The user's message and the reply.
-    messages: Vec<Message>,
-}
-
+/// Stores the user's message and starts the run that answers it. The response is the run's
+/// events: `message` (the stored message), the reply as it comes (`thinking`, `text`), `message`
+/// (the stored reply), `error` if it failed, then `done`. Closing it doesn't stop the run.
 async fn send(
     user: User,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<SendMessage>,
-) -> Result<Json<Sent>, ApiError> {
+) -> Result<Response, ApiError> {
     let text = body.text.trim();
     if text.is_empty() || text.len() > MAX_MESSAGE_LEN {
         return Err(ApiError::BadRequest(format!(
             "a message must be 1-{MAX_MESSAGE_LEN} bytes"
         )));
     }
+    let model = validate_model(body.model)?;
+    let (Some(provider), Some(model_id)) = (model.provider.clone(), model.model.clone()) else {
+        return Err(ApiError::BadRequest("choose a model to send with".into()));
+    };
+    let effort = model.effort.as_deref().and_then(Effort::parse);
 
     let mut tx = state.db.begin().await?;
     ensure_owned(&mut *tx, user, id).await?;
-    let sent = insert_message(&mut *tx, id, "user", text).await?;
-    let reply = insert_message(&mut *tx, id, "assistant", &reply_to(text)).await?;
-    sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
-        .bind(&reply.created_at)
+    if state.runs.is_running(id) {
+        return Err(already_running());
+    }
+    sqlx::query("UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ?")
+        .bind(&model.provider)
+        .bind(&model.model)
+        .bind(&model.effort)
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let session = fetch(&mut *tx, id).await?;
+    let sent = insert_message(
+        &mut *tx,
+        id,
+        "user",
+        &json!([{ "type": "text", "text": text }]),
+    )
+    .await?;
+    touch(&mut *tx, id, &sent.created_at).await?;
+    let messages = load_messages(&mut *tx, id).await?;
     tx.commit().await?;
 
-    Ok(Json(Sent {
-        session,
-        messages: vec![sent, reply],
-    }))
+    let request = runs::Request {
+        session: id,
+        provider,
+        model: model_id,
+        effort,
+        messages,
+    };
+    let events = state
+        .runs
+        .start(
+            state.db.clone(),
+            state.providers.clone(),
+            request,
+            RunEvent::Message(sent.into()),
+        )
+        .ok_or_else(already_running)?;
+    Ok(runs::sse(events).into_response())
 }
 
-/// The agent's answer. A stand-in until there's a loop and a provider: it says the text back.
-fn reply_to(text: &str) -> String {
-    text.to_owned()
+/// The session's run from where it is, for a page opened while it goes on; just `done` when
+/// there's none.
+async fn events(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    ensure_owned(&state.db, user, id).await?;
+    Ok(runs::sse(state.runs.attach(id)).into_response())
+}
+
+/// Stops the session's run; what it said so far is kept.
+async fn stop(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    ensure_owned(&state.db, user, id).await?;
+    state.runs.stop(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn already_running() -> ApiError {
+    ApiError::Conflict("a reply is still on the way".into())
+}
+
+/// Stores a run's reply and marks the session's activity.
+pub async fn store_reply(
+    db: &sqlx::SqlitePool,
+    session: i64,
+    content: &Value,
+) -> Result<Message, ApiError> {
+    let mut tx = db.begin().await?;
+    let reply = insert_message(&mut *tx, session, "assistant", content).await?;
+    touch(&mut *tx, session, &reply.created_at).await?;
+    tx.commit().await?;
+    Ok(reply)
+}
+
+/// The session's last activity, which orders the list.
+async fn touch<'e>(db: impl SqliteExecutor<'e>, session: i64, at: &str) -> Result<(), ApiError> {
+    sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
+        .bind(at)
+        .bind(session)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 async fn insert_message<'e>(
     db: impl SqliteExecutor<'e>,
     session: i64,
     role: &str,
-    text: &str,
+    content: &Value,
 ) -> Result<Message, ApiError> {
-    let content = json!([{ "type": "text", "text": text }]).to_string();
+    let content = content.to_string();
     let row: MessageRow = sqlx::query_as(
         "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)
          RETURNING id, role, content, created_at",

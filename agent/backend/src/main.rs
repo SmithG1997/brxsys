@@ -3,11 +3,12 @@ mod error;
 mod folders;
 mod patch;
 mod providers;
+mod runs;
 mod sessions;
 mod system;
 mod user;
 
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
@@ -22,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 pub struct AppState {
     pub db: SqlitePool,
     pub providers: providers::Providers,
+    pub runs: Arc<runs::Runs>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +99,7 @@ async fn main() {
     let state = AppState {
         db,
         providers: providers::Providers::from_env(),
+        runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())

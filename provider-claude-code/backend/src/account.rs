@@ -58,6 +58,16 @@ impl Account {
         self.token.read().unwrap().is_some()
     }
 
+    /// The token to answer with, once signed in.
+    pub fn token(&self) -> Option<String> {
+        self.token.read().unwrap().clone()
+    }
+
+    /// The `claude` binary.
+    pub fn claude(&self) -> &std::path::Path {
+        &self.claude
+    }
+
     /// Asks Claude Code one tiny question with the token. Err is why it didn't work.
     async fn check(&self, token: &str) -> Result<(), String> {
         let mut child = Command::new(&self.claude)

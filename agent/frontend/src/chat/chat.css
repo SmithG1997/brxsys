@@ -519,3 +519,78 @@ body,
   width: 15px;
   height: 15px;
 }
+
+/* A reply as it comes: a caret after the text, or dots before the first word. */
+.chat-bubble--writing::after {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: currentColor;
+  animation: chat-caret 1s steps(1) infinite;
+}
+
+.chat-bubble--writing:has(.chat-dots)::after {
+  content: none;
+}
+
+@keyframes chat-caret {
+  50% {
+    opacity: 0;
+  }
+}
+
+.chat-dots {
+  display: inline-block;
+  width: 24px;
+  height: 20px;
+  background:
+    radial-gradient(circle, var(--bx-text-3) 3px, transparent 3.5px) 0 50% / 8px 8px no-repeat,
+    radial-gradient(circle, var(--bx-text-3) 3px, transparent 3.5px) 8px 50% / 8px 8px no-repeat,
+    radial-gradient(circle, var(--bx-text-3) 3px, transparent 3.5px) 16px 50% / 8px 8px no-repeat;
+  animation: chat-dots 1.2s ease-in-out infinite;
+}
+
+@keyframes chat-dots {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-bubble--writing::after,
+  .chat-dots {
+    animation: none;
+  }
+}
+
+.chat-thinking {
+  align-self: flex-start;
+  max-width: 70%;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-small);
+}
+
+.chat-thinking summary {
+  cursor: pointer;
+}
+
+.chat-thinking p {
+  margin-top: 6px;
+  padding-left: 12px;
+  border-left: 2px solid var(--bx-line);
+  white-space: pre-wrap;
+}
+
+.chat-run-error {
+  align-self: stretch;
+}
+
+.chat-send .lucide-square {
+  width: 12px;
+  height: 12px;
+  fill: currentColor;
+}

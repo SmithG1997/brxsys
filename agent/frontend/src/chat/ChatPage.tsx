@@ -1,7 +1,15 @@
 import { Banner, Button, EmptyState, Modal, useToast } from '@brxsys/ui-kit'
 import { Plug, Trash2 } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useState } from 'react'
-import { api, type Folder, type Message, type ModelChoice, type Provider, type Session } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  api,
+  type Folder,
+  type Message,
+  type ModelChoice,
+  type Provider,
+  type RunEvent,
+  type Session,
+} from '../api'
 import { Conversation } from './Conversation'
 import { ModelPicker } from './ModelPicker'
 import { rememberChoice, resolveChoice, sessionChoice } from './models'
@@ -28,6 +36,10 @@ export function ChatPage() {
   const [providers, setProviders] = useState<Provider[] | null>(null)
   /** The model chosen for the next new session, before it exists. */
   const [draft, setDraft] = useState<ModelChoice | null>(null)
+  /** Runs followed here, by session: the reply so far, and how the last one ended. */
+  const [runs, setRuns] = useState<Record<number, Live>>({})
+  /** Sessions whose run is being followed, so it's followed once. */
+  const following = useRef(new Set<number>())
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -102,7 +114,62 @@ export function ChatPage() {
   const updateSession = (session: Session) =>
     setSessions((current) => sortSessions((current ?? []).map((s) => (s.id === session.id ? session : s))))
 
+  const updateRun = useCallback((session: number, change: (run: Live) => Live) => {
+    setRuns((current) => ({ ...current, [session]: change(current[session] ?? IDLE) }))
+  }, [])
+
+  /** Adds a stored message to the session's, if they're the ones shown (and it isn't there yet). */
+  const append = useCallback((session: number, message: Message) => {
+    setLoaded((current) =>
+      current?.session === session && current.messages && !current.messages.some((m) => m.id === message.id)
+        ? { ...current, messages: [...current.messages, message] }
+        : current,
+    )
+  }, [])
+
+  /** Follows a run of the session to its end: the stored messages, and the reply as it comes. */
+  const follow = useCallback(
+    async (session: number, start: () => Promise<AsyncGenerator<RunEvent>>) => {
+      if (following.current.has(session)) return
+      following.current.add(session)
+      updateRun(session, () => ({ ...IDLE, running: true }))
+      try {
+        for await (const event of await start()) {
+          if (event.type === 'message') {
+            append(session, event.message)
+            if (event.message.role === 'user') setPending(null)
+            // The reply is stored: it shows as a message now.
+            else updateRun(session, (run) => ({ ...run, text: '', thinking: '' }))
+          } else if (event.type === 'text') {
+            updateRun(session, (run) => ({ ...run, text: run.text + event.text }))
+          } else if (event.type === 'thinking') {
+            updateRun(session, (run) => ({ ...run, thinking: run.thinking + event.thinking }))
+          } else if (event.type === 'error') {
+            updateRun(session, (run) => ({ ...run, error: event.message }))
+          }
+        }
+      } catch (err) {
+        updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        following.current.delete(session)
+        updateRun(session, (run) => ({ ...run, running: false, text: '', thinking: '' }))
+        setPending((current) => (current?.session === session ? null : current))
+        // Its activity time and running mark changed.
+        api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
+      }
+    },
+    [append, updateRun],
+  )
+
+  // A session opened while its run goes on (started elsewhere, or before the page was reloaded)
+  // follows it from where it is.
+  const activeRunning = activeSession?.running ?? false
+  useEffect(() => {
+    if (active !== null && activeRunning) void follow(active, () => api.follow(active))
+  }, [active, activeRunning, follow])
+
   const send = async (text: string) => {
+    if (!choice) return
     let session = active
     setPending({ session, text })
     try {
@@ -114,20 +181,25 @@ export function ChatPage() {
         select(session)
         setPending({ session, text })
       }
-      const sent = await api.send(session, text)
-      updateSession(sent.session)
       const id = session
-      setLoaded((current) => ({
-        session: id,
-        messages: [...(current?.session === id ? (current.messages ?? []) : []), ...sent.messages],
-        error: null,
-      }))
+      await follow(id, () => api.send(id, text, choice))
     } catch (err) {
       fail(err)
-    } finally {
       setPending(null)
     }
   }
+
+  const stop = () => {
+    if (active !== null) api.stop(active).catch(fail)
+  }
+
+  const activeRun = active === null ? null : runs[active]
+  const busy = new Set([
+    ...(sessions ?? []).filter((session) => session.running).map((session) => session.id),
+    ...Object.entries(runs)
+      .filter(([, run]) => run.running)
+      .map(([id]) => Number(id)),
+  ])
 
   const toggle = (folder: number) =>
     setCollapsed((current) => {
@@ -200,7 +272,7 @@ export function ChatPage() {
           folders={folders}
           sessions={sessions}
           selected={active}
-          busy={pending?.session ?? null}
+          busy={busy}
           collapsed={collapsed}
           onToggle={toggle}
           onSelect={select}
@@ -233,7 +305,11 @@ export function ChatPage() {
             messages={messages}
             error={current?.error ?? null}
             pending={pending && pending.session === active ? pending.text : null}
+            reply={activeRun?.running ? { text: activeRun.text, thinking: activeRun.thinking } : null}
+            runError={activeRun?.error ?? null}
+            running={activeRun?.running ?? false}
             onSend={(text) => void send(text)}
+            onStop={stop}
             settings={
               <ModelPicker providers={providers} choice={choice} onChoose={choose} />
             }
@@ -262,6 +338,18 @@ export function ChatPage() {
 }
 
 type Loaded = { session: number; messages: Message[] | null; error: string | null }
+
+/** A run followed on this page. */
+type Live = {
+  running: boolean
+  /** The reply until it's stored. */
+  text: string
+  thinking: string
+  /** Why the last run failed. */
+  error: string | null
+}
+
+const IDLE: Live = { running: false, text: '', thinking: '', error: null }
 
 /** A new session's title: the start of its first message. */
 function titleFrom(text: string) {

@@ -13,6 +13,7 @@ pub enum ApiError {
     Unauthorized,
     NotFound,
     BadRequest(String),
+    Conflict(String),
     Internal(String),
 }
 
@@ -42,6 +43,7 @@ impl IntoResponse for ApiError {
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::Internal(err) => {
                 tracing::error!(%err, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())

@@ -1,18 +1,23 @@
-//! Model providers: packages (or dev tunnels) with the `brxsys.ai-provider` label, asked through
-//! the system's proxy what models they have (see `brxsys-provider-api`). A provider that doesn't
-//! answer, or has no models (e.g. it isn't signed in), isn't offered.
+//! Model providers: packages (or dev tunnels) with the `brxsys.ai-provider` label, called through
+//! the system's proxy (see `brxsys-provider-api`). A provider that doesn't say what models it has,
+//! or has none (e.g. it isn't signed in), isn't offered.
 
 use std::{env, time::Duration};
 
 use axum::{Json, Router, extract::State, routing::get};
-use brxsys_provider_api::{Effort, LABEL, MODELS_PATH, Model, ModelList, VERSION};
-use futures_util::future::join_all;
+use brxsys_provider_api::{
+    Effort, Event, LABEL, MESSAGES_PATH, MODELS_PATH, MessagesRequest, Model, ModelList, VERSION,
+    sse,
+};
+use futures_util::{Stream, StreamExt, future::join_all};
 use serde::{Deserialize, Serialize};
 
 use crate::{AppState, user::User};
 
-/// How long a provider gets to answer; a slow one is left out rather than holding up the page.
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a provider gets to list its models; a slow one is left out rather than holding up the
+/// page.
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Talks to the system: its address and the package's token come in BRXSYS_URL and BRXSYS_TOKEN.
 #[derive(Clone)]
@@ -52,8 +57,9 @@ impl Providers {
         }
         Self {
             system,
+            // No overall timeout: answers stream for as long as the model writes.
             http: reqwest::Client::builder()
-                .timeout(TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("failed to build the HTTP client"),
         }
@@ -67,6 +73,7 @@ impl Providers {
         let packages: Vec<Package> = match self
             .http
             .get(format!("{url}/api/packages?label={LABEL}={VERSION}"))
+            .timeout(LIST_TIMEOUT)
             .bearer_auth(token)
             .send()
             .await
@@ -83,6 +90,7 @@ impl Providers {
             let list = self
                 .http
                 .get(format!("{url}/pkg/{}{MODELS_PATH}", package.name))
+                .timeout(LIST_TIMEOUT)
                 .bearer_auth(token)
                 .send()
                 .await
@@ -108,6 +116,64 @@ impl Providers {
             .collect();
         providers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         providers
+    }
+
+    /// Asks a provider for an answer. The stream ends with its `stop` or `error` event; when the
+    /// answer breaks off before one, it ends with an error made here.
+    pub async fn answer(
+        &self,
+        provider: &str,
+        request: &MessagesRequest,
+    ) -> Result<impl Stream<Item = Event> + use<>, String> {
+        let (url, token) = self
+            .system
+            .as_ref()
+            .ok_or("BRXSYS_URL or BRXSYS_TOKEN isn't set, so no provider can be reached")?;
+        let response = self
+            .http
+            .post(format!("{url}/pkg/{provider}{MESSAGES_PATH}"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await
+            .map_err(|err| format!("couldn't reach {provider}: {err}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            let error = body["error"].as_str().unwrap_or("no details");
+            return Err(format!(
+                "{provider} refused the request ({status}): {error}"
+            ));
+        }
+
+        let state = (response.bytes_stream(), sse::Decoder::default(), false);
+        Ok(futures_util::stream::unfold(
+            state,
+            |(mut bytes, mut decoder, done)| async move {
+                if done {
+                    return None;
+                }
+                loop {
+                    if let Some(event) = decoder.next_event() {
+                        let done = event.is_last();
+                        return Some((event, (bytes, decoder, done)));
+                    }
+                    let message = match bytes.next().await {
+                        Some(Ok(chunk)) => {
+                            decoder.push(&chunk);
+                            continue;
+                        }
+                        Some(Err(err)) => format!("the answer broke off: {err}"),
+                        None => "the answer ended early".to_owned(),
+                    };
+                    let event = Event::Error {
+                        message,
+                        retryable: true,
+                    };
+                    return Some((event, (bytes, decoder, true)));
+                }
+            },
+        ))
     }
 }
 

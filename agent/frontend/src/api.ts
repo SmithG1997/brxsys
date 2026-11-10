@@ -40,9 +40,14 @@ export type Session = {
   created_at: string
   /** When the last message came. */
   updated_at: string
+  /** Whether a reply is on the way. */
+  running: boolean
 }
 
-export type ContentBlock = { type: 'text'; text: string } | { type: string; [key: string]: unknown }
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string }
+  | { type: string; [key: string]: unknown }
 
 export type Message = {
   id: number
@@ -51,8 +56,16 @@ export type Message = {
   created_at: string
 }
 
+/** What a run sends while it answers (see `runs.rs`). */
+export type RunEvent =
+  | { type: 'message'; message: Message }
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string }
+  | { type: 'error'; message: string }
+  | { type: 'done' }
+
 /** Calls the backend as the signed-in user; paths are relative to wherever the app is served. */
-async function request<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
+async function call(path: string, init?: RequestInit & { json?: unknown }): Promise<Response> {
   const { json, ...rest } = init ?? {}
   const response = await session.fetch(`api/${path}`, {
     ...rest,
@@ -63,7 +76,40 @@ async function request<T>(path: string, init?: RequestInit & { json?: unknown })
     const body = (await response.json().catch(() => null)) as { error?: string } | null
     throw new Error(body?.error ?? `request failed (${response.status})`)
   }
+  return response
+}
+
+async function request<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
+  const response = await call(path, init)
   return (response.status === 204 ? undefined : await response.json()) as T
+}
+
+/** A run's server-sent events, as they come. Ends after `done`, or with an `error` when the stream
+ * breaks off before it. */
+async function* runEvents(response: Response): AsyncGenerator<RunEvent> {
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += value.replace(/\r\n/g, '\n')
+    let end: number
+    while ((end = buffer.indexOf('\n\n')) !== -1) {
+      const block = buffer.slice(0, end)
+      buffer = buffer.slice(end + 2)
+      let type = ''
+      const data: string[] = []
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event:')) type = line.slice(6).trim()
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+      }
+      if (!type || data.length === 0) continue
+      const event = { type, ...JSON.parse(data.join('\n')) } as RunEvent
+      yield event
+      if (event.type === 'done') return
+    }
+  }
+  yield { type: 'error', message: 'the connection broke off' }
 }
 
 export const api = {
@@ -88,11 +134,14 @@ export const api = {
   providers: () => request<Provider[]>('providers').catch(() => [] as Provider[]),
 
   messages: (sessionId: number) => request<Message[]>(`sessions/${sessionId}/messages`),
-  send: (sessionId: number, text: string) =>
-    request<{ session: Session; messages: Message[] }>(`sessions/${sessionId}/messages`, {
-      method: 'POST',
-      json: { text },
-    }),
+  /** Sends a message with the model, and follows the run that answers it. */
+  send: async (sessionId: number, text: string, model: ModelChoice) =>
+    runEvents(
+      await call(`sessions/${sessionId}/messages`, { method: 'POST', json: { text, ...model } }),
+    ),
+  /** Follows the session's run from where it is; just `done` when there's none. */
+  follow: async (sessionId: number) => runEvents(await call(`sessions/${sessionId}/events`)),
+  stop: (sessionId: number) => request<void>(`sessions/${sessionId}/stop`, { method: 'POST' }),
 }
 
 /** The text of a message's text blocks. */
@@ -100,5 +149,14 @@ export function messageText(message: Pick<Message, 'content'>): string {
   return message.content
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
     .map((block) => block.text)
+    .join('\n\n')
+}
+
+/** The reasoning that came with a reply, if the provider showed any. */
+export function messageThinking(message: Pick<Message, 'content'>): string {
+  return message.content
+    .filter((block): block is { type: 'thinking'; thinking: string } => block.type === 'thinking')
+    .map((block) => block.thinking)
+    .filter(Boolean)
     .join('\n\n')
 }

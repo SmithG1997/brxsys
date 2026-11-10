@@ -1,21 +1,38 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
-import { ChevronRight, SlidersHorizontal, Sparkle } from '@brxsys/ui-kit/icons'
+import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { messageText, type Message } from '../api'
+import { messageText, messageThinking, type Message } from '../api'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
   messages: Message[] | null
   error: string | null
-  /** The user's message while its reply is on the way. */
+  /** The user's message until it's stored. */
   pending: string | null
+  /** The reply as it comes, until it's stored. */
+  reply: { text: string; thinking: string } | null
+  /** Why the last reply failed. */
+  runError: string | null
+  /** Whether a reply is on the way: sending waits, and the composer offers Stop. */
+  running: boolean
   onSend: (text: string) => void
+  onStop: () => void
   /** The session's settings (the model picker), in a bar above the composer that its settings
    * button opens. */
   settings?: ReactNode
 }
 
-export function Conversation({ messages, error, pending, onSend, settings }: ConversationProps) {
+export function Conversation({
+  messages,
+  error,
+  pending,
+  reply,
+  runError,
+  running,
+  onSend,
+  onStop,
+  settings,
+}: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
   const toggleSettings = () => {
@@ -27,9 +44,9 @@ export function Conversation({ messages, error, pending, onSend, settings }: Con
   useLayoutEffect(() => {
     const element = scroller.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending])
+  }, [messages, pending, reply, runError])
 
-  const empty = messages?.length === 0 && pending === null
+  const empty = messages?.length === 0 && pending === null && reply === null
 
   return (
     <section className="chat-main">
@@ -42,16 +59,29 @@ export function Conversation({ messages, error, pending, onSend, settings }: Con
         )}
         {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
         {messages?.map((message) => (
-          <Bubble key={message.id} role={message.role} text={messageText(message)} />
+          <Bubble
+            key={message.id}
+            role={message.role}
+            text={messageText(message)}
+            thinking={messageThinking(message)}
+          />
         ))}
         {pending !== null && <Bubble role="user" text={pending} pending />}
+        {reply && <Bubble role="assistant" text={reply.text} thinking={reply.thinking} writing />}
+        {runError && (
+          <Banner className="chat-run-error" title="The reply failed">
+            {runError}
+          </Banner>
+        )}
       </div>
       {/* The settings bar floats over the end of the conversation, so opening it moves nothing. */}
       <div className="chat-input">
         {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
         <Composer
-          busy={pending !== null}
+          busy={pending !== null || running}
+          running={running}
           onSend={onSend}
+          onStop={onStop}
           settingsOpen={settings ? settingsOpen : undefined}
           onToggleSettings={toggleSettings}
         />
@@ -60,23 +90,61 @@ export function Conversation({ messages, error, pending, onSend, settings }: Con
   )
 }
 
-function Bubble({ role, text, pending = false }: { role: Message['role']; text: string; pending?: boolean }) {
+function Bubble({
+  role,
+  text,
+  thinking = '',
+  pending = false,
+  writing = false,
+}: {
+  role: Message['role']
+  text: string
+  /** Reasoning the provider showed, folded away above the text. */
+  thinking?: string
+  /** Not stored yet. */
+  pending?: boolean
+  /** Still coming: ends in a caret, or shows dots before the first word. */
+  writing?: boolean
+}) {
   return (
-    <div className={cx('chat-bubble', `chat-bubble--${role}`, pending && 'chat-bubble--pending')}>
-      {text}
-    </div>
+    <>
+      {thinking && (
+        <details className="chat-thinking">
+          <summary>Thinking</summary>
+          <p>{thinking}</p>
+        </details>
+      )}
+      {(text || writing) && (
+        <div
+          className={cx(
+            'chat-bubble',
+            `chat-bubble--${role}`,
+            pending && 'chat-bubble--pending',
+            writing && 'chat-bubble--writing',
+          )}
+        >
+          {text || <span className="chat-dots" aria-label="Writing" />}
+        </div>
+      )}
+    </>
   )
 }
 
 /** Enter sends, Shift+Enter starts a new line; the box grows with the text. */
 function Composer({
   busy,
+  running,
   onSend,
+  onStop,
   settingsOpen,
   onToggleSettings,
 }: {
+  /** Sending waits. */
   busy: boolean
+  /** A reply is on the way: the send button stops it instead. */
+  running: boolean
   onSend: (text: string) => void
+  onStop: () => void
   /** Whether the settings bar is open; no settings button when undefined. */
   settingsOpen?: boolean
   onToggleSettings: () => void
@@ -138,15 +206,30 @@ function Composer({
           }}
         />
       )}
-      <button
-        type="submit"
-        className="chat-send"
-        aria-label="Send"
-        title="Send"
-        disabled={busy || !text.trim()}
-      >
-        <ChevronRight />
-      </button>
+      {running ? (
+        <button
+          type="button"
+          className="chat-send"
+          aria-label="Stop"
+          title="Stop"
+          onClick={(event) => {
+            event.stopPropagation()
+            onStop()
+          }}
+        >
+          <Square />
+        </button>
+      ) : (
+        <button
+          type="submit"
+          className="chat-send"
+          aria-label="Send"
+          title="Send"
+          disabled={busy || !text.trim()}
+        >
+          <ChevronRight />
+        </button>
+      )}
     </form>
   )
 }
