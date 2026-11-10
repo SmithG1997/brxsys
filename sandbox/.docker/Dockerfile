@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Release image: the Incus daemon (containers only) on Debian, with the backend (a static musl
+# Release image: the Incus daemon on Debian, with the backend (a static musl
 # binary) and the prebuilt frontend. This is the image in the .brx package (scripts/build-brx.sh).
 #
 # The frontend and backend are built on the build platform, the backend cross-compiled. Unlike the
@@ -44,10 +44,18 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
  && cp "target/$(cat /rust-target)/release/brxsys-sandbox" /brxsys-sandbox
 
 FROM debian:trixie-slim
-# incus-base is the daemon without virtual machines (no QEMU); dnsmasq-base gives the bridge its
-# DHCP and DNS, nftables its NAT.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends incus-base dnsmasq-base nftables ca-certificates \
+# incus is the daemon with virtual machines: it brings QEMU, the agent that runs inside the VMs,
+# swtpm and virtiofsd. Incus also needs what QEMU only recommends: UEFI firmware (per architecture),
+# qemu-img, and the SPICE module, as Incus always starts VMs with a SPICE display. dnsmasq-base gives
+# the bridge its DHCP and DNS, nftables its NAT.
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) firmware=ovmf ;; \
+        arm64) firmware=qemu-efi-aarch64 ;; \
+        *) echo "unsupported architecture" >&2; exit 1 ;; \
+    esac \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends incus "${firmware}" qemu-utils \
+    qemu-system-modules-spice dnsmasq-base nftables ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && (getent group incus-admin || groupadd --system incus-admin)
 COPY sandbox/.docker/incus-preseed.yaml /etc/sandbox/incus-preseed.yaml

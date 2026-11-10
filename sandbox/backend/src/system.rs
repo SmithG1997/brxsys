@@ -18,8 +18,10 @@ struct Page<'a> {
 }
 
 /// The pages this app shows in the system: kind, name (settings pages only), path and title.
-const PAGES: &[(&str, Option<&str>, &str, &str)] =
-    &[("settings", Some("status"), "/settings", "Status")];
+const PAGES: &[(&str, Option<&str>, &str, &str)] = &[
+    ("settings", Some("status"), "/settings/status", "Status"),
+    ("settings", Some("vms"), "/settings/vms", "VMs"),
+];
 
 /// Registers the app's pages, retrying until the system takes them: it may not be up yet, or the
 /// dev tunnel may still be connecting. Registering is idempotent, so this runs on every start.

@@ -25,11 +25,21 @@ function restorePublicPath(base: string): Plugin {
   }
 }
 
+// The app's routes are paths under where it's served (e.g. /pkg/dev_sandbox/vms/dev), so its URLs
+// resolve from a <base> at that path, as the backend sets in the build's page.
+function baseTag(base: string): Plugin {
+  return {
+    name: 'base-tag',
+    apply: 'serve',
+    transformIndexHtml: (html) => html.replace('<head>', `<head>\n    <base href="${base}" />`),
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig(({ command }) => ({
   // The build uses relative URLs, so it works under whatever path the system serves it at.
   base: command === 'serve' ? publicPath : './',
-  plugins: [react(), restorePublicPath(publicPath)],
+  plugins: [react(), restorePublicPath(publicPath), baseTag(publicPath)],
   resolve: {
     // @brxsys/ui-kit is linked from the workspace; make sure it shares this app's React.
     dedupe: ['react', 'react-dom'],
@@ -44,6 +54,8 @@ export default defineConfig(({ command }) => ({
     proxy: {
       [`${publicPath}api`]: {
         target: backendUrl,
+        // The VMs' terminal and screen are websockets.
+        ws: true,
         rewrite: (path) => path.slice(publicPath.length - 1),
       },
     },

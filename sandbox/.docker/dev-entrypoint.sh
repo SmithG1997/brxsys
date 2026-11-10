@@ -7,6 +7,12 @@ source /usr/local/lib/sandbox/incus-start.sh
 as_dev() {
     setpriv --reuid=dev --regid=dev --init-groups env HOME=/home/dev "$@"
 }
+# The backend also reaches the VMs' screens, which only root can (see incus-start.sh), as the
+# release image's backend runs as root: it may bypass file permissions, still as dev.
+as_dev_backend() {
+    setpriv --reuid=dev --regid=dev --init-groups --inh-caps=+dac_override \
+        --ambient-caps=+dac_override env HOME=/home/dev "$@"
+}
 
 cleanup() {
     trap - EXIT TERM INT
@@ -27,7 +33,7 @@ fi
 
 (cd /app/sandbox/frontend && as_dev pnpm dev) &
 frontend=$!
-(cd /app/sandbox/backend && as_dev watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/sandbox/backend && as_dev_backend watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
 backend=$!
 
 # Ends with the dev tools; incusd going down only shows in the app.

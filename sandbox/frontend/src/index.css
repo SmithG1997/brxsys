@@ -5,3 +5,128 @@
 .settings {
   padding: 2px 2px 16px;
 }
+
+.loading {
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+.not-found {
+  padding-top: 80px;
+}
+
+/* The VMs list. Rows open the VM. */
+.vm-table {
+  width: 100%;
+}
+
+.vm-row {
+  cursor: pointer;
+}
+
+.vm-row:hover td {
+  background: var(--bx-surface-2);
+}
+
+.vm-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.vm-progress {
+  display: block;
+  margin-top: 4px;
+  color: var(--bx-ink-muted);
+  font-size: var(--bx-text-small);
+}
+
+.create-vm {
+  display: grid;
+  gap: 16px;
+}
+
+.create-vm-resources {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+/* A VM's page fills the system's frame: the terminal and the screen take what's left of it. */
+.vm-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100vh;
+  padding-top: 24px;
+  padding-bottom: 24px;
+}
+
+.vm-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.vm-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.terminal,
+.screen {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--bx-radius-card);
+  background: #14141b;
+}
+
+.terminal-screen {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px;
+}
+
+.terminal-ended {
+  position: absolute;
+  inset: auto 12px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow-overlay);
+  color: var(--bx-ink-text);
+  font-size: var(--bx-text-small);
+}
+
+.screen-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 8px;
+  color-scheme: dark;
+}
+
+.screen-view {
+  flex: 1;
+  min-height: 0;
+}
+
+.screen-connecting {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
