@@ -9,7 +9,9 @@
     "./styles.css": "./src/styles/index.css"
   },
   "sideEffects": [
-    "**/*.css"
+    "**/*.css",
+    "./src/index.ts",
+    "./src/theme.ts"
   ],
   "scripts": {
     "dev": "vite",

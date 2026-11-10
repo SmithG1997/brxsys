@@ -1,0 +1,6 @@
+/* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
+
+.page {
+  padding-top: 32px;
+  padding-bottom: 48px;
+}
