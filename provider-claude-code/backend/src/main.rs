@@ -1,6 +1,7 @@
+mod account;
 mod system;
 
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
@@ -9,6 +10,11 @@ use tower_http::{
     trace::TraceLayer,
 };
 use tracing_subscriber::EnvFilter;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub account: Arc<account::Account>,
+}
 
 #[derive(Serialize)]
 struct Health {
@@ -23,8 +29,11 @@ async fn health() -> Json<Health> {
     })
 }
 
-fn app(static_dir: Option<PathBuf>) -> Router {
-    let api = Router::new().route("/health", get(health));
+fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .merge(account::router())
+        .with_state(state);
     let router = Router::new().nest("/api", api);
 
     // In dev, Vite serves the frontend and proxies /api here.
@@ -63,6 +72,11 @@ async fn main() {
         .parse()
         .expect("LISTEN_ADDR must be a valid socket address");
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
+    let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
+    let claude = env::var_os("CLAUDE_BIN").map_or_else(|| "claude".into(), PathBuf::from);
+    let state = AppState {
+        account: account::Account::load(data_dir.join("claude-token"), claude),
+    };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -70,7 +84,7 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, "listening");
     tokio::spawn(system::register_pages());
 
-    axum::serve(listener, app(static_dir))
+    axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
