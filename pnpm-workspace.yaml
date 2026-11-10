@@ -3,3 +3,4 @@ packages:
   - client
   - system/frontend
   - demo-app/frontend
+  - agent/frontend
