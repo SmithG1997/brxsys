@@ -27,6 +27,7 @@ use sqlx::SqlitePool;
 use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 
+pub use self::archive::{MAX_ICON_SIZE, icon_type};
 pub use self::manifest::{Manifest, is_valid_name};
 use self::repo::PackageRow;
 use crate::{
@@ -57,14 +58,18 @@ pub struct Manager {
     shutting_down: AtomicBool,
 }
 
-/// A package as the API returns it.
+/// A package as the API returns it. Connected dev tunnels are listed and shown as packages too,
+/// with what their manifest says; the endpoints that act on a container or data dir answer `409`
+/// for them.
 #[derive(Serialize)]
 pub struct PackageView {
     name: String,
+    /// `package` (installed) or `tunnel` (a dev tunnel: the app runs on a developer's machine).
+    kind: &'static str,
     version: String,
     port: u16,
     data_dir: String,
-    /// Granted permissions.
+    /// Granted permissions. None for tunnels: nothing is granted to them.
     permissions: Vec<String>,
     /// From the manifest.
     labels: Labels,
@@ -74,8 +79,19 @@ pub struct PackageView {
     status: String,
     /// Set when `status` is `crashed`.
     crash: Option<Crash>,
+    /// For a tunnel, when it connected.
     installed_at: String,
     updated_at: String,
+    /// Set for tunnels.
+    tunnel: Option<TunnelDetails>,
+}
+
+#[derive(Serialize)]
+struct TunnelDetails {
+    /// Who connected it: the user owning the API token, or a package.
+    connected_by: String,
+    /// Requests waiting for or streaming a response, including open WebSockets.
+    open_requests: usize,
 }
 
 #[derive(Serialize)]
@@ -161,20 +177,42 @@ impl Manager {
             .tempfile_in(self.data_dir.join("tmp"))
     }
 
+    /// Installed packages and connected tunnels, by name.
     async fn list(&self) -> Result<Vec<PackageView>, ApiError> {
         let states = runtime::container_states(&self.docker).await?;
-        repo::list(&self.db)
+        let mut packages = repo::list(&self.db)
             .await?
             .into_iter()
             .map(|row| self.view(row, &states))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        packages.extend(self.tunnels.list().iter().map(|tunnel| tunnel_view(tunnel)));
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(packages)
     }
 
+    /// An installed package or a connected tunnel. They can't share a name.
     async fn get(&self, name: &str) -> Result<PackageView, ApiError> {
-        let row = repo::find(&self.db, name)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-        self.view(row, &runtime::container_states(&self.docker).await?)
+        match repo::find(&self.db, name).await? {
+            Some(row) => self.view(row, &runtime::container_states(&self.docker).await?),
+            None => {
+                let tunnel = self.tunnels.get(name).ok_or(ApiError::NotFound)?;
+                Ok(tunnel_view(&tunnel))
+            }
+        }
+    }
+
+    /// The installed package's record, for the endpoints that act on its container, image or data
+    /// dir. A tunnel has none of those: its app runs on the developer's machine.
+    async fn find_installed(&self, name: &str) -> Result<PackageRow, ApiError> {
+        if let Some(row) = repo::find(&self.db, name).await? {
+            return Ok(row);
+        }
+        if self.tunnels.contains(name) {
+            return Err(ApiError::Conflict(format!(
+                "{name} is a dev tunnel; it runs on the developer's machine"
+            )));
+        }
+        Err(ApiError::NotFound)
     }
 
     /// Installs the uploaded package, or upgrades it when a package with its name exists.
@@ -303,9 +341,7 @@ impl Manager {
     /// so reinstalling it picks it up again.
     async fn delete(&self, name: &str, caller: &Caller) -> Result<(), ApiError> {
         let _guard = self.lock.lock().await;
-        repo::find(&self.db, name)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        self.find_installed(name).await?;
         runtime::remove_container(&self.docker, name).await?;
         self.forget_crashes(name);
         runtime::remove_image(&self.docker, name).await;
@@ -351,8 +387,10 @@ impl Manager {
         };
         Ok(PackageView {
             icon_url: format!("/api/packages/{}/icon", row.name),
+            kind: "package",
             status,
             crash,
+            tunnel: None,
             name: row.name,
             version: row.version,
             port: manifest.port,
@@ -362,6 +400,28 @@ impl Manager {
             installed_at: utc(&row.installed_at),
             updated_at: utc(&row.updated_at),
         })
+    }
+}
+
+fn tunnel_view(tunnel: &tunnels::Tunnel) -> PackageView {
+    let manifest = tunnel.manifest();
+    PackageView {
+        name: manifest.name.clone(),
+        kind: "tunnel",
+        version: manifest.version.clone(),
+        port: manifest.port,
+        data_dir: manifest.data_dir.clone(),
+        permissions: Vec::new(),
+        labels: manifest.labels.clone(),
+        icon_url: format!("/api/packages/{}/icon", manifest.name),
+        status: "running".into(),
+        crash: None,
+        installed_at: tunnel.connected_at().to_owned(),
+        updated_at: tunnel.connected_at().to_owned(),
+        tunnel: Some(TunnelDetails {
+            connected_by: tunnel.connected_by().to_owned(),
+            open_requests: tunnel.open_requests(),
+        }),
     }
 }
 
@@ -453,14 +513,25 @@ async fn delete(
 }
 
 /// Public, so the UI can use it in an `<img>`. Icons are package-supplied SVGs, so the response
-/// gets a CSP that blocks scripts in case one is opened directly.
+/// gets a CSP that blocks scripts in case one is opened directly. A tunnel whose client sent no
+/// icon gets a default one.
 async fn icon(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (icon, icon_type) = repo::icon(&state.packages.db, &name)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let (icon, icon_type) = match repo::icon(&state.packages.db, &name).await? {
+        Some(icon) => icon,
+        None => {
+            let tunnel = state.tunnels.get(&name).ok_or(ApiError::NotFound)?;
+            match tunnel.icon() {
+                Some(icon) => (icon.data.clone(), icon.content_type.to_owned()),
+                None => (
+                    tunnels::DEFAULT_ICON.as_bytes().to_vec(),
+                    "image/svg+xml".to_owned(),
+                ),
+            }
+        }
+    };
     Ok((
         [
             (header::CONTENT_TYPE, icon_type),

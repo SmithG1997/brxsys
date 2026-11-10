@@ -1,8 +1,11 @@
 import type { Tone } from '@brxsys/ui-kit'
 import { ApiError } from './api'
 
+/** An installed package, or a connected dev tunnel (`kind: 'tunnel'`), which has only what its
+ * manifest says: no container, data or snapshots on the system. */
 export type Package = {
   name: string
+  kind: 'package' | 'tunnel'
   version: string
   port: number
   data_dir: string
@@ -18,8 +21,11 @@ export type Package = {
   status: string
   /** Set when `status` is `crashed`. */
   crash: { at: string; exit_code: number } | null
+  /** For a tunnel, when it connected. */
   installed_at: string
   updated_at: string
+  /** Set for tunnels. */
+  tunnel: { connected_by: string; open_requests: number } | null
 }
 
 /** A package's image and data saved together, see `backend/src/packages/snapshots.rs`. */

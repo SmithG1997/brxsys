@@ -15,7 +15,7 @@ use super::manifest::Manifest;
 const MANIFEST_FILE: &str = "manifest.json";
 const IMAGE_FILE: &str = "image.tar";
 const MAX_MANIFEST_SIZE: u64 = 64 * 1024;
-const MAX_ICON_SIZE: u64 = 1024 * 1024;
+pub const MAX_ICON_SIZE: u64 = 1024 * 1024;
 
 pub struct Package {
     pub manifest: Manifest,
@@ -71,7 +71,7 @@ fn read_entry(zip: &mut ZipArchive<File>, name: &str, max_size: u64) -> Result<V
     Ok(data)
 }
 
-fn icon_type(path: &str) -> Option<&'static str> {
+pub fn icon_type(path: &str) -> Option<&'static str> {
     let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match extension.as_str() {
         "svg" => "image/svg+xml",

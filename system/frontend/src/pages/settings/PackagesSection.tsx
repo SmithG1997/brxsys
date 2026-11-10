@@ -65,6 +65,8 @@ export function PackagesSection() {
     }
   }, [authFetch, reloads])
 
+  const installed = packages?.filter((pkg) => pkg.kind === 'package').length ?? 0
+  const dev = (packages?.length ?? 0) - installed
   const needle = query.trim().toLowerCase()
   const shown = packages?.filter((pkg) => pkg.name.includes(needle))
 
@@ -86,8 +88,11 @@ export function PackagesSection() {
 
       <Card>
         <CardHeader
-          title="Installed packages"
-          aside={packages && `${packages.length} installed`}
+          title="Packages"
+          aside={
+            packages &&
+            [`${installed} installed`, dev > 0 && `${dev} dev`].filter(Boolean).join(' · ')
+          }
         />
         {loadError && <Banner title="Couldn't load the packages">{loadError}</Banner>}
         {packages === null && !loadError && (
@@ -146,6 +151,7 @@ function PackageRow({ pkg }: { pkg: Package }) {
         <>
           {pkg.name}
           <Pill>{pkg.version}</Pill>
+          {pkg.kind === 'tunnel' && <Pill tone="blue">Dev</Pill>}
           {pkg.permissions.map((permission) => (
             <Pill key={permission} tone="peach">
               {PERMISSIONS[permission]?.label ?? permission}

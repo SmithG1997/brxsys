@@ -26,6 +26,7 @@ services:
     volumes:
       - .:/app
       - ./demo-app/manifest.json:/manifest.json:ro
+      - ./demo-app/icon.svg:/icon.svg:ro
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/home/dev/target
     networks:

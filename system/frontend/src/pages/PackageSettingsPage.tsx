@@ -1,4 +1,4 @@
-import { Avatar, Banner, Button, EmptyState, Nav, NavItem, PageHeader } from '@brxsys/ui-kit'
+import { Banner, Button, EmptyState, Nav, NavItem, PageHeader } from '@brxsys/ui-kit'
 import { ArrowLeft, Box, PanelsTopLeft, Settings2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useState } from 'react'
 import { ApiError } from '../api'
@@ -8,7 +8,6 @@ import { Redirect } from '../components/Redirect'
 import type { Page } from '../package-pages/PagesContext'
 import type { Package } from '../packages'
 import { navigate } from '../router'
-import type { DevTunnel } from './settings/DevTunnelsSection'
 import {
   PACKAGE_SECTIONS,
   packageSettingsPath,
@@ -18,9 +17,9 @@ import {
 /** How often the package refreshes, so its status and settings pages stay current. */
 const REFRESH_MS = 5000
 
-/** What the name stands for: an installed package, or a dev tunnel, which has no package record,
- * so only its settings pages. */
-type Target = { pkg: Package } | { tunnel: DevTunnel } | 'missing'
+/** What the name stands for: an installed package or a dev tunnel. A tunnel has none of the
+ * system's sections, only its settings pages. */
+type Target = Package | 'missing'
 
 /**
  * One package's settings, with a menu of its own in place of the settings sections: the system's
@@ -39,12 +38,10 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
     const encoded = encodeURIComponent(name)
     const findTarget = async (): Promise<Target> => {
       try {
-        return { pkg: await authFetch<Package>(`/api/packages/${encoded}`) }
+        return await authFetch<Package>(`/api/packages/${encoded}`)
       } catch (err) {
-        if (!(err instanceof ApiError && err.status === 404)) throw err
-        const tunnels = await authFetch<DevTunnel[]>('/api/tunnels')
-        const tunnel = tunnels.find((tunnel) => tunnel.name === name)
-        return tunnel ? { tunnel } : 'missing'
+        if (err instanceof ApiError && err.status === 404) return 'missing'
+        throw err
       }
     }
     const fetchAll = async () => {
@@ -71,8 +68,9 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
 
   const back = () => navigate('/settings/packages')
   const go = (next: PackageSettingsView) => navigate(packageSettingsPath(name, next))
-  const pkg = target && target !== 'missing' && 'pkg' in target ? target.pkg : null
-  const tunnel = target && target !== 'missing' && 'tunnel' in target ? target.tunnel : null
+  const found = target && target !== 'missing' ? target : null
+  const tunnel = found?.kind === 'tunnel' ? found : null
+  const pkg = found?.kind === 'package' ? found : null
   const section = 'section' in view ? PACKAGE_SECTIONS.find(({ id }) => id === view.section) : null
   const settingsPage = 'page' in view ? settingsPages?.find(({ id }) => id === view.page) : null
 
@@ -131,16 +129,15 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
             variant="ghost"
             size="sm"
             icon={<ArrowLeft />}
-            onClick={() => navigate(tunnel ? '/settings/dev-tunnels' : '/settings/packages')}
+            onClick={() => navigate('/settings/packages')}
           >
-            {tunnel ? 'Dev tunnels' : 'Packages'}
+            Packages
           </Button>
           <div className="package-menu-identity">
-            {pkg && (
-              <img className="package-icon" src={pkg.icon_url} alt="" width={36} height={36} />
+            {found && (
+              <img className="package-icon" src={found.icon_url} alt="" width={36} height={36} />
             )}
-            {tunnel && <Avatar name={name} size={36} />}
-            {!pkg && !tunnel && <span className="package-icon package-icon--empty" />}
+            {!found && <span className="package-icon package-icon--empty" />}
             <div className="package-menu-name">
               <strong>{name}</strong>
               {pkg && <span>{pkg.version}</span>}

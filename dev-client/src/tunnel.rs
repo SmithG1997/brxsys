@@ -60,6 +60,10 @@ pub enum Ended {
 /// Connects and serves the tunnel until it ends. `Err` if it couldn't be established.
 pub async fn run(config: &Config, client: &AppClient) -> Result<Ended, String> {
     let manifest = config.read_manifest()?;
+    let icon = config
+        .read_icon(&manifest)
+        .inspect_err(|err| tracing::warn!("{err}; the system shows a default icon"))
+        .ok();
     let url = config.tunnel_url();
     let mut request = url
         .as_str()
@@ -81,6 +85,7 @@ pub async fn run(config: &Config, client: &AppClient) -> Result<Ended, String> {
             Control::Hello {
                 protocol: PROTOCOL,
                 manifest,
+                icon,
             }
             .message(),
         )

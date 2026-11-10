@@ -211,9 +211,7 @@ impl Manager {
     }
 
     async fn list_snapshots(&self, package: &str) -> Result<SnapshotList, ApiError> {
-        repo::find(&self.db, package)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        self.find_installed(package).await?;
         let rows = list_rows(&self.db, package).await?;
         Ok(SnapshotList {
             limit: self.snapshot_limit,
@@ -231,9 +229,7 @@ impl Manager {
     ) -> Result<SnapshotView, ApiError> {
         let label = validate_label(label)?;
         let _guard = self.lock.lock().await;
-        let row = repo::find(&self.db, package)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        let row = self.find_installed(package).await?;
         // Over the limit is refused rather than dropping the oldest: nothing is deleted silently.
         if list_rows(&self.db, package).await?.len() >= self.snapshot_limit {
             return Err(ApiError::Conflict(format!(
@@ -294,9 +290,7 @@ impl Manager {
         caller: &Caller,
     ) -> Result<PackageView, ApiError> {
         let _guard = self.lock.lock().await;
-        let current = repo::find(&self.db, package)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+        let current = self.find_installed(package).await?;
         let snapshot = find_row(&self.db, package, id)
             .await?
             .ok_or(ApiError::NotFound)?;

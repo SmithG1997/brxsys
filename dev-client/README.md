@@ -13,7 +13,7 @@ speak the same tunnel protocol: if they don't, the tunnel is refused, saying whi
 | `BRXSYS_SERVER`    | `http://brxsys-system:8080`     | The system's address. With `https://`, the tunnel uses `wss://` and needs a publicly trusted certificate. |
 | `BRXSYS_API_TOKEN` | `bxu_...`                       | A personal API token (system settings → API tokens). |
 | `TARGET`           | `http://app:8080`               | The app, as the dev client reaches it. |
-| `MANIFEST`         | `/manifest.json` (default)      | The app's `manifest.json`, mounted in. |
+| `MANIFEST`         | `/manifest.json` (default)      | The app's `manifest.json`, mounted in. Mount the icon it names next to it (e.g. `/icon.svg`); without it the system shows a default icon. |
 | `NAME_PREFIX`      | `dev_`                          | Optional. Tunnels the app as `<prefix><name>`, e.g. while it's also installed. |
 
 ## Running it here

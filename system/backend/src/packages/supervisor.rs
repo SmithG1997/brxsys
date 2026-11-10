@@ -237,9 +237,7 @@ impl Manager {
     async fn restart(&self, name: &str, caller: &Caller) -> Result<PackageView, ApiError> {
         {
             let _guard = self.lock.lock().await;
-            let row = repo::find(&self.db, name)
-                .await?
-                .ok_or(ApiError::NotFound)?;
+            let row = self.find_installed(name).await?;
             let (manifest, permissions) = parse_row(&row)?;
             self.forget_crashes(name);
             repo::clear_crashed(&self.db, name).await?;
@@ -297,9 +295,7 @@ async fn logs(
     Path(name): Path<String>,
 ) -> Result<Json<Logs>, ApiError> {
     let manager = &state.packages;
-    repo::find(&manager.db, &name)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    manager.find_installed(&name).await?;
     let output = runtime::logs(&manager.docker, &name, LOG_LINES).await?;
     Ok(Json(Logs { output }))
 }

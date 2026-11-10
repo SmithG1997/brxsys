@@ -1,5 +1,7 @@
 use std::{env, path::PathBuf};
 
+use base64::{Engine, prelude::BASE64_STANDARD};
+
 /// Settings from the environment (see the README).
 pub struct Config {
     /// The system's address, e.g. `http://brxsys-system:8080` or `https://brxsys.example.com`.
@@ -59,6 +61,23 @@ impl Config {
             .ok_or_else(|| format!("the manifest at {path} has no name"))?;
         manifest["name"] = format!("{}{name}", self.name_prefix).into();
         Ok(manifest)
+    }
+
+    /// The icon the manifest names, relative to the manifest, base64. Optional, so the tunnel
+    /// works without it: the error says why it's missing.
+    pub fn read_icon(&self, manifest: &serde_json::Value) -> Result<String, String> {
+        let icon = manifest
+            .get("icon")
+            .and_then(|icon| icon.as_str())
+            .ok_or("the manifest names no icon")?;
+        let path = self
+            .manifest
+            .parent()
+            .unwrap_or(std::path::Path::new("/"))
+            .join(icon.trim_start_matches("./"));
+        let data = std::fs::read(&path)
+            .map_err(|err| format!("can't read the icon at {}: {err}", path.display()))?;
+        Ok(BASE64_STANDARD.encode(data))
     }
 }
 

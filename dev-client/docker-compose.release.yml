@@ -20,6 +20,7 @@ services:
       NAME_PREFIX: dev_
     volumes:
       - ./demo-app/manifest.json:/manifest.json:ro
+      - ./demo-app/icon.svg:/icon.svg:ro
     networks:
       - default
       - brxsys

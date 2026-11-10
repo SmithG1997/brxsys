@@ -2,9 +2,12 @@
 //! manifest, and the app is served at `/pkg/<name>/` for as long as the socket stays open. There is
 //! nothing to create or delete: the connection is the tunnel.
 //!
+//! Tunnels are listed and shown with the packages (`/api/packages`), as `kind: "tunnel"`.
+//!
 //! Protocol, over one WebSocket (keep in sync with `dev-client/src/protocol.rs`):
 //! - Text frames are JSON control messages ([`Control`]). The client starts with `hello`, the
 //!   server answers `ready` or `rejected`. Both carry [`PROTOCOL`], and a mismatch is rejected.
+//!   `hello` has the manifest and, optionally, the icon (base64).
 //! - Many HTTP exchanges share the socket, each with a request id. The server sends `request`,
 //!   the client answers `response` (or `error` if the app can't be reached).
 //! - Bodies travel as binary frames: a 4-byte big-endian request id, then the bytes. `end` closes
@@ -50,12 +53,14 @@ use tokio::{
 };
 
 use self::flow::{Credit, Inbox, MAX_FRAME};
+use base64::{Engine, prelude::BASE64_STANDARD};
+
 use crate::{
     AppState,
     auth::Caller,
     error::ApiError,
     labels::{LabelQuery, Labels},
-    packages::Manifest,
+    packages::{self, Manifest},
 };
 
 /// The protocol's version. Version 2 added flow control.
@@ -79,6 +84,10 @@ enum Control {
         #[serde(default)]
         protocol: u32,
         manifest: serde_json::Value,
+        /// The file at the manifest's `icon`, base64. Optional: without it the system shows a
+        /// default icon. Older systems ignore it.
+        #[serde(default)]
+        icon: Option<String>,
     },
     Ready {
         protocol: u32,
@@ -153,7 +162,8 @@ impl Registry {
         self.tunnels.lock().unwrap().contains_key(name)
     }
 
-    fn list(&self) -> Vec<Arc<Tunnel>> {
+    /// Sorted by name.
+    pub fn list(&self) -> Vec<Arc<Tunnel>> {
         let mut tunnels: Vec<_> = self.tunnels.lock().unwrap().values().cloned().collect();
         tunnels.sort_by(|a, b| a.info.name.cmp(&b.info.name));
         tunnels
@@ -221,8 +231,19 @@ enum Stop {
     Disconnected,
 }
 
+/// A tunnel's icon, from `hello`.
+pub struct Icon {
+    pub data: Vec<u8>,
+    pub content_type: &'static str,
+}
+
+/// Served for a tunnel whose client sent no icon.
+pub const DEFAULT_ICON: &str = include_str!("default-icon.svg");
+
 pub struct Tunnel {
     info: TunnelInfo,
+    manifest: Manifest,
+    icon: Option<Icon>,
     /// Messages that go out before queued data: heads, `window`, `cancel`, ...
     control: mpsc::UnboundedSender<Message>,
     /// Data frames, and the messages that must stay in order with them (`end`).
@@ -236,11 +257,15 @@ pub struct Tunnel {
 impl Tunnel {
     fn new(
         info: TunnelInfo,
+        manifest: Manifest,
+        icon: Option<Icon>,
         control: mpsc::UnboundedSender<Message>,
         data: mpsc::Sender<Message>,
     ) -> Self {
         Self {
             info,
+            manifest,
+            icon,
             control,
             data,
             pending: Mutex::new(HashMap::new()),
@@ -256,10 +281,31 @@ impl Tunnel {
         self.stop.notify_one();
     }
 
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn icon(&self) -> Option<&Icon> {
+        self.icon.as_ref()
+    }
+
+    pub fn connected_by(&self) -> &str {
+        &self.info.connected_by
+    }
+
+    pub fn connected_at(&self) -> &str {
+        &self.info.connected_at
+    }
+
+    /// Requests waiting for or streaming a response, including open WebSockets.
+    pub fn open_requests(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
     fn view(&self) -> TunnelView {
         TunnelView {
             info: self.info.clone(),
-            open_requests: self.pending.lock().unwrap().len(),
+            open_requests: self.open_requests(),
         }
     }
 
@@ -610,8 +656,8 @@ async fn connect(caller: Caller, State(state): State<AppState>, ws: WebSocketUpg
 }
 
 async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
-    let manifest = match hello(&mut socket).await {
-        Ok(manifest) => manifest,
+    let (manifest, icon) = match hello(&mut socket).await {
+        Ok(hello) => hello,
         Err(message) => {
             tracing::info!(by = %caller, message, "rejected dev tunnel");
             let _ = socket.send(Control::Rejected { message }.message()).await;
@@ -637,7 +683,7 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
         connected_at: rfc3339(SystemTime::now()),
         labels: manifest.labels.clone(),
     };
-    let tunnel = Arc::new(Tunnel::new(info, control, data));
+    let tunnel = Arc::new(Tunnel::new(info, manifest.clone(), icon, control, data));
     // A restarted dev client may connect before the server noticed the old connection is gone.
     if let Some(previous) = state.tunnels.insert(&name, Arc::clone(&tunnel)) {
         previous.stop(Stop::Replaced);
@@ -744,8 +790,8 @@ fn rfc3339(time: SystemTime) -> String {
     )
 }
 
-/// Waits for the client's `hello` and validates the manifest in it.
-async fn hello(socket: &mut WebSocket) -> Result<Manifest, String> {
+/// Waits for the client's `hello` and validates the manifest and icon in it.
+async fn hello(socket: &mut WebSocket) -> Result<(Manifest, Option<Icon>), String> {
     let message = tokio::time::timeout(HELLO_TIMEOUT, socket.recv())
         .await
         .map_err(|_| "expected a hello message".to_owned())?;
@@ -753,22 +799,68 @@ async fn hello(socket: &mut WebSocket) -> Result<Manifest, String> {
         return Err("expected a hello message".into());
     };
     match serde_json::from_str(&text) {
-        Ok(Control::Hello { protocol, manifest }) => {
+        Ok(Control::Hello {
+            protocol,
+            manifest,
+            icon,
+        }) => {
             if protocol < PROTOCOL {
                 return Err("this dev client is too old for the system; update it".into());
             }
             if protocol > PROTOCOL {
                 return Err("this dev client is newer than the system; upgrade the system".into());
             }
-            Manifest::parse(&manifest.to_string())
+            let manifest = Manifest::parse(&manifest.to_string())?;
+            let icon = icon.map(|icon| parse_icon(&manifest, &icon)).transpose()?;
+            Ok((manifest, icon))
         }
         _ => Err("expected a hello message".into()),
     }
 }
 
+/// Checked like a package's icon at install.
+fn parse_icon(manifest: &Manifest, icon: &str) -> Result<Icon, String> {
+    let content_type = packages::icon_type(&manifest.icon).ok_or_else(|| {
+        format!(
+            "unsupported icon type {:?}: use .svg, .png, .webp or .jpg",
+            manifest.icon
+        )
+    })?;
+    let data = BASE64_STANDARD
+        .decode(icon)
+        .map_err(|err| format!("invalid icon: {err}"))?;
+    if data.len() as u64 > packages::MAX_ICON_SIZE {
+        return Err(format!(
+            "the icon is too large (max {} bytes)",
+            packages::MAX_ICON_SIZE
+        ));
+    }
+    Ok(Icon { data, content_type })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_are_checked_like_at_install() {
+        let manifest = |icon: &str| {
+            Manifest::parse(&format!(
+                r#"{{"name":"app","version":"1","port":80,"icon":"{icon}"}}"#
+            ))
+            .unwrap()
+        };
+        let icon = parse_icon(&manifest("./icon.svg"), &BASE64_STANDARD.encode("<svg/>")).unwrap();
+        assert_eq!(
+            (icon.data.as_slice(), icon.content_type),
+            (&b"<svg/>"[..], "image/svg+xml")
+        );
+
+        assert!(parse_icon(&manifest("icon.gif"), &BASE64_STANDARD.encode("GIF")).is_err());
+        assert!(parse_icon(&manifest("icon.png"), "not base64!").is_err());
+        let large = vec![0; packages::MAX_ICON_SIZE as usize + 1];
+        assert!(parse_icon(&manifest("icon.png"), &BASE64_STANDARD.encode(large)).is_err());
+    }
 
     #[test]
     fn control_messages_are_tagged_json() {

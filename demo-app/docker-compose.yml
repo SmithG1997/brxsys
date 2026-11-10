@@ -58,6 +58,7 @@ services:
       NAME_PREFIX: dev_
     volumes:
       - ./manifest.json:/manifest.json:ro
+      - ./icon.svg:/icon.svg:ro
     networks:
       - default
       - brxsys

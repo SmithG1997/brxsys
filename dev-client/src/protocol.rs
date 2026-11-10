@@ -1,4 +1,4 @@
-//! Tunnel protocol messages. Keep in sync with `system/backend/src/tunnels.rs`, which documents
+//! Tunnel protocol messages. Keep in sync with `system/backend/src/tunnels/mod.rs`, which documents
 //! the protocol.
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -14,6 +14,9 @@ pub enum Control {
     Hello {
         protocol: u32,
         manifest: serde_json::Value,
+        /// The file at the manifest's `icon`, base64. Without it the system shows a default icon.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
     },
     Ready {
         /// Missing from systems older than version 2.
