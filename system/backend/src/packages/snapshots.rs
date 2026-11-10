@@ -313,6 +313,7 @@ impl Manager {
         let (manifest, permissions) = parse(&snapshot.manifest, &snapshot.permissions)?;
 
         runtime::remove_container(&self.docker, package).await?;
+        self.forget_crashes(package);
         let restored = async {
             runtime::restore_data(&self.docker, package, &archive).await?;
             runtime::retag(&self.docker, package, &snapshot.image_id).await?;

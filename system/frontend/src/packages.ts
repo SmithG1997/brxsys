@@ -9,8 +9,13 @@ export type Package = {
   /** Granted permissions. */
   permissions: string[]
   icon_url: string
-  /** Docker container state (`running`, `exited`, `restarting`, ...), or `missing`. */
+  /**
+   * Docker container state (`running`, `exited`, ...), `missing`, `restarting` while it's restarted
+   * after a crash, or `crashed` when it crashed too often and was left stopped.
+   */
   status: string
+  /** Set when `status` is `crashed`. */
+  crash: { at: string; exit_code: number } | null
   installed_at: string
   updated_at: string
 }
@@ -44,6 +49,8 @@ export function statusPill(status: string): { tone: Tone; label: string } {
     case 'created':
     case 'exited':
       return { tone: 'neutral', label: 'Stopped' }
+    case 'crashed':
+      return { tone: 'rose', label: 'Crashed' }
     case 'missing':
     case 'dead':
       return { tone: 'rose', label: 'Not running' }

@@ -8,9 +8,12 @@ if [[ "$(id -u)" == 0 ]]; then
     exec setpriv --reuid=dev --regid=dev --groups="${groups}" env HOME=/home/dev USER=dev "$0" "$@"
 fi
 
+pids=()
+# Waits for the children, so the container lives until the system has stopped its packages.
 cleanup() {
     trap - EXIT TERM INT
-    kill 0 2>/dev/null || true
+    kill "${pids[@]}" 2>/dev/null || true
+    wait
 }
 trap cleanup EXIT TERM INT
 
@@ -25,6 +28,9 @@ if [[ ! -f node_modules/.system-lock-hash || "$(cat node_modules/.system-lock-ha
 fi
 
 (cd /app/system/frontend && exec pnpm dev) &
-(cd /app/system/backend && exec watchexec --restart --watch src --watch migrations --watch build.rs --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+pids+=($!)
+# The stop timeout covers the system stopping its packages (10 s each, at once).
+(cd /app/system/backend && exec watchexec --restart --stop-timeout 20s --watch src --watch migrations --watch build.rs --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+pids+=($!)
 
 wait -n

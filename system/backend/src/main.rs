@@ -98,6 +98,9 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+/// How long open requests may still run once the packages are stopped.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn required_env(name: &str) -> String {
     match env::var(name) {
         Ok(value) if !value.is_empty() => value,
@@ -165,34 +168,49 @@ async fn main() {
         .expect("failed to set up the package manager"),
     );
     // In the background, so the API is up while containers are (re)created.
-    tokio::spawn({
-        let packages = Arc::clone(&packages);
-        async move { packages.reconcile().await }
-    });
+    let supervisor = tokio::spawn(Arc::clone(&packages).supervise());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind listener");
     tracing::info!(%addr, ?static_dir, "listening");
 
-    axum::serve(
-        listener,
-        app(
-            AppState {
-                db: db.clone(),
-                jwt,
-                packages,
-                proxy: proxy::client(),
-                tunnels,
-            },
-            static_dir,
+    let (stop_serving, serving_stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            app(
+                AppState {
+                    db: db.clone(),
+                    jwt,
+                    packages: Arc::clone(&packages),
+                    proxy: proxy::client(),
+                    tunnels,
+                },
+                static_dir,
+            )
+            // The proxy tells packages the caller's address.
+            .into_make_service_with_connect_info::<SocketAddr>(),
         )
-        // The proxy tells packages the caller's address.
-        .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("server error");
+        .with_graceful_shutdown(async {
+            let _ = serving_stopped.await;
+        })
+        .into_future(),
+    );
+
+    shutdown_signal().await;
+    // The packages stop while the server finishes its requests. Docker gives each package 10 s to
+    // stop, and the system's own stop timeout must cover that.
+    let _ = stop_serving.send(());
+    packages.shutdown().await;
+    supervisor.abort();
+    // Long-lived requests (e.g. streamed responses) aren't waited for long.
+    match tokio::time::timeout(SHUTDOWN_GRACE, server).await {
+        Ok(Ok(Err(err))) => tracing::error!(%err, "server error"),
+        Ok(Err(err)) => tracing::error!(%err, "server task failed"),
+        Ok(Ok(Ok(()))) => {}
+        Err(_) => tracing::warn!("requests still open, stopping anyway"),
+    }
 
     db.close().await;
 }

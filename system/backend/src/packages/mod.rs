@@ -6,12 +6,13 @@ mod repo;
 mod runtime;
 mod snapshots;
 mod storage;
+mod supervisor;
 
 use std::{
     collections::HashMap,
     io,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::AtomicBool},
 };
 
 use axum::{
@@ -49,6 +50,10 @@ pub struct Manager {
     tunnels: Arc<tunnels::Registry>,
     /// How many snapshots a package can have.
     snapshot_limit: usize,
+    /// Recent crashes and pending restarts.
+    supervision: std::sync::Mutex<supervisor::Supervision>,
+    /// Set once the system is stopping its packages: they aren't restarted anymore.
+    shutting_down: AtomicBool,
 }
 
 /// A package as the API returns it.
@@ -61,10 +66,20 @@ pub struct PackageView {
     /// Granted permissions.
     permissions: Vec<String>,
     icon_url: String,
-    /// The container's state (`running`, `exited`, `restarting`, ...), or `missing`.
+    /// The container's state (`running`, `exited`, ...), `missing`, `restarting` while a restart
+    /// after a crash waits, or `crashed` when it crashed too often and was left stopped.
     status: String,
+    /// Set when `status` is `crashed`.
+    crash: Option<Crash>,
     installed_at: String,
     updated_at: String,
+}
+
+#[derive(Serialize)]
+struct Crash {
+    at: String,
+    /// How the container exited the last time.
+    exit_code: i64,
 }
 
 impl Manager {
@@ -103,6 +118,8 @@ impl Manager {
             upstreams: RwLock::new(upstreams),
             tunnels,
             snapshot_limit,
+            supervision: Default::default(),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
@@ -112,14 +129,15 @@ impl Manager {
     }
 
     /// Makes sure every installed package has a running container, e.g. after one was removed by
-    /// hand. Failures are logged per package, so one broken package doesn't block the others.
-    pub async fn reconcile(&self) {
+    /// hand, except the crashed ones. Failures are logged per package, so one broken package doesn't
+    /// block the others.
+    async fn reconcile(&self) {
         let _guard = self.lock.lock().await;
         let rows = match repo::list(&self.db).await {
             Ok(rows) => rows,
             Err(err) => return tracing::error!(%err, "failed to list packages"),
         };
-        for row in rows {
+        for row in rows.into_iter().filter(|row| row.crashed_at.is_none()) {
             let result = async {
                 let (manifest, permissions) = parse_row(&row)?;
                 runtime::ensure_running(&self.db, &self.docker, &manifest, &permissions).await
@@ -145,7 +163,7 @@ impl Manager {
         repo::list(&self.db)
             .await?
             .into_iter()
-            .map(|row| view(row, &states))
+            .map(|row| self.view(row, &states))
             .collect()
     }
 
@@ -153,7 +171,7 @@ impl Manager {
         let row = repo::find(&self.db, name)
             .await?
             .ok_or(ApiError::NotFound)?;
-        view(row, &runtime::container_states(&self.docker).await?)
+        self.view(row, &runtime::container_states(&self.docker).await?)
     }
 
     /// Installs the uploaded package, or upgrades it when a package with its name exists.
@@ -201,6 +219,7 @@ impl Manager {
         .await?;
         drop(upload);
 
+        self.forget_crashes(name);
         if let Err(err) =
             runtime::create_container(&self.db, &self.docker, manifest, &permissions).await
         {
@@ -285,6 +304,7 @@ impl Manager {
             .await?
             .ok_or(ApiError::NotFound)?;
         runtime::remove_container(&self.docker, name).await?;
+        self.forget_crashes(name);
         runtime::remove_image(&self.docker, name).await;
         self.delete_snapshots(name).await?;
         repo::delete(&self.db, name).await?;
@@ -307,22 +327,38 @@ fn parse(manifest: &str, permissions: &str) -> Result<(Manifest, Vec<String>), A
     Ok((manifest, permissions))
 }
 
-fn view(row: PackageRow, states: &HashMap<String, String>) -> Result<PackageView, ApiError> {
-    let (manifest, permissions) = parse_row(&row)?;
-    Ok(PackageView {
-        icon_url: format!("/api/packages/{}/icon", row.name),
-        status: states
-            .get(&row.name)
-            .cloned()
-            .unwrap_or_else(|| "missing".into()),
-        name: row.name,
-        version: row.version,
-        port: manifest.port,
-        data_dir: manifest.data_dir,
-        permissions,
-        installed_at: utc(&row.installed_at),
-        updated_at: utc(&row.updated_at),
-    })
+impl Manager {
+    fn view(
+        &self,
+        row: PackageRow,
+        states: &HashMap<String, String>,
+    ) -> Result<PackageView, ApiError> {
+        let (manifest, permissions) = parse_row(&row)?;
+        let crash = row.crashed_at.as_deref().map(|at| Crash {
+            at: utc(at),
+            exit_code: row.crash_exit_code.unwrap_or(-1),
+        });
+        let status = match &crash {
+            Some(_) => "crashed".into(),
+            None if self.restart_pending(&row.name) => "restarting".into(),
+            None => states
+                .get(&row.name)
+                .cloned()
+                .unwrap_or_else(|| "missing".into()),
+        };
+        Ok(PackageView {
+            icon_url: format!("/api/packages/{}/icon", row.name),
+            status,
+            crash,
+            name: row.name,
+            version: row.version,
+            port: manifest.port,
+            data_dir: manifest.data_dir,
+            permissions,
+            installed_at: utc(&row.installed_at),
+            updated_at: utc(&row.updated_at),
+        })
+    }
 }
 
 pub fn router() -> Router<AppState> {
@@ -334,7 +370,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/{name}", get(show).delete(delete))
         .route("/{name}/icon", get(icon));
-    snapshots::routes(router)
+    supervisor::routes(snapshots::routes(router))
 }
 
 async fn list(

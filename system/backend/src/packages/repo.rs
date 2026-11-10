@@ -15,6 +15,8 @@ enum Packages {
     IconType,
     InstalledAt,
     UpdatedAt,
+    CrashedAt,
+    CrashExitCode,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -28,9 +30,12 @@ pub struct PackageRow {
     pub image_id: String,
     pub installed_at: String,
     pub updated_at: String,
+    /// Set when it crashed too often and was left stopped.
+    pub crashed_at: Option<String>,
+    pub crash_exit_code: Option<i64>,
 }
 
-const COLUMNS: [Packages; 7] = [
+const COLUMNS: [Packages; 9] = [
     Packages::Name,
     Packages::Version,
     Packages::Manifest,
@@ -38,6 +43,8 @@ const COLUMNS: [Packages; 7] = [
     Packages::ImageId,
     Packages::InstalledAt,
     Packages::UpdatedAt,
+    Packages::CrashedAt,
+    Packages::CrashExitCode,
 ];
 
 pub async fn list(db: &SqlitePool) -> Result<Vec<PackageRow>, sqlx::Error> {
@@ -78,7 +85,8 @@ pub struct NewPackage<'a> {
     pub icon_type: &'a str,
 }
 
-/// Inserts the package, or replaces everything but `installed_at` when the name exists (an upgrade).
+/// Inserts the package, or replaces everything but `installed_at` when the name exists (an upgrade
+/// or a restore). Either clears the crash mark: the package gets a fresh chance.
 pub async fn upsert(db: &SqlitePool, package: NewPackage<'_>) -> Result<(), sqlx::Error> {
     let (sql, values) = Query::insert()
         .into_table(Packages::Table)
@@ -111,8 +119,35 @@ pub async fn upsert(db: &SqlitePool, package: NewPackage<'_>) -> Result<(), sqlx
                     Packages::IconType,
                 ])
                 .value(Packages::UpdatedAt, Expr::current_timestamp())
+                .value(Packages::CrashedAt, Expr::null())
+                .value(Packages::CrashExitCode, Expr::null())
                 .to_owned(),
         )
+        .build_sqlite();
+    sqlx::query_with(sql, values).execute(db).await?;
+    Ok(())
+}
+
+/// Marks the package as crashed, with how its container exited.
+pub async fn mark_crashed(db: &SqlitePool, name: &str, exit_code: i64) -> Result<(), sqlx::Error> {
+    set_crash(db, name, Expr::current_timestamp(), Some(exit_code)).await
+}
+
+pub async fn clear_crashed(db: &SqlitePool, name: &str) -> Result<(), sqlx::Error> {
+    set_crash(db, name, Expr::null(), None).await
+}
+
+async fn set_crash(
+    db: &SqlitePool,
+    name: &str,
+    crashed_at: Expr,
+    exit_code: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    let (sql, values) = Query::update()
+        .table(Packages::Table)
+        .value(Packages::CrashedAt, crashed_at)
+        .value(Packages::CrashExitCode, exit_code)
+        .and_where(Expr::col(Packages::Name).eq(name))
         .build_sqlite();
     sqlx::query_with(sql, values).execute(db).await?;
     Ok(())

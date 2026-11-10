@@ -321,6 +321,13 @@
   background: var(--bx-surface-2);
 }
 
+.package-output {
+  max-height: 320px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .package-permissions {
   display: inline-flex;
   flex-wrap: wrap;

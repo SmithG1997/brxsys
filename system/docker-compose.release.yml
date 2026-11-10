@@ -13,6 +13,8 @@ services:
         GID: ${GID:-1000}
     image: brxsys/system:latest
     init: true
+    # The system stops its packages when it stops, giving each 10 s.
+    stop_grace_period: 30s
     restart: unless-stopped
     ports:
       - "8080:8080"

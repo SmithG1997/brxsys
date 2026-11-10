@@ -4,13 +4,14 @@ use std::{collections::HashMap, io, path::Path};
 
 use bollard::{
     models::{
-        ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig, Mount,
-        MountType, NetworkConnectRequest, RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, ContainerUpdateBody,
+        EventMessage, HostConfig, Mount, MountType, NetworkConnectRequest, RestartPolicy,
+        RestartPolicyNameEnum,
     },
     query_parameters::{
-        CreateContainerOptions, DownloadFromContainerOptions, ImportImageOptions,
-        ListContainersOptions, ListImagesOptions, RemoveContainerOptions, RemoveImageOptions,
-        StopContainerOptions, TagImageOptions, UploadToContainerOptions,
+        CreateContainerOptions, DownloadFromContainerOptions, EventsOptions, ImportImageOptions,
+        ListContainersOptions, ListImagesOptions, LogsOptions, RemoveContainerOptions,
+        RemoveImageOptions, StopContainerOptions, TagImageOptions, UploadToContainerOptions,
     },
 };
 use bytes::Bytes;
@@ -267,11 +268,7 @@ async fn create(
         host_config: Some(HostConfig {
             mounts: Some(mounts),
             network_mode: Some(docker.network().into()),
-            // Docker restarts it after crashes and daemon restarts. Crash-loop protection comes later.
-            restart_policy: Some(RestartPolicy {
-                name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
-                maximum_retry_count: None,
-            }),
+            restart_policy: Some(no_restart()),
             ..Default::default()
         }),
         ..Default::default()
@@ -297,6 +294,15 @@ async fn create(
         })?;
     client.start_container(&created.id, None).await?;
     Ok(())
+}
+
+/// Docker never restarts a package by itself: the system restarts crashed packages (see
+/// `supervisor.rs`) and starts them all when it starts.
+fn no_restart() -> RestartPolicy {
+    RestartPolicy {
+        name: Some(RestartPolicyNameEnum::NO),
+        maximum_retry_count: None,
+    }
 }
 
 /// Label filter matching this system's package containers, or one package's.
@@ -347,6 +353,76 @@ pub async fn stop_container(docker: &Docker, package: &str) -> Result<bool, ApiE
         stop(docker, &id).await?;
     }
     Ok(running)
+}
+
+/// Stops every package's containers at once, e.g. when the system shuts down. Failures are logged.
+pub async fn stop_all(docker: &Docker) {
+    let containers = match package_containers(docker, None).await {
+        Ok(containers) => containers,
+        Err(err) => return tracing::error!(?err, "failed to list package containers"),
+    };
+    let stops = containers
+        .into_iter()
+        .filter(|container| container.state == Some(ContainerSummaryStateEnum::RUNNING))
+        .filter_map(|container| container.id)
+        .map(|id| async move {
+            if let Err(err) = stop(docker, &id).await {
+                tracing::error!(?err, id, "failed to stop package container");
+            }
+        });
+    futures_util::future::join_all(stops).await;
+}
+
+/// Whether the container is running, or `None` if it's gone.
+pub async fn is_running(docker: &Docker, id: &str) -> Result<Option<bool>, ApiError> {
+    match docker.client().inspect_container(id, None).await {
+        Ok(container) => Ok(Some(
+            container
+                .state
+                .and_then(|state| state.running)
+                .unwrap_or(false),
+        )),
+        Err(err) if status_code(&err) == Some(404) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// The last `lines` lines the package's container wrote, stdout and stderr together.
+pub async fn logs(docker: &Docker, package: &str, lines: usize) -> Result<String, ApiError> {
+    let containers = package_containers(docker, Some(package)).await?;
+    let Some(id) = containers.into_iter().find_map(|container| container.id) else {
+        return Ok(String::new());
+    };
+    let options = LogsOptions {
+        stdout: true,
+        stderr: true,
+        tail: lines.to_string(),
+        ..Default::default()
+    };
+    let mut output = docker.client().logs(&id, Some(options));
+    let mut text = String::new();
+    while let Some(chunk) = output.try_next().await? {
+        text.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+    }
+    Ok(text)
+}
+
+/// Lifecycle events of this system's package containers, from `since` (`<seconds>.<nanos>`) on.
+pub fn events(
+    docker: &Docker,
+    since: &str,
+) -> impl Stream<Item = Result<EventMessage, bollard::errors::Error>> + use<> {
+    let mut filters = label_filter(docker, None);
+    filters.insert("type".into(), vec!["container".into()]);
+    filters.insert(
+        "event".into(),
+        ["start", "stop", "die", "destroy"].map(String::from).into(),
+    );
+    docker.client().events(Some(EventsOptions {
+        since: Some(since.into()),
+        until: None,
+        filters: Some(filters),
+    }))
 }
 
 /// Stops the package's containers gracefully and removes them. None existing is fine.
@@ -430,11 +506,28 @@ pub async fn ensure_running(
     let id = container.id.clone().unwrap_or_default();
     let client = docker.client();
 
-    let env = client
-        .inspect_container(&id, None)
-        .await?
-        .config
-        .and_then(|config| config.env);
+    let inspected = client.inspect_container(&id, None).await?;
+    // Created when Docker restarted packages by itself (`unless-stopped`).
+    let restart_policy = inspected
+        .host_config
+        .as_ref()
+        .and_then(|config| config.restart_policy.as_ref())
+        .and_then(|policy| policy.name);
+    if !matches!(
+        restart_policy,
+        None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY)
+    ) {
+        tracing::info!(
+            package = name,
+            "turning off Docker's restarts of the package container"
+        );
+        let update = ContainerUpdateBody {
+            restart_policy: Some(no_restart()),
+            ..Default::default()
+        };
+        client.update_container(&id, update).await?;
+    }
+    let env = inspected.config.and_then(|config| config.env);
     let token = env
         .iter()
         .flatten()
