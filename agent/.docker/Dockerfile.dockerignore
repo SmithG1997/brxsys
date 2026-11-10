@@ -6,6 +6,7 @@
 !ui-kit
 !client
 !agent/backend
+!agent/provider-api
 !agent/frontend
 !agent/.docker/entrypoint.sh
 

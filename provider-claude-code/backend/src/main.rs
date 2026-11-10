@@ -1,4 +1,5 @@
 mod account;
+mod models;
 mod system;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -32,9 +33,12 @@ async fn health() -> Json<Health> {
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
-        .merge(account::router())
+        .merge(account::router());
+    // The app's own API under /api; the provider API (for the agent) at its own paths.
+    let router = Router::new()
+        .nest("/api", api)
+        .merge(models::router())
         .with_state(state);
-    let router = Router::new().nest("/api", api);
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {

@@ -18,6 +18,6 @@ if [[ ! -f node_modules/.provider-claude-code-lock-hash || "$(cat node_modules/.
 fi
 
 (cd /app/provider-claude-code/frontend && exec pnpm dev) &
-(cd /app/provider-claude-code/backend && exec watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/provider-claude-code/backend && exec watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock --watch ../../agent/provider-api/src -- cargo run) &
 
 wait -n

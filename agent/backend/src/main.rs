@@ -2,6 +2,7 @@ mod db;
 mod error;
 mod folders;
 mod patch;
+mod providers;
 mod sessions;
 mod system;
 mod user;
@@ -20,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
+    pub providers: providers::Providers,
 }
 
 #[derive(Serialize)]
@@ -40,6 +42,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .merge(folders::router())
         .merge(sessions::router())
+        .merge(providers::router())
         .with_state(state);
     let router = Router::new().nest("/api", api);
 
@@ -91,7 +94,11 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, "listening");
     tokio::spawn(system::register_pages());
 
-    axum::serve(listener, app(AppState { db }, static_dir))
+    let state = AppState {
+        db,
+        providers: providers::Providers::from_env(),
+    };
+    axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");

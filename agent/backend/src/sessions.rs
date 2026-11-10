@@ -11,16 +11,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, SqliteExecutor};
 
+use brxsys_provider_api::Effort;
+
 use crate::{AppState, error::ApiError, folders, patch::Patch, user::User};
 
 const MAX_TITLE_LEN: usize = 200;
+const MAX_ID_LEN: usize = 200;
 const MAX_MESSAGE_LEN: usize = 100_000;
 
 /// The session columns, as a macro so queries stay `&'static str` (sqlx only takes dynamic SQL
 /// marked safe).
 macro_rules! session_columns {
     () => {
-        "id, folder_id, title, created_at, updated_at"
+        "id, folder_id, title, provider, model, effort, created_at, updated_at"
     };
 }
 
@@ -29,8 +32,20 @@ pub struct Session {
     id: i64,
     folder_id: Option<i64>,
     title: String,
+    /// What the session talks to: a provider package, one of its models and an effort level.
+    /// Unset until chosen.
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    model: ModelChoice,
     created_at: String,
     updated_at: String,
+}
+
+#[derive(Serialize, Deserialize, FromRow, Default)]
+struct ModelChoice {
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -88,6 +103,8 @@ struct CreateSession {
     title: String,
     #[serde(default)]
     folder_id: Option<i64>,
+    #[serde(flatten)]
+    model: ModelChoice,
 }
 
 async fn create(
@@ -99,13 +116,18 @@ async fn create(
     if let Some(folder) = body.folder_id {
         folders::ensure_owned(&state.db, user, folder).await?;
     }
+    let model = validate_model(body.model)?;
     let session = sqlx::query_as(concat!(
-        "INSERT INTO sessions (user_id, folder_id, title) VALUES (?, ?, ?) RETURNING ",
+        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING ",
         session_columns!()
     ))
     .bind(user.0)
     .bind(body.folder_id)
     .bind(title)
+    .bind(model.provider)
+    .bind(model.model)
+    .bind(model.effort)
     .fetch_one(&state.db)
     .await?;
     Ok((StatusCode::CREATED, Json(session)))
@@ -118,6 +140,9 @@ struct UpdateSession {
     /// `null` moves the session out of its folder, to the top of the tree.
     #[serde(default)]
     folder_id: Patch<i64>,
+    /// Replaces the whole choice when any of it is given.
+    #[serde(flatten)]
+    model: ModelChoice,
 }
 
 async fn update(
@@ -141,6 +166,21 @@ async fn update(
         }
         sqlx::query("UPDATE sessions SET folder_id = ? WHERE id = ?")
             .bind(folder)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let ModelChoice {
+        provider,
+        model,
+        effort,
+    } = &body.model;
+    if provider.is_some() || model.is_some() || effort.is_some() {
+        let model = validate_model(body.model)?;
+        sqlx::query("UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ?")
+            .bind(model.provider)
+            .bind(model.model)
+            .bind(model.effort)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -278,6 +318,31 @@ async fn ensure_owned<'e>(
         .await?
         .map(|_| ())
         .ok_or(ApiError::NotFound)
+}
+
+/// A provider and a model come together; an effort only with them. They aren't checked against
+/// what the providers offer now: a provider may be away for a while, and the page falls back to
+/// what's there.
+fn validate_model(choice: ModelChoice) -> Result<ModelChoice, ApiError> {
+    let id = |value: &Option<String>| {
+        value.as_deref().is_none_or(|id| {
+            !id.is_empty() && id.len() <= MAX_ID_LEN && !id.chars().any(char::is_control)
+        })
+    };
+    let valid = id(&choice.provider)
+        && id(&choice.model)
+        && choice.provider.is_some() == choice.model.is_some()
+        && (choice.effort.is_none() || choice.model.is_some())
+        && choice
+            .effort
+            .as_deref()
+            .is_none_or(|effort| Effort::parse(effort).is_some());
+    if !valid {
+        return Err(ApiError::BadRequest(
+            "invalid model: give a provider and a model, and optionally an effort level".into(),
+        ));
+    }
+    Ok(choice)
 }
 
 fn validate_title(title: &str) -> Result<&str, ApiError> {

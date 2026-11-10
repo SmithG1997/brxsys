@@ -54,7 +54,7 @@ impl Account {
         })
     }
 
-    fn signed_in(&self) -> bool {
+    pub fn signed_in(&self) -> bool {
         self.token.read().unwrap().is_some()
     }
 

@@ -32,12 +32,15 @@ RUN case "${TARGETARCH}" in \
     esac \
  && echo "${arch}-unknown-linux-musl" > /rust-target \
  && rustup target add "$(cat /rust-target)"
-WORKDIR /src
-COPY provider-claude-code/backend/ ./
+# The backend implements the agent's provider API, a crate it uses by path from the agent's folder,
+# so both keep their places in the repo.
+COPY agent/provider-api/ /src/agent/provider-api/
+COPY provider-claude-code/backend/ /src/provider-claude-code/backend/
+WORKDIR /src/provider-claude-code/backend
 # The caches are per arch, as both platforms may build at once. Cargo's own lock is outside the
 # registry mount, so it's locked here, or parallel builds race unpacking the same crates.
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=provider-claude-code-target-${TARGETARCH},target=/src/target \
+    --mount=type=cache,id=provider-claude-code-target-${TARGETARCH},target=/src/provider-claude-code/backend/target \
     --mount=type=cache,id=zig-${TARGETARCH},target=/root/.cache \
     cargo zigbuild --release --locked --target "$(cat /rust-target)" \
  && cp "target/$(cat /rust-target)/release/brxsys-provider-claude-code" /brxsys-provider-claude-code

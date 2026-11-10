@@ -316,12 +316,16 @@ body,
   opacity: 0.7;
 }
 
+.chat-input {
+  position: relative;
+  flex-shrink: 0;
+  margin-top: 12px;
+}
+
 .chat-composer {
   display: flex;
   align-items: flex-end;
   gap: 12px;
-  flex-shrink: 0;
-  margin-top: 12px;
   padding: 8px 8px 8px 22px;
   border: 1px solid var(--bx-surface-3);
   border-radius: 27px;
@@ -384,4 +388,134 @@ body,
 .chat-send .lucide {
   width: 16px;
   height: 16px;
+}
+
+/* Settings: the composer's settings button opens a bar above it, as wide, with a dropdown per
+   setting (provider, model, effort), aligned to the right, where the button is. */
+
+.chat-settings-button {
+  align-self: center;
+}
+
+.chat-settings-button--open {
+  background: var(--bx-surface-2);
+  color: var(--bx-text);
+}
+
+.chat-settings {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--bx-surface-3);
+  border-radius: 27px;
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+}
+
+.dropdown {
+  position: relative;
+}
+
+.dropdown-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px 0 14px;
+  border: 0;
+  border-radius: var(--bx-radius-pill);
+  background: transparent;
+  font-size: var(--bx-text-small);
+  cursor: pointer;
+}
+
+.dropdown-button:hover,
+.dropdown-button--open {
+  background: var(--bx-surface-2);
+}
+
+.dropdown-label {
+  color: var(--bx-text-3);
+}
+
+.dropdown-value {
+  color: var(--bx-text);
+  font-weight: 600;
+}
+
+.dropdown-button .lucide {
+  width: 14px;
+  height: 14px;
+  color: var(--bx-text-3);
+}
+
+/* Opens from the right edge of its button, as the bar's content sits on the right. */
+.dropdown-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 10;
+  min-width: 220px;
+  max-height: min(400px, 60vh);
+  padding: 8px;
+  overflow-y: auto;
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow-overlay);
+}
+
+.dropdown-heading {
+  padding: 4px 8px 6px;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-tiny);
+  font-weight: 600;
+}
+
+.dropdown-popover ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dropdown-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 13.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dropdown-option:hover {
+  background: var(--bx-surface-2);
+}
+
+.dropdown-option-label {
+  flex: 1;
+}
+
+.dropdown-option[aria-selected='true'] {
+  color: var(--bx-accent-text);
+  font-weight: 600;
+}
+
+.dropdown-option .lucide {
+  width: 15px;
+  height: 15px;
 }

@@ -1,12 +1,16 @@
-import { Banner, Button, Modal, useToast } from '@brxsys/ui-kit'
-import { Trash2 } from '@brxsys/ui-kit/icons'
+import { Banner, Button, EmptyState, Modal, useToast } from '@brxsys/ui-kit'
+import { Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useState } from 'react'
-import { api, type Folder, type Message, type Session } from '../api'
+import { api, type Folder, type Message, type ModelChoice, type Provider, type Session } from '../api'
 import { Conversation } from './Conversation'
+import { ModelPicker } from './ModelPicker'
+import { rememberChoice, resolveChoice, sessionChoice } from './models'
 import { SessionTree, type Item } from './SessionTree'
 import './chat.css'
 
 const COLLAPSED_KEY = 'agent.collapsed-folders'
+/** How often the providers are asked again, so one that's installed, signed in or gone shows up. */
+const PROVIDERS_REFRESH_MS = 10_000
 const MAX_TITLE = 60
 
 export function ChatPage() {
@@ -20,6 +24,10 @@ export function ChatPage() {
   const [pending, setPending] = useState<{ session: number | null; text: string } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<number>>(readCollapsed)
   const [deleting, setDeleting] = useState<Session | null>(null)
+  /** The providers that can answer, or null while they're asked. */
+  const [providers, setProviders] = useState<Provider[] | null>(null)
+  /** The model chosen for the next new session, before it exists. */
+  const [draft, setDraft] = useState<ModelChoice | null>(null)
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -40,6 +48,17 @@ export function ChatPage() {
       },
       (err: unknown) => setLoadError(err instanceof Error ? err.message : String(err)),
     )
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    const refresh = () => api.providers().then((list) => !cancelled && setProviders(list))
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), PROVIDERS_REFRESH_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
   }, [])
 
   // A selected session that doesn't exist (deleted elsewhere, a stale link) shows as a new one.
@@ -65,6 +84,21 @@ export function ChatPage() {
     }
   }, [active, loadedSession])
 
+  // The session's model, or what it falls back to among the providers there are now.
+  const activeSession = sessions?.find((session) => session.id === active)
+  const choice =
+    providers && resolveChoice(providers, active === null ? draft : sessionChoice(activeSession))
+
+  const choose = (next: ModelChoice) => {
+    rememberChoice(next)
+    if (active === null || !activeSession) {
+      setDraft(next)
+      return
+    }
+    updateSession({ ...activeSession, ...next })
+    api.updateSession(active, next).then(updateSession, fail)
+  }
+
   const updateSession = (session: Session) =>
     setSessions((current) => sortSessions((current ?? []).map((s) => (s.id === session.id ? session : s))))
 
@@ -73,7 +107,7 @@ export function ChatPage() {
     setPending({ session, text })
     try {
       if (session === null) {
-        const created = await api.createSession(titleFrom(text), null)
+        const created = await api.createSession(titleFrom(text), null, choice)
         setLoaded({ session: created.id, messages: [], error: null })
         setSessions((current) => sortSessions([created, ...(current ?? [])]))
         session = created.id
@@ -182,10 +216,17 @@ export function ChatPage() {
           <Banner className="chat-load-error" title="Couldn't load the sessions">
             {loadError}
           </Banner>
-        ) : folders === null || sessions === null ? (
+        ) : folders === null || sessions === null || providers === null ? (
           <div className="chat-loading">
             <span className="bx-spinner" aria-label="Loading" />
           </div>
+        ) : providers.length === 0 || !choice ? (
+          <EmptyState
+            className="chat-empty"
+            icon={<Plug />}
+            title="No model provider"
+            description="Install a provider package, such as Claude Code, and sign it in."
+          />
         ) : (
           <Conversation
             key={active ?? 'new'}
@@ -193,6 +234,9 @@ export function ChatPage() {
             error={current?.error ?? null}
             pending={pending && pending.session === active ? pending.text : null}
             onSend={(text) => void send(text)}
+            settings={
+              <ModelPicker providers={providers} choice={choice} onChoose={choose} />
+            }
           />
         )}
       </div>

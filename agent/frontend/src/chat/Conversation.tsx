@@ -1,6 +1,6 @@
-import { Banner, EmptyState, cx } from '@brxsys/ui-kit'
-import { ChevronRight, Sparkle } from '@brxsys/ui-kit/icons'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
+import { ChevronRight, SlidersHorizontal, Sparkle } from '@brxsys/ui-kit/icons'
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { messageText, type Message } from '../api'
 
 export type ConversationProps = {
@@ -10,10 +10,18 @@ export type ConversationProps = {
   /** The user's message while its reply is on the way. */
   pending: string | null
   onSend: (text: string) => void
+  /** The session's settings (the model picker), in a bar above the composer that its settings
+   * button opens. */
+  settings?: ReactNode
 }
 
-export function Conversation({ messages, error, pending, onSend }: ConversationProps) {
+export function Conversation({ messages, error, pending, onSend, settings }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
+  const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
+  const toggleSettings = () => {
+    setSettingsOpen(!settingsOpen)
+    writeSettingsOpen(!settingsOpen)
+  }
 
   // Follow the conversation to its end as it grows.
   useLayoutEffect(() => {
@@ -38,7 +46,16 @@ export function Conversation({ messages, error, pending, onSend }: ConversationP
         ))}
         {pending !== null && <Bubble role="user" text={pending} pending />}
       </div>
-      <Composer busy={pending !== null} onSend={onSend} />
+      {/* The settings bar floats over the end of the conversation, so opening it moves nothing. */}
+      <div className="chat-input">
+        {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
+        <Composer
+          busy={pending !== null}
+          onSend={onSend}
+          settingsOpen={settings ? settingsOpen : undefined}
+          onToggleSettings={toggleSettings}
+        />
+      </div>
     </section>
   )
 }
@@ -52,7 +69,18 @@ function Bubble({ role, text, pending = false }: { role: Message['role']; text: 
 }
 
 /** Enter sends, Shift+Enter starts a new line; the box grows with the text. */
-function Composer({ busy, onSend }: { busy: boolean; onSend: (text: string) => void }) {
+function Composer({
+  busy,
+  onSend,
+  settingsOpen,
+  onToggleSettings,
+}: {
+  busy: boolean
+  onSend: (text: string) => void
+  /** Whether the settings bar is open; no settings button when undefined. */
+  settingsOpen?: boolean
+  onToggleSettings: () => void
+}) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
 
@@ -96,6 +124,20 @@ function Composer({ busy, onSend }: { busy: boolean; onSend: (text: string) => v
           }
         }}
       />
+      {settingsOpen !== undefined && (
+        <IconButton
+          variant="ghost"
+          size="sm"
+          className={cx('chat-settings-button', settingsOpen && 'chat-settings-button--open')}
+          label="Settings"
+          icon={<SlidersHorizontal />}
+          aria-expanded={settingsOpen}
+          onClick={(event) => {
+            event.stopPropagation()
+            onToggleSettings()
+          }}
+        />
+      )}
       <button
         type="submit"
         className="chat-send"
@@ -107,4 +149,23 @@ function Composer({ busy, onSend }: { busy: boolean; onSend: (text: string) => v
       </button>
     </form>
   )
+}
+
+const SETTINGS_KEY = 'agent.settings-open'
+
+/** The bar stays open or closed across sessions and visits, on this browser. */
+function readSettingsOpen() {
+  try {
+    return localStorage.getItem(SETTINGS_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeSettingsOpen(open: boolean) {
+  try {
+    localStorage.setItem(SETTINGS_KEY, open ? '1' : '0')
+  } catch {
+    // Only for this visit.
+  }
 }

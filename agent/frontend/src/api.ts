@@ -7,10 +7,36 @@ export type Folder = {
   created_at: string
 }
 
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+/** A model provider that answered with models; `id` is its package. */
+export type Provider = {
+  id: string
+  name: string
+  /** A dev tunnel rather than an installed package. */
+  dev: boolean
+  models: Model[]
+}
+
+export type Model = {
+  id: string
+  name: string
+  /** Lowest first; empty when the model has none. */
+  efforts: Effort[]
+  default_effort: Effort | null
+}
+
+/** What a session talks to. */
+export type ModelChoice = { provider: string; model: string; effort: Effort | null }
+
 export type Session = {
   id: number
   folder_id: number | null
   title: string
+  /** Unset until chosen. */
+  provider: string | null
+  model: string | null
+  effort: Effort | null
   created_at: string
   /** When the last message came. */
   updated_at: string
@@ -49,11 +75,17 @@ export const api = {
   deleteFolder: (id: number) => request<void>(`folders/${id}`, { method: 'DELETE' }),
 
   sessions: () => request<Session[]>('sessions'),
-  createSession: (title: string, folderId: number | null) =>
-    request<Session>('sessions', { method: 'POST', json: { title, folder_id: folderId } }),
-  updateSession: (id: number, changes: { title?: string; folder_id?: number | null }) =>
+  createSession: (title: string, folderId: number | null, model: ModelChoice | null) =>
+    request<Session>('sessions', { method: 'POST', json: { title, folder_id: folderId, ...model } }),
+  updateSession: (
+    id: number,
+    changes: { title?: string; folder_id?: number | null } | ModelChoice,
+  ) =>
     request<Session>(`sessions/${id}`, { method: 'PATCH', json: changes }),
   deleteSession: (id: number) => request<void>(`sessions/${id}`, { method: 'DELETE' }),
+
+  /** The providers that can answer now; none when they can't be asked. */
+  providers: () => request<Provider[]>('providers').catch(() => [] as Provider[]),
 
   messages: (sessionId: number) => request<Message[]>(`sessions/${sessionId}/messages`),
   send: (sessionId: number, text: string) =>
