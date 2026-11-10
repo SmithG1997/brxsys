@@ -33,9 +33,11 @@ RUN case "${TARGETARCH}" in \
  && rustup target add "$(cat /rust-target)"
 WORKDIR /src
 COPY system/backend/ ./
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# The caches are per arch, as both platforms build at once. Cargo's own lock is outside the
+# registry mount, so it's locked here, or parallel builds race unpacking the same crates.
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=system-target-${TARGETARCH},target=/src/target \
-    --mount=type=cache,target=/root/.cache \
+    --mount=type=cache,id=zig-${TARGETARCH},target=/root/.cache \
     cargo zigbuild --release --locked --target "$(cat /rust-target)" \
  && cp "target/$(cat /rust-target)/release/brxsys-system" /brxsys-system
 
