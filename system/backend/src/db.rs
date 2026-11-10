@@ -33,6 +33,12 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::migrate::MigrateErro
     MIGRATOR.run(pool).await
 }
 
+/// SQLite's `CURRENT_TIMESTAMP` is UTC without a zone (`2026-11-09 22:27:56`); make it RFC 3339
+/// so browsers don't read it as local time.
+pub fn utc(timestamp: &str) -> String {
+    format!("{}Z", timestamp.replacen(' ', "T", 1))
+}
+
 /// Builds a sea-query statement for SQLite, ready for `sqlx::query_with`.
 ///
 /// sqlx 0.9 rejects dynamic SQL strings unless wrapped in `AssertSqlSafe`. sea-query always binds
@@ -45,5 +51,15 @@ impl<T: SqlxBinder> BuildSqlite for T {
     fn build_sqlite(&self) -> (AssertSqlSafe<String>, SqlxValues) {
         let (sql, values) = self.build_sqlx(SqliteQueryBuilder);
         (AssertSqlSafe(sql), values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_sqlite_timestamps_as_utc() {
+        assert_eq!(utc("2026-11-09 22:27:56"), "2026-11-09T22:27:56Z");
     }
 }

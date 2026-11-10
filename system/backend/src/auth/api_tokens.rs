@@ -16,7 +16,11 @@ use super::{
     AuthUser,
     opaque::{generate, hash},
 };
-use crate::{AppState, db::BuildSqlite, error::ApiError};
+use crate::{
+    AppState,
+    db::{BuildSqlite, utc},
+    error::ApiError,
+};
 
 /// Tells the auth layer to look the token up here instead of verifying it as a JWT, and makes a
 /// leaked token easy to spot.
@@ -81,12 +85,6 @@ impl From<TokenRow> for TokenView {
             last_used_at: row.last_used_at.as_deref().map(utc),
         }
     }
-}
-
-/// SQLite's `CURRENT_TIMESTAMP` is UTC without a zone (`2026-11-09 22:27:56`); make it RFC 3339
-/// so browsers don't read it as local time.
-fn utc(timestamp: &str) -> String {
-    format!("{}Z", timestamp.replacen(' ', "T", 1))
 }
 
 /// Resolves a `bxu_` token to its user, and records that it was used.
@@ -228,14 +226,4 @@ async fn revoke(
     }
     tracing::info!(user = user.id, token = id, "revoked API token");
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marks_sqlite_timestamps_as_utc() {
-        assert_eq!(utc("2026-11-09 22:27:56"), "2026-11-09T22:27:56Z");
-    }
 }

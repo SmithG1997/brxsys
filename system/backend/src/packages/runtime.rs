@@ -1,6 +1,6 @@
 //! Docker side of packages: images and containers.
 
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, path::Path};
 
 use bollard::{
     models::{
@@ -8,18 +8,20 @@ use bollard::{
         MountType, NetworkConnectRequest, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
-        CreateContainerOptions, ImportImageOptions, ListContainersOptions, ListImagesOptions,
-        RemoveContainerOptions, RemoveImageOptions, StopContainerOptions, TagImageOptions,
+        CreateContainerOptions, DownloadFromContainerOptions, ImportImageOptions,
+        ListContainersOptions, ListImagesOptions, RemoveContainerOptions, RemoveImageOptions,
+        StopContainerOptions, TagImageOptions, UploadToContainerOptions,
     },
 };
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use sqlx::SqlitePool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{manifest::Manifest, storage};
 use crate::{
     auth::package_tokens,
-    docker::{self, Docker, PACKAGE_LABEL, SYSTEM_LABEL, status_code},
+    docker::{self, Docker, PACKAGE_LABEL, SYSTEM_LABEL, TYPE_LABEL, status_code},
     error::ApiError,
 };
 
@@ -43,6 +45,11 @@ pub fn image_tag(package: &str) -> (String, &'static str) {
 fn image_ref(package: &str) -> String {
     let (repo, tag) = image_tag(package);
     format!("{repo}:{tag}")
+}
+
+/// The tag that keeps a snapshot's image, so removing other tags never deletes it.
+fn snapshot_ref(package: &str, snapshot: i64) -> String {
+    format!("{}:snap-{snapshot}", image_tag(package).0)
 }
 
 /// Loads a `docker save` tarball, tags it as the package's current image and returns its id.
@@ -187,6 +194,21 @@ pub async fn remove_image(docker: &Docker, package: &str) {
     untag(docker, &image_ref(package)).await;
 }
 
+/// Tags `image_id` for the snapshot, so it's kept as long as the snapshot is.
+pub async fn tag_snapshot(
+    docker: &Docker,
+    package: &str,
+    snapshot: i64,
+    image_id: &str,
+) -> Result<(), ApiError> {
+    tag(docker, image_id, &snapshot_ref(package, snapshot)).await
+}
+
+/// Removes the snapshot's tag, and its image unless something else uses it.
+pub async fn remove_snapshot_image(docker: &Docker, package: &str, snapshot: i64) {
+    untag(docker, &snapshot_ref(package, snapshot)).await;
+}
+
 /// Deletes an image by id if it has no tags left, e.g. a package's previous image after an
 /// upgrade. Deleting by id would also drop tags, so tagged images (the host's own, or later a
 /// snapshot's) are left alone.
@@ -302,26 +324,37 @@ async fn package_containers(
         .await?)
 }
 
+/// Stops a container gracefully. Already stopped or gone is fine.
+async fn stop(docker: &Docker, id: &str) -> Result<(), ApiError> {
+    let options = StopContainerOptions {
+        t: Some(10),
+        ..Default::default()
+    };
+    match docker.client().stop_container(id, Some(options)).await {
+        // 304: already stopped.
+        Ok(()) => Ok(()),
+        Err(err) if matches!(status_code(&err), Some(304 | 404)) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Stops the package's containers gracefully, and tells whether one was running.
+pub async fn stop_container(docker: &Docker, package: &str) -> Result<bool, ApiError> {
+    let mut running = false;
+    for container in package_containers(docker, Some(package)).await? {
+        let Some(id) = container.id else { continue };
+        running |= container.state == Some(ContainerSummaryStateEnum::RUNNING);
+        stop(docker, &id).await?;
+    }
+    Ok(running)
+}
+
 /// Stops the package's containers gracefully and removes them. None existing is fine.
 pub async fn remove_container(docker: &Docker, package: &str) -> Result<(), ApiError> {
     let client = docker.client();
     for container in package_containers(docker, Some(package)).await? {
         let Some(id) = container.id else { continue };
-        match client
-            .stop_container(
-                &id,
-                Some(StopContainerOptions {
-                    t: Some(10),
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
-            // 304: already stopped.
-            Ok(()) => {}
-            Err(err) if matches!(status_code(&err), Some(304 | 404)) => {}
-            Err(err) => return Err(err.into()),
-        }
+        stop(docker, &id).await?;
         match client
             .remove_container(
                 &id,
@@ -460,5 +493,173 @@ fn has_mount(container: &ContainerSummary, mount: &Mount) -> bool {
                 Some(MountType::VOLUME) => point.name == mount.source,
                 _ => point.source == mount.source,
             }
+    })
+}
+
+/// Where helper containers mount the package's data dir.
+const HELPER_DATA_DIR: &str = "/brxsys-data";
+const HELPER_TYPE: &str = "helper";
+
+/// A short-lived container with the package's data dir mounted, to read and write it through
+/// Docker. Packages often write as root, and Docker can read and replace every file, which the
+/// system's own user can't. It runs the system's own image, which has a shell, and only runs at all
+/// for `script`; reading and writing files works on a container that never started.
+struct Helper {
+    id: String,
+}
+
+impl Helper {
+    async fn create(docker: &Docker, package: &str, script: &str) -> Result<Self, ApiError> {
+        let image = docker.helper_image().ok_or_else(|| {
+            ApiError::internal("package data can only be archived when the system runs in Docker")
+        })?;
+        let mount = storage::data_mount(docker, package, HELPER_DATA_DIR).await?;
+        let body = ContainerCreateBody {
+            image: Some(image.into()),
+            entrypoint: Some(vec!["sh".into(), "-c".into()]),
+            cmd: Some(vec![script.into()]),
+            user: Some("0:0".into()),
+            // No package label: it isn't the package's container.
+            labels: Some(HashMap::from([
+                (SYSTEM_LABEL.into(), docker.system_id().into()),
+                (TYPE_LABEL.into(), HELPER_TYPE.into()),
+            ])),
+            host_config: Some(HostConfig {
+                mounts: Some(vec![mount]),
+                network_mode: Some("none".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created = docker
+            .client()
+            .create_container(None::<CreateContainerOptions>, body)
+            .await?;
+        Ok(Self { id: created.id })
+    }
+
+    /// Runs the script to the end; fails unless it exits with 0.
+    async fn run(&self, docker: &Docker) -> Result<(), ApiError> {
+        let client = docker.client();
+        client.start_container(&self.id, None).await?;
+        let exit = client.wait_container(&self.id, None).next().await;
+        match exit {
+            Some(Ok(response)) if response.status_code == 0 => Ok(()),
+            Some(Ok(response)) => Err(ApiError::internal(format!(
+                "helper container exited with {}",
+                response.status_code
+            ))),
+            Some(Err(bollard::errors::Error::DockerContainerWaitError { error, code })) => Err(
+                ApiError::internal(format!("helper container exited with {code}: {error}")),
+            ),
+            Some(Err(err)) => Err(err.into()),
+            None => Err(ApiError::internal("helper container vanished")),
+        }
+    }
+
+    async fn remove(self, docker: &Docker) {
+        let options = RemoveContainerOptions {
+            force: true,
+            ..Default::default()
+        };
+        if let Err(err) = docker
+            .client()
+            .remove_container(&self.id, Some(options))
+            .await
+        {
+            tracing::warn!(%err, id = self.id, "failed to remove helper container");
+        }
+    }
+}
+
+/// Removes helper containers left over from a restart in the middle of their work.
+pub async fn remove_helpers(docker: &Docker) {
+    let filters = HashMap::from([(
+        "label".into(),
+        vec![
+            format!("{SYSTEM_LABEL}={}", docker.system_id()),
+            format!("{TYPE_LABEL}={HELPER_TYPE}"),
+        ],
+    )]);
+    let options = ListContainersOptions {
+        all: true,
+        filters: Some(filters),
+        ..Default::default()
+    };
+    let containers = match docker.client().list_containers(Some(options)).await {
+        Ok(containers) => containers,
+        Err(err) => return tracing::warn!(%err, "failed to list helper containers"),
+    };
+    for container in containers {
+        if let Some(id) = container.id {
+            Helper { id }.remove(docker).await;
+        }
+    }
+}
+
+/// Writes a tar of the package's data dir to `out` and returns its size. Entries are relative to the
+/// data dir (`./...`) and keep their owners. The package should be stopped, so nothing changes
+/// while it's read.
+pub async fn archive_data(
+    docker: &Docker,
+    package: &str,
+    out: &mut tokio::fs::File,
+) -> Result<u64, ApiError> {
+    let helper = Helper::create(docker, package, "true").await?;
+    let result = async {
+        let options = DownloadFromContainerOptions {
+            // The trailing `/.` gives the dir's contents rather than the dir itself.
+            path: format!("{HELPER_DATA_DIR}/."),
+        };
+        let mut tar = docker
+            .client()
+            .download_from_container(&helper.id, Some(options));
+        let mut size = 0;
+        while let Some(chunk) = tar.try_next().await? {
+            out.write_all(&chunk).await?;
+            size += chunk.len() as u64;
+        }
+        out.flush().await?;
+        Ok(size)
+    }
+    .await;
+    helper.remove(docker).await;
+    result
+}
+
+/// Replaces everything in the package's data dir with the contents of a tar from [`archive_data`].
+/// The package must be stopped.
+pub async fn restore_data(docker: &Docker, package: &str, tar: &Path) -> Result<(), ApiError> {
+    // The globs cover hidden files too; one that matches nothing stays literal, which `rm -f` skips.
+    let clear = format!("rm -rf {0}/* {0}/.[!.]* {0}/..?*", HELPER_DATA_DIR);
+    let helper = Helper::create(docker, package, &clear).await?;
+    let result = async {
+        helper.run(docker).await?;
+        let file = tokio::fs::File::open(tar).await?;
+        let options = UploadToContainerOptions {
+            path: HELPER_DATA_DIR.into(),
+            ..Default::default()
+        };
+        docker
+            .client()
+            .upload_to_container(
+                &helper.id,
+                Some(options),
+                bollard::body_try_stream(read_chunks(file)),
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
+    helper.remove(docker).await;
+    result
+}
+
+fn read_chunks(file: tokio::fs::File) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut buffer = vec![0; 256 * 1024];
+        let read = file.read(&mut buffer).await?;
+        buffer.truncate(read);
+        Ok((read > 0).then(|| (Bytes::from(buffer), file)))
     })
 }

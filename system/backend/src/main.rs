@@ -124,6 +124,9 @@ async fn main() {
     let database_path = env::var_os("DATABASE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_dir.join("db.sqlite"));
+    let snapshot_limit = env::var("SNAPSHOT_LIMIT")
+        .map(|limit| limit.parse().expect("SNAPSHOT_LIMIT must be a number"))
+        .unwrap_or(5);
     let admin_username = required_env("ADMIN_USERNAME");
     let admin_password = required_env("ADMIN_PASSWORD");
 
@@ -151,9 +154,15 @@ async fn main() {
         .expect("failed to set up Docker (is /var/run/docker.sock mounted?)");
     let tunnels = Arc::new(tunnels::Registry::default());
     let packages = Arc::new(
-        packages::Manager::new(db.clone(), docker, data_dir, Arc::clone(&tunnels))
-            .await
-            .expect("failed to set up the package manager"),
+        packages::Manager::new(
+            db.clone(),
+            docker,
+            data_dir,
+            Arc::clone(&tunnels),
+            snapshot_limit,
+        )
+        .await
+        .expect("failed to set up the package manager"),
     );
     // In the background, so the API is up while containers are (re)created.
     tokio::spawn({

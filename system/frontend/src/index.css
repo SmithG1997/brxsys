@@ -247,3 +247,82 @@
 .install-permissions {
   margin-top: 8px;
 }
+
+.snapshot-new {
+  display: flex;
+  gap: 12px;
+}
+
+.snapshot-new .bx-input {
+  flex: 1;
+}
+
+.package-row {
+  cursor: pointer;
+}
+
+.package-row:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+.package-row-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--bx-text-3);
+  transition: transform 120ms ease, color 120ms ease;
+}
+
+.package-row:hover .package-row-chevron {
+  color: var(--bx-text);
+  transform: translateX(2px);
+}
+
+.package-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.package-menu > .bx-nav {
+  align-self: stretch;
+}
+
+.package-menu-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 14px 0;
+  min-width: 0;
+}
+
+.package-menu-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.package-menu-name strong {
+  overflow: hidden;
+  color: var(--bx-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.package-menu-name span {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-caption);
+}
+
+.package-icon--empty {
+  display: inline-block;
+  background: var(--bx-surface-2);
+}
+
+.package-permissions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

@@ -16,9 +16,8 @@ import {
   formatBytes,
   useToast,
   type Step,
-  type Tone,
 } from '@brxsys/ui-kit'
-import { Box, Plus, Search, Trash2, Upload } from '@brxsys/ui-kit/icons'
+import { Box, ChevronRight, Plus, Search, Upload } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../../api'
 import { useAuth } from '../../auth/AuthContext'
@@ -26,39 +25,23 @@ import {
   PERMISSIONS,
   PermissionsRequiredError,
   installPackage,
+  statusPill,
   type Package,
   type UploadProgress,
 } from '../../packages'
+import { navigate } from '../../router'
+import { packageSectionPath } from './package/sections'
 
 /** How often the list refreshes, so container states (crashes, restarts) show up. */
 const REFRESH_MS = 5000
-
-function statusPill(status: string): { tone: Tone; label: string } {
-  switch (status) {
-    case 'running':
-      return { tone: 'green', label: 'Running' }
-    case 'restarting':
-      return { tone: 'peach', label: 'Restarting' }
-    case 'created':
-    case 'exited':
-      return { tone: 'neutral', label: 'Stopped' }
-    case 'missing':
-    case 'dead':
-      return { tone: 'rose', label: 'Not running' }
-    default:
-      return { tone: 'neutral', label: status.charAt(0).toUpperCase() + status.slice(1) }
-  }
-}
 
 export function PackagesSection() {
   const { authFetch } = useAuth()
   const [packages, setPackages] = useState<Package[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  /** Bumped after an install or uninstall to reload right away. */
+  /** Bumped after an install to reload right away. */
   const [reloads, setReloads] = useState(0)
   const reload = useCallback(() => setReloads((count) => count + 1), [])
-  // The package stays set while the dialog closes, so its text doesn't change under it.
-  const [uninstalling, setUninstalling] = useState<{ pkg: Package; open: boolean } | null>(null)
   const [installOpen, setInstallOpen] = useState(false)
   const [query, setQuery] = useState('')
 
@@ -132,11 +115,7 @@ export function PackagesSection() {
         {shown && shown.length > 0 && (
           <List>
             {shown.map((pkg) => (
-              <PackageRow
-                key={pkg.name}
-                pkg={pkg}
-                onUninstall={() => setUninstalling({ pkg, open: true })}
-              />
+              <PackageRow key={pkg.name} pkg={pkg} />
             ))}
           </List>
         )}
@@ -145,22 +124,23 @@ export function PackagesSection() {
       {/* Stays mounted while closed, so an install keeps going (and reports back) after "Hide". */}
       <InstallModal open={installOpen} onClose={() => setInstallOpen(false)} onInstalled={reload} />
 
-      {uninstalling && (
-        <UninstallModal
-          pkg={uninstalling.pkg}
-          open={uninstalling.open}
-          onClose={() => setUninstalling({ ...uninstalling, open: false })}
-          onUninstalled={reload}
-        />
-      )}
     </>
   )
 }
 
-function PackageRow({ pkg, onUninstall }: { pkg: Package; onUninstall: () => void }) {
+/** Opens the package's settings; the whole row is the link. */
+function PackageRow({ pkg }: { pkg: Package }) {
   const status = statusPill(pkg.status)
+  const open = () => navigate(packageSectionPath(pkg.name, 'general'))
   return (
     <ListItem
+      className="package-row"
+      role="link"
+      tabIndex={0}
+      onClick={open}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') open()
+      }}
       leading={<img className="package-icon" src={pkg.icon_url} alt="" width={36} height={36} />}
       title={
         <>
@@ -178,11 +158,7 @@ function PackageRow({ pkg, onUninstall }: { pkg: Package; onUninstall: () => voi
           {status.label}
         </Pill>
       }
-      actions={
-        <Button size="sm" variant="soft-danger" onClick={onUninstall}>
-          Uninstall…
-        </Button>
-      }
+      actions={<ChevronRight className="package-row-chevron" aria-hidden />}
     />
   )
 }
@@ -339,66 +315,4 @@ function installSteps(state: InstallState): Step[] {
       status: uploading ? 'pending' : 'active',
     },
   ]
-}
-
-function UninstallModal({
-  pkg,
-  open,
-  onClose,
-  onUninstalled,
-}: {
-  pkg: Package
-  open: boolean
-  onClose: () => void
-  onUninstalled: () => void
-}) {
-  const { authFetch } = useAuth()
-  const toast = useToast()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const name = pkg.name
-
-  const close = () => {
-    if (busy) return
-    setError(null)
-    onClose()
-  }
-
-  const uninstall = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      await authFetch(`/api/packages/${encodeURIComponent(name)}`, { method: 'DELETE' })
-      toast({ message: `${name} uninstalled` })
-      onClose()
-      onUninstalled()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <Modal
-      open={open}
-      onClose={close}
-      icon={<Trash2 />}
-      tone="rose"
-      title={`Uninstall ${name}?`}
-      description="Its data is kept, so you can install it again later."
-      actions={
-        <>
-          <Button onClick={close} disabled={busy}>
-            Cancel
-          </Button>
-          <Button variant="danger" loading={busy} onClick={() => void uninstall()}>
-            Uninstall
-          </Button>
-        </>
-      }
-    >
-      {error && <Banner title="Couldn't uninstall">{error}</Banner>}
-    </Modal>
-  )
 }

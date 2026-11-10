@@ -4,6 +4,7 @@ mod archive;
 mod manifest;
 mod repo;
 mod runtime;
+mod snapshots;
 mod storage;
 
 use std::{
@@ -30,6 +31,7 @@ use self::repo::PackageRow;
 use crate::{
     AppState,
     auth::{Caller, package_tokens},
+    db::utc,
     docker::Docker,
     error::ApiError,
     tunnels,
@@ -45,6 +47,8 @@ pub struct Manager {
     upstreams: RwLock<HashMap<String, String>>,
     /// Connected dev tunnels; a package can't take a name a tunnel is using.
     tunnels: Arc<tunnels::Registry>,
+    /// How many snapshots a package can have.
+    snapshot_limit: usize,
 }
 
 /// A package as the API returns it.
@@ -69,8 +73,10 @@ impl Manager {
         docker: Docker,
         data_dir: PathBuf,
         tunnels: Arc<tunnels::Registry>,
+        snapshot_limit: usize,
     ) -> Result<Self, ApiError> {
-        // Uploads land here; whatever is left over is from installs interrupted by a restart.
+        // Uploads and snapshots in the making land here; whatever is left over was interrupted by a
+        // restart.
         let tmp = data_dir.join("tmp");
         match tokio::fs::remove_dir_all(&tmp).await {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
@@ -78,6 +84,7 @@ impl Manager {
         }
         tokio::fs::create_dir_all(&tmp).await?;
         package_tokens::revoke_orphans(&db).await?;
+        runtime::remove_helpers(&docker).await;
 
         let mut upstreams = HashMap::new();
         for row in repo::list(&db).await? {
@@ -95,6 +102,7 @@ impl Manager {
             lock: Mutex::new(()),
             upstreams: RwLock::new(upstreams),
             tunnels,
+            snapshot_limit,
         })
     }
 
@@ -123,10 +131,12 @@ impl Manager {
         }
     }
 
-    fn upload_file(&self) -> io::Result<NamedTempFile> {
+    /// A file in the data dir's `tmp`, deleted when dropped unless it's persisted. It's on the same
+    /// file system as the rest of the data dir, so persisting it is a rename.
+    fn temp_file(&self, prefix: &str, suffix: &str) -> io::Result<NamedTempFile> {
         tempfile::Builder::new()
-            .prefix("upload-")
-            .suffix(".brx")
+            .prefix(prefix)
+            .suffix(suffix)
             .tempfile_in(self.data_dir.join("tmp"))
     }
 
@@ -267,8 +277,8 @@ impl Manager {
         }
     }
 
-    /// Removes the container, the image and the record. The package's data is kept, so
-    /// reinstalling it picks it up again.
+    /// Removes the container, the image, the snapshots and the record. The package's data is kept,
+    /// so reinstalling it picks it up again.
     async fn delete(&self, name: &str, caller: &Caller) -> Result<(), ApiError> {
         let _guard = self.lock.lock().await;
         repo::find(&self.db, name)
@@ -276,6 +286,7 @@ impl Manager {
             .ok_or(ApiError::NotFound)?;
         runtime::remove_container(&self.docker, name).await?;
         runtime::remove_image(&self.docker, name).await;
+        self.delete_snapshots(name).await?;
         repo::delete(&self.db, name).await?;
         package_tokens::revoke(&self.db, name).await?;
         crate::pages::delete_for_package(&self.db, name).await?;
@@ -286,8 +297,13 @@ impl Manager {
 }
 
 fn parse_row(row: &PackageRow) -> Result<(Manifest, Vec<String>), ApiError> {
-    let manifest = Manifest::parse(&row.manifest).map_err(ApiError::internal)?;
-    let permissions = serde_json::from_str(&row.permissions).map_err(ApiError::internal)?;
+    parse(&row.manifest, &row.permissions)
+}
+
+/// A stored manifest and its granted permissions (a JSON array).
+fn parse(manifest: &str, permissions: &str) -> Result<(Manifest, Vec<String>), ApiError> {
+    let manifest = Manifest::parse(manifest).map_err(ApiError::internal)?;
+    let permissions = serde_json::from_str(permissions).map_err(ApiError::internal)?;
     Ok((manifest, permissions))
 }
 
@@ -304,20 +320,21 @@ fn view(row: PackageRow, states: &HashMap<String, String>) -> Result<PackageView
         port: manifest.port,
         data_dir: manifest.data_dir,
         permissions,
-        installed_at: row.installed_at,
-        updated_at: row.updated_at,
+        installed_at: utc(&row.installed_at),
+        updated_at: utc(&row.updated_at),
     })
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route(
             "/",
             // Packages carry whole Docker images; the upload is streamed to disk, not buffered.
             get(list).post(install).layer(DefaultBodyLimit::disable()),
         )
         .route("/{name}", get(show).delete(delete))
-        .route("/{name}/icon", get(icon))
+        .route("/{name}/icon", get(icon));
+    snapshots::routes(router)
 }
 
 async fn list(
@@ -349,7 +366,7 @@ async fn install(
     while let Some(mut field) = multipart.next_field().await.map_err(bad_multipart)? {
         match field.name() {
             Some("file") => {
-                let file = state.packages.upload_file()?;
+                let file = state.packages.temp_file("upload-", ".brx")?;
                 let mut writer = tokio::fs::File::from_std(file.reopen()?);
                 while let Some(chunk) = field.chunk().await.map_err(bad_multipart)? {
                     writer.write_all(&chunk).await?;

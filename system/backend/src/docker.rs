@@ -17,7 +17,8 @@ use bollard::{
 pub const SYSTEM_LABEL: &str = "brxsys.system";
 /// Label holding the name of the package a Docker object belongs to.
 pub const PACKAGE_LABEL: &str = "brxsys.pkg";
-/// Label telling apart the system's volumes: `data` (a package's) or `shared`.
+/// Label telling apart the system's volumes (`data` of a package, or `shared`) and its helper
+/// containers (`helper`).
 pub const TYPE_LABEL: &str = "brxsys.type";
 /// Packages reach the system on the package network by this name.
 pub const SYSTEM_ALIAS: &str = "brxsys-system";
@@ -29,6 +30,8 @@ pub struct Docker {
     network: String,
     network_id: String,
     storage: Option<Storage>,
+    /// The system's own image, for short-lived helper containers that need a shell.
+    helper_image: Option<String>,
 }
 
 /// Where package data lives. It follows how the system's own data dir is stored.
@@ -98,6 +101,7 @@ impl Docker {
             network,
             network_id,
             storage,
+            helper_image: container.and_then(|container| container.image),
         })
     }
 
@@ -124,6 +128,11 @@ impl Docker {
     /// Where package data lives, `None` if the data dir's storage isn't supported.
     pub fn storage(&self) -> Option<&Storage> {
         self.storage.as_ref()
+    }
+
+    /// The image helper containers run, `None` when the system isn't in a container.
+    pub fn helper_image(&self) -> Option<&str> {
+        self.helper_image.as_deref()
     }
 }
 

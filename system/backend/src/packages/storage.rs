@@ -24,31 +24,36 @@ pub const SHARED_DIR: &str = "/shared";
 
 /// The package's data dir and the shared dir, as container mounts. Creates them if missing.
 pub async fn mounts(docker: &Docker, manifest: &Manifest) -> Result<Vec<Mount>, ApiError> {
-    let name = &manifest.name;
+    Ok(vec![
+        data_mount(docker, &manifest.name, &manifest.data_dir).await?,
+        mount(docker, Path::new("shared"), "shared", None, SHARED_DIR).await?,
+    ])
+}
+
+/// The package's data dir mounted at `target`. Creates it if missing.
+pub async fn data_mount(docker: &Docker, package: &str, target: &str) -> Result<Mount, ApiError> {
+    let dir = Path::new("pkg").join(package);
+    mount(docker, &dir, "data", Some(package), target).await
+}
+
+/// One storage location: `dir` in the data dir when it's a bind mount, else the volume of `kind`.
+async fn mount(
+    docker: &Docker,
+    dir: &Path,
+    kind: &str,
+    package: Option<&str>,
+    target: &str,
+) -> Result<Mount, ApiError> {
     match docker.storage() {
         None => Err(ApiError::internal(
             "packages have no storage: the system's data dir must be a bind mount or a local volume",
         )),
         Some(Storage::Bind { host, local }) => {
-            let data = Path::new("pkg").join(name);
-            let shared = Path::new("shared");
-            // Created here rather than by Docker, which would create them owned by root.
-            for dir in [data.as_path(), shared] {
-                tokio::fs::create_dir_all(local.join(dir)).await?;
-            }
-            Ok(vec![
-                bind(&host.join(data), &manifest.data_dir),
-                bind(&host.join(shared), SHARED_DIR),
-            ])
+            // Created here rather than by Docker, which would create it owned by root.
+            tokio::fs::create_dir_all(local.join(dir)).await?;
+            Ok(bind(&host.join(dir), target))
         }
-        Some(Storage::Volume) => {
-            let data = ensure_volume(docker, "data", Some(name)).await?;
-            let shared = ensure_volume(docker, "shared", None).await?;
-            Ok(vec![
-                volume(data, &manifest.data_dir),
-                volume(shared, SHARED_DIR),
-            ])
-        }
+        Some(Storage::Volume) => Ok(volume(ensure_volume(docker, kind, package).await?, target)),
     }
 }
 

@@ -12,7 +12,13 @@ use sea_query::{Expr, ExprTrait, Iden, OnConflict, Order, Query};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 
-use crate::{AppState, auth::Caller, db::BuildSqlite, error::ApiError, packages::is_valid_name};
+use crate::{
+    AppState,
+    auth::Caller,
+    db::{BuildSqlite, utc},
+    error::ApiError,
+    packages::is_valid_name,
+};
 
 const MAX_TITLE_LEN: usize = 64;
 const MAX_PATH_LEN: usize = 1024;
@@ -78,11 +84,6 @@ impl From<PageRow> for PageView {
             title: row.title,
         }
     }
-}
-
-/// SQLite's `CURRENT_TIMESTAMP` is UTC without a zone; make it RFC 3339.
-fn utc(timestamp: &str) -> String {
-    format!("{}Z", timestamp.replacen(' ', "T", 1))
 }
 
 pub fn router() -> Router<AppState> {

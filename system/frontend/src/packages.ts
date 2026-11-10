@@ -1,3 +1,4 @@
+import type { Tone } from '@brxsys/ui-kit'
 import { ApiError } from './api'
 
 export type Package = {
@@ -12,6 +13,43 @@ export type Package = {
   status: string
   installed_at: string
   updated_at: string
+}
+
+/** A package's image and data saved together, see `backend/src/packages/snapshots.rs`. */
+export type Snapshot = {
+  id: number
+  package: string
+  label: string | null
+  /** The package's version in the snapshot. */
+  version: string
+  /** Size of the saved data, in bytes. */
+  size: number
+  created_at: string
+}
+
+export type SnapshotList = {
+  /** How many snapshots a package can keep. */
+  limit: number
+  /** Newest first. */
+  snapshots: Snapshot[]
+}
+
+/** How a container state reads in the UI. */
+export function statusPill(status: string): { tone: Tone; label: string } {
+  switch (status) {
+    case 'running':
+      return { tone: 'green', label: 'Running' }
+    case 'restarting':
+      return { tone: 'peach', label: 'Restarting' }
+    case 'created':
+    case 'exited':
+      return { tone: 'neutral', label: 'Stopped' }
+    case 'missing':
+    case 'dead':
+      return { tone: 'rose', label: 'Not running' }
+    default:
+      return { tone: 'neutral', label: status.charAt(0).toUpperCase() + status.slice(1) }
+  }
 }
 
 /** What each permission a package can request lets it do, shown before granting it. */
