@@ -50,7 +50,13 @@ use tokio::{
 };
 
 use self::flow::{Credit, Inbox, MAX_FRAME};
-use crate::{AppState, auth::Caller, error::ApiError, packages::Manifest};
+use crate::{
+    AppState,
+    auth::Caller,
+    error::ApiError,
+    labels::{LabelQuery, Labels},
+    packages::Manifest,
+};
 
 /// The protocol's version. Version 2 added flow control.
 const PROTOCOL: u32 = 2;
@@ -194,6 +200,8 @@ struct TunnelInfo {
     /// Who connected it: the user owning the API token, or a package.
     connected_by: String,
     connected_at: String,
+    /// From the manifest.
+    labels: Labels,
 }
 
 #[derive(Serialize)]
@@ -561,12 +569,18 @@ pub fn router() -> Router<AppState> {
         .route("/{name}", delete(disconnect))
 }
 
-async fn list(_caller: Caller, State(state): State<AppState>) -> Json<Vec<TunnelView>> {
+/// Every connected tunnel, or those with the labels asked for, like the packages list.
+async fn list(
+    _caller: Caller,
+    State(state): State<AppState>,
+    labels: LabelQuery,
+) -> Json<Vec<TunnelView>> {
     Json(
         state
             .tunnels
             .list()
             .iter()
+            .filter(|tunnel| labels.matches(&tunnel.info.labels))
             .map(|tunnel| tunnel.view())
             .collect(),
     )
@@ -621,6 +635,7 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
         version: manifest.version.clone(),
         connected_by: caller.name().to_owned(),
         connected_at: rfc3339(SystemTime::now()),
+        labels: manifest.labels.clone(),
     };
     let tunnel = Arc::new(Tunnel::new(info, control, data));
     // A restarted dev client may connect before the server noticed the old connection is gone.

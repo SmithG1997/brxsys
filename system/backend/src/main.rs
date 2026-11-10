@@ -2,6 +2,7 @@ mod auth;
 mod db;
 mod docker;
 mod error;
+mod labels;
 mod packages;
 mod pages;
 mod proxy;

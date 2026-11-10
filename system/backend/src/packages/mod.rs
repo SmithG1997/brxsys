@@ -35,6 +35,7 @@ use crate::{
     db::utc,
     docker::Docker,
     error::ApiError,
+    labels::{LabelQuery, Labels},
     tunnels,
 };
 
@@ -65,6 +66,8 @@ pub struct PackageView {
     data_dir: String,
     /// Granted permissions.
     permissions: Vec<String>,
+    /// From the manifest.
+    labels: Labels,
     icon_url: String,
     /// The container's state (`running`, `exited`, ...), `missing`, `restarting` while a restart
     /// after a crash waits, or `crashed` when it crashed too often and was left stopped.
@@ -355,6 +358,7 @@ impl Manager {
             port: manifest.port,
             data_dir: manifest.data_dir,
             permissions,
+            labels: manifest.labels,
             installed_at: utc(&row.installed_at),
             updated_at: utc(&row.updated_at),
         })
@@ -373,11 +377,15 @@ pub fn router() -> Router<AppState> {
     supervisor::routes(snapshots::routes(router))
 }
 
+/// Every package, or those with the labels asked for (`?label=<key>` or `?label=<key>=<value>`).
 async fn list(
     _caller: Caller,
     State(state): State<AppState>,
+    labels: LabelQuery,
 ) -> Result<Json<Vec<PackageView>>, ApiError> {
-    Ok(Json(state.packages.list().await?))
+    let mut packages = state.packages.list().await?;
+    packages.retain(|package| labels.matches(&package.labels));
+    Ok(Json(packages))
 }
 
 async fn show(

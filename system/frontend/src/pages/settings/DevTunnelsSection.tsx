@@ -23,6 +23,8 @@ export type DevTunnel = {
   /** Who connected it. */
   connected_by: string
   connected_at: string
+  /** From the manifest, like a package's. */
+  labels: Record<string, string>
   open_requests: number
 }
 

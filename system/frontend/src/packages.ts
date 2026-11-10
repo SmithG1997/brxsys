@@ -8,6 +8,8 @@ export type Package = {
   data_dir: string
   /** Granted permissions. */
   permissions: string[]
+  /** From the manifest, for packages to find each other by. */
+  labels: Record<string, string>
   icon_url: string
   /**
    * Docker container state (`running`, `exited`, ...), `missing`, `restarting` while it's restarted

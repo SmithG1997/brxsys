@@ -1,6 +1,7 @@
 use serde::Deserialize;
 
 use super::storage::SHARED_DIR;
+use crate::labels::{self, Labels};
 
 /// Permissions a manifest may request. Each needs an explicit grant at install.
 pub const KNOWN_PERMISSIONS: &[&str] = &["docker"];
@@ -20,6 +21,9 @@ pub struct Manifest {
     pub data_dir: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Free-form, for packages to find each other by (see `labels.rs`).
+    #[serde(default)]
+    pub labels: Labels,
 }
 
 fn default_data_dir() -> String {
@@ -65,7 +69,7 @@ impl Manifest {
         {
             return Err(format!("unknown permission {unknown:?}"));
         }
-        Ok(())
+        labels::validate(&self.labels)
     }
 }
 
@@ -111,6 +115,7 @@ mod tests {
                 .unwrap();
         assert_eq!(manifest.data_dir, "/data");
         assert!(manifest.permissions.is_empty());
+        assert!(manifest.labels.is_empty());
 
         assert!(Manifest::parse(r#"{"name":"hi","version":"1","port":0,"icon":"i.svg"}"#).is_err());
         assert!(
@@ -128,6 +133,16 @@ mod tests {
         assert!(
             Manifest::parse(
                 r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","data_dir":"/shared/"}"#
+            )
+            .is_err()
+        );
+
+        let labelled =
+            r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","labels":{"a.b":"1"}}"#;
+        assert_eq!(Manifest::parse(labelled).unwrap().labels["a.b"], "1");
+        assert!(
+            Manifest::parse(
+                r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","labels":{"A":"1"}}"#
             )
             .is_err()
         );
