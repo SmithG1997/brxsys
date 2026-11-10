@@ -2,7 +2,7 @@ use std::{env, path::PathBuf};
 
 /// Settings from the environment (see the README).
 pub struct Config {
-    /// The system's address, e.g. `http://brxsys-system:8080`.
+    /// The system's address, e.g. `http://brxsys-system:8080` or `https://brxsys.example.com`.
     pub server: String,
     pub token: String,
     /// The app being developed, e.g. `http://app:8080`.
@@ -15,9 +15,9 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let server = required("BRXSYS_SERVER")?.trim_end_matches('/').to_owned();
-        if !server.starts_with("http://") {
+        if !server.starts_with("http://") && !server.starts_with("https://") {
             return Err(format!(
-                "BRXSYS_SERVER must be an http:// URL, got {server:?}"
+                "BRXSYS_SERVER must be an http:// or https:// URL, got {server:?}"
             ));
         }
         let target = required("TARGET")?.trim_end_matches('/').to_owned();
@@ -35,12 +35,14 @@ impl Config {
         })
     }
 
-    /// The tunnel's WebSocket endpoint.
+    /// The tunnel's WebSocket endpoint: `wss://` for an `https://` server, checked against the
+    /// public root certificates.
     pub fn tunnel_url(&self) -> String {
-        format!(
-            "ws://{}/api/tunnels/connect",
-            self.server.trim_start_matches("http://")
-        )
+        let (scheme, host) = match self.server.strip_prefix("https://") {
+            Some(host) => ("wss", host),
+            None => ("ws", self.server.trim_start_matches("http://")),
+        };
+        format!("{scheme}://{host}/api/tunnels/connect")
     }
 
     /// The manifest as sent to the server, with the name prefix applied. Read on every connect,

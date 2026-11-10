@@ -9,7 +9,7 @@ while the dev client is connected; it reconnects on its own.
 
 | Variable           | Example                         | |
 |--------------------|---------------------------------|-|
-| `BRXSYS_SERVER`    | `http://brxsys-system:8080`     | The system's address. |
+| `BRXSYS_SERVER`    | `http://brxsys-system:8080`     | The system's address. With `https://`, the tunnel uses `wss://` and needs a publicly trusted certificate. |
 | `BRXSYS_API_TOKEN` | `bxu_...`                       | A personal API token (system settings → API tokens). |
 | `TARGET`           | `http://app:8080`               | The app, as the dev client reaches it. |
 | `MANIFEST`         | `/manifest.json` (default)      | The app's `manifest.json`, mounted in. |
