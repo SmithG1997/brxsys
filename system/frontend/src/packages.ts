@@ -73,6 +73,10 @@ export const PERMISSIONS: Record<string, { label: string; description: string }>
     label: 'Docker host access',
     description: 'It can control the whole system, including other packages.',
   },
+  privileged: {
+    label: 'Privileged container',
+    description: 'It runs with full access to the host, e.g. to run containers of its own.',
+  },
 }
 
 /** Thrown when the package requests permissions that weren't granted. */

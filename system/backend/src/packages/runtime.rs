@@ -249,11 +249,9 @@ async fn create(
 ) -> Result<(), ApiError> {
     let name = &manifest.name;
     let container = container_name(name);
+    let granted = |permission: &str| permissions.iter().any(|granted| granted == permission);
 
-    if permissions
-        .iter()
-        .any(|permission| permission == manifest::DOCKER_HOST_ACCESS)
-    {
+    if granted(manifest::DOCKER_HOST_ACCESS) {
         mounts.push(storage::bind(DOCKER_SOCKET.as_ref(), DOCKER_SOCKET));
     }
 
@@ -275,6 +273,7 @@ async fn create(
             mounts: Some(mounts),
             network_mode: Some(docker.network().into()),
             restart_policy: Some(no_restart()),
+            privileged: Some(granted(manifest::PRIVILEGED)),
             ..Default::default()
         }),
         ..Default::default()

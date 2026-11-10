@@ -7,8 +7,13 @@ use crate::labels::{self, Labels};
 /// package controls the host's Docker: other packages, the system, and in effect the host.
 pub const DOCKER_HOST_ACCESS: &str = "docker_host_access";
 
+/// The container runs privileged: all capabilities and devices, no seccomp or AppArmor profile, a
+/// writable /sys and cgroup tree. For a package that runs containers of its own (e.g. Incus); it
+/// can take over the host.
+pub const PRIVILEGED: &str = "privileged";
+
 /// Permissions a manifest may request. Each needs an explicit grant at install.
-pub const KNOWN_PERMISSIONS: &[&str] = &[DOCKER_HOST_ACCESS];
+pub const KNOWN_PERMISSIONS: &[&str] = &[DOCKER_HOST_ACCESS, PRIVILEGED];
 
 /// `manifest.json` in a package. Unknown fields are ignored, so newer packages still install.
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +133,11 @@ mod tests {
             )
             .is_err()
         );
+        let manifest = Manifest::parse(
+            r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","permissions":["docker_host_access","privileged"]}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.permissions, [DOCKER_HOST_ACCESS, PRIVILEGED]);
         assert!(
             Manifest::parse(
                 r#"{"name":"hi","version":"1","port":80,"icon":"i.svg","data_dir":"rel"}"#
