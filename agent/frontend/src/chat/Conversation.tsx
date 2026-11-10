@@ -2,6 +2,7 @@ import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
 import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { messageText, messageThinking, type Message } from '../api'
+import { Markdown } from './Markdown'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
@@ -123,7 +124,13 @@ function Bubble({
             writing && 'chat-bubble--writing',
           )}
         >
-          {text || <span className="chat-dots" aria-label="Writing" />}
+          {!text ? (
+            <span className="chat-dots" aria-label="Writing" />
+          ) : role === 'assistant' ? (
+            <Markdown text={text} />
+          ) : (
+            text
+          )}
         </div>
       )}
     </>
