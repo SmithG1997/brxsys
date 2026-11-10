@@ -6,6 +6,7 @@ mod providers;
 mod runs;
 mod sessions;
 mod shared;
+mod skills;
 mod system;
 mod system_api;
 mod tools;
@@ -101,6 +102,10 @@ async fn main() {
     let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
     let shared_dir = PathBuf::from(env::var_os("SHARED_DIR").unwrap_or_else(|| "/shared".into()));
 
+    let shared = shared::Shared::new(shared_dir);
+    let skills = skills::Skills::new(shared.clone());
+    skills.install();
+
     let db = db::open(&data_dir.join("state.db"))
         .await
         .expect("failed to open the database");
@@ -115,7 +120,7 @@ async fn main() {
     let state = AppState {
         db,
         providers: providers::Providers::new(system_api.clone()),
-        tools: tools::Tools::new(system_api, shared::Shared::new(shared_dir)),
+        tools: tools::Tools::new(system_api, shared, skills),
         runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))

@@ -1,4 +1,4 @@
-//! A run's tools: the agent's own (see `shared.rs`), and those from packages (or dev tunnels) with
+//! A run's tools: the agent's own (see `shared.rs` and `skills.rs`), and those from packages (or dev tunnels) with
 //! the `brxsys.ai-tools` label, called through the system's proxy (see `brxsys-tool-api`). They're
 //! looked up at the start of each run, so a run has the same tools throughout, and a package that
 //! doesn't answer is left out of it.
@@ -10,7 +10,11 @@ use brxsys_tool_api::{Content, LABEL, TOOLS_PATH, ToolCall, ToolDefinition, Tool
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use crate::{shared::{self, Shared}, system_api::SystemApi};
+use crate::{
+    shared::{self, Shared},
+    skills::{self, Skills},
+    system_api::SystemApi,
+};
 
 /// How long a package gets to list its tools.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,6 +35,7 @@ Leave it out otherwise.";
 pub struct Tools {
     api: SystemApi,
     shared: Shared,
+    skills: Skills,
 }
 
 /// The tools a run has.
@@ -40,24 +45,58 @@ pub struct Toolset {
 }
 
 struct Entry {
-    /// As the model knows it: `<package>_<name>`, or `shared_<name>` for the agent's own.
+    /// As the model knows it: `<package>_<name>`, or `<prefix>_<name>` for the agent's own.
     name: String,
-    /// `None` for the agent's own.
-    package: Option<String>,
+    source: Source,
     definition: ToolDefinition,
     /// Whether the model is given the approval field (it isn't when the tool always needs
     /// approval, or has a field of that name itself).
     asks: bool,
 }
 
+/// Where a tool comes from.
+#[derive(Clone)]
+enum Source {
+    Own(Own),
+    Package(String),
+}
+
+/// The agent's own tools, by what they work on.
+#[derive(Clone, Copy, Debug)]
+enum Own {
+    Shared,
+    Skills,
+}
+
+impl Own {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Shared => shared::NAME,
+            Self::Skills => skills::NAME,
+        }
+    }
+}
+
 impl Tools {
-    pub fn new(api: SystemApi, shared: Shared) -> Self {
-        Self { api, shared }
+    pub fn new(api: SystemApi, shared: Shared, skills: Skills) -> Self {
+        Self {
+            api,
+            shared,
+            skills,
+        }
+    }
+
+    pub fn skills(&self) -> &Skills {
+        &self.skills
     }
 
     /// The agent's own tools and those the packages have now.
     pub async fn discover(&self) -> Toolset {
-        Toolset::new(shared::definitions(), self.packages().await)
+        let own = vec![
+            (Own::Shared, shared::definitions()),
+            (Own::Skills, skills::definitions()),
+        ];
+        Toolset::new(own, self.packages().await)
     }
 
     async fn packages(&self) -> Vec<(String, Vec<ToolDefinition>)> {
@@ -115,8 +154,14 @@ impl Tools {
         {
             fields.remove(APPROVAL_FIELD);
         }
-        let Some(package) = &entry.package else {
-            return self.shared.call(&entry.definition.name, input).await;
+        let package = match &entry.source {
+            Source::Own(Own::Shared) => {
+                return self.shared.call(&entry.definition.name, input).await;
+            }
+            Source::Own(Own::Skills) => {
+                return self.skills.call(&entry.definition.name, input).await;
+            }
+            Source::Package(package) => package,
         };
         let output = self
             .send(package, &entry.definition.name, &input, session, user)
@@ -166,26 +211,34 @@ impl Tools {
 }
 
 impl Toolset {
-    /// The agent's own tools under `shared_<name>`, then each package's under `<package>_<name>`;
-    /// the first of two with the same name wins.
-    fn new(own: Vec<ToolDefinition>, packages: Vec<(String, Vec<ToolDefinition>)>) -> Self {
+    /// The agent's own tools under `<prefix>_<name>`, then each package's under
+    /// `<package>_<name>`; the first of two with the same name wins.
+    fn new(
+        own: Vec<(Own, Vec<ToolDefinition>)>,
+        packages: Vec<(String, Vec<ToolDefinition>)>,
+    ) -> Self {
         let mut names = HashSet::new();
         let mut tools = Vec::new();
-        let sources = std::iter::once((None, own))
-            .chain(packages.into_iter().map(|(package, list)| (Some(package), list)));
-        for (package, definitions) in sources {
+        let sources = own
+            .into_iter()
+            .map(|(own, list)| (Source::Own(own), list))
+            .chain(packages.into_iter().map(|(package, list)| (Source::Package(package), list)));
+        for (source, definitions) in sources {
+            let prefix = match &source {
+                Source::Own(own) => own.prefix().to_owned(),
+                Source::Package(package) => package.clone(),
+            };
             for definition in definitions {
-                let prefix = package.as_deref().unwrap_or(shared::NAME);
-                let name = exposed_name(prefix, &definition.name);
+                let name = exposed_name(&prefix, &definition.name);
                 if definition.name.is_empty() || !names.insert(name.clone()) {
-                    tracing::warn!(package = prefix, tool = definition.name, "skipping a tool");
+                    tracing::warn!(prefix, tool = definition.name, "skipping a tool");
                     continue;
                 }
                 let asks = !definition.requires_approval
                     && definition.input_schema["properties"].get(APPROVAL_FIELD).is_none();
                 tools.push(Entry {
                     name,
-                    package: package.clone(),
+                    source: source.clone(),
                     definition,
                     asks,
                 });
@@ -295,7 +348,7 @@ mod tests {
     #[test]
     fn names_tools_by_package() {
         let toolset = Toolset::new(
-            vec![tool("list")],
+            vec![(Own::Shared, vec![tool("list")])],
             vec![
                 ("dev_sandbox".into(), vec![tool("shell"), tool("read.file"), tool("")]),
                 ("sandbox".into(), vec![tool("shell")]),
@@ -309,7 +362,7 @@ mod tests {
             names,
             ["dev_sandbox_read_file", "dev_sandbox_shell", "sandbox_shell", "shared_list"]
         );
-        assert!(toolset.tools.iter().any(|entry| entry.package.is_none()));
+        assert!(matches!(toolset.tools[3].source, Source::Own(Own::Shared)));
         assert_eq!(toolset.tools.len(), 4);
         assert_eq!(exposed_name(&"p".repeat(70), "x").len(), MAX_NAME_LEN);
     }

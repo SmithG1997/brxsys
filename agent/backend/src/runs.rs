@@ -77,12 +77,13 @@ impl Approvals {
         }
     }
 
-    fn system_prompt(self) -> String {
+    /// The system prompt, with what it says about skills.
+    fn system_prompt(self, skills: &str) -> String {
         let rules = match self {
             Self::Normal => NORMAL,
             Self::Relaxed => RELAXED,
         };
-        format!("{SYSTEM_PROMPT} {rules}")
+        format!("{SYSTEM_PROMPT} {rules}\n\n{skills}")
     }
 }
 
@@ -379,6 +380,7 @@ impl Run {
             Err(err) => return Some(format!("a stored message couldn't be read: {err}")),
         };
         let toolset = context.tools.discover().await;
+        let system = request.approvals.system_prompt(&context.tools.skills().prompt().await);
         let session = request.session;
 
         for round in 0.. {
@@ -390,7 +392,7 @@ impl Run {
             let body = MessagesRequest {
                 model: request.model.clone(),
                 effort: request.effort,
-                system: Some(request.approvals.system_prompt()),
+                system: Some(system.clone()),
                 messages: messages.clone(),
                 tools: toolset.definitions(),
                 // Lets the provider continue its own session for this one.

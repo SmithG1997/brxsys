@@ -157,19 +157,19 @@ struct ReadInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WriteInput {
-    path: String,
-    content: String,
+pub struct WriteInput {
+    pub path: String,
+    pub content: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditInput {
-    path: String,
-    old_text: String,
-    new_text: String,
+pub struct EditInput {
+    pub path: String,
+    pub old_text: String,
+    pub new_text: String,
     #[serde(default)]
-    replace_all: bool,
+    pub replace_all: bool,
 }
 
 #[derive(Deserialize)]
@@ -192,10 +192,10 @@ struct MoveInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeleteInput {
-    path: String,
+pub struct DeleteInput {
+    pub path: String,
     #[serde(default)]
-    recursive: bool,
+    pub recursive: bool,
 }
 
 fn input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, String> {
@@ -223,7 +223,7 @@ impl Shared {
             "list" => self.list(input(value)?),
             "read_file" => self.read_file(input(value)?),
             "write_file" => self.write_file(input(value)?),
-            "edit_file" => self.edit_file(input(value)?),
+            "edit_file" => self.edit_file(input(value)?, |_| Ok(())),
             "search" => self.search(input(value)?),
             "move" => self.move_entry(input(value)?),
             "delete" => self.delete(input(value)?),
@@ -286,6 +286,46 @@ impl Shared {
         Ok(local)
     }
 
+    /// A text file's contents.
+    pub fn read_text(&self, path: &str) -> Result<String, String> {
+        text_file(&self.resolve(path, true)?, path)
+    }
+
+    pub fn exists(&self, path: &str) -> bool {
+        self.resolve(path, false)
+            .is_ok_and(|local| fs::symlink_metadata(local).is_ok())
+    }
+
+    /// The directories in a directory, by name; none when it isn't there.
+    pub fn dirs(&self, path: &str) -> Result<Vec<String>, String> {
+        let dir = self.resolve(path, true)?;
+        let mut dirs = Vec::new();
+        match walk(&dir, Path::new(""), false, &mut |rel, meta| {
+            if meta.is_dir() {
+                dirs.push(rel.display().to_string());
+            }
+            true
+        }) {
+            Ok(_) => Ok(dirs),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(dirs),
+            Err(err) => Err(failed(path, err)),
+        }
+    }
+
+    /// The files under a directory, by their paths in it, up to [`MAX_ENTRIES`].
+    pub fn files(&self, path: &str) -> Result<Vec<String>, String> {
+        let dir = self.resolve(path, true)?;
+        let mut files = Vec::new();
+        walk(&dir, Path::new(""), true, &mut |rel, meta| {
+            if !meta.is_dir() {
+                files.push(rel.display().to_string());
+            }
+            files.len() < MAX_ENTRIES
+        })
+        .map_err(|err| failed(path, err))?;
+        Ok(files)
+    }
+
     fn list(&self, input: ListInput) -> Result<String, String> {
         let dir = self.resolve(&input.path, true)?;
         if !fs::metadata(&dir).map_err(|err| failed(&input.path, err))?.is_dir() {
@@ -326,7 +366,7 @@ impl Shared {
         ))
     }
 
-    fn write_file(&self, input: WriteInput) -> Result<String, String> {
+    pub fn write_file(&self, input: WriteInput) -> Result<String, String> {
         let file = self.resolve(&input.path, true)?;
         if input.content.len() as u64 > MAX_FILE_BYTES {
             return Err(format!("that's more than {MAX_FILE_BYTES} bytes"));
@@ -339,7 +379,12 @@ impl Shared {
         Ok(format!("wrote {}", input.path))
     }
 
-    fn edit_file(&self, input: EditInput) -> Result<String, String> {
+    /// Edits a file, if `check` takes the edited text.
+    pub fn edit_file(
+        &self,
+        input: EditInput,
+        check: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<String, String> {
         if input.old_text.is_empty() {
             return Err("old_text is empty".into());
         }
@@ -363,6 +408,7 @@ impl Shared {
             }
         }
         let edited = text.replace(&input.old_text, &input.new_text);
+        check(&edited)?;
         fs::write(&file, edited).map_err(|err| failed(&input.path, err))?;
         Ok(format!(
             "edited {}: {count} replacement{}",
@@ -436,7 +482,7 @@ impl Shared {
         Ok(format!("moved {} to {}", input.from, input.to))
     }
 
-    fn delete(&self, input: DeleteInput) -> Result<String, String> {
+    pub fn delete(&self, input: DeleteInput) -> Result<String, String> {
         let path = self.resolve_inner(&input.path)?;
         let meta = fs::symlink_metadata(&path).map_err(|err| failed(&input.path, err))?;
         let deleted = match (meta.is_dir(), input.recursive) {

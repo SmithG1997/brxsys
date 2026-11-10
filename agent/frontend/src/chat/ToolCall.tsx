@@ -90,10 +90,14 @@ export function ToolCall({
 /** The input in a line: what it's most about (a command, a path), else its text values. */
 function summary(input: Record<string, unknown>): string {
   const vm = typeof input.vm === 'string' ? `${input.vm}: ` : ''
+  const name = typeof input.name === 'string' ? input.name.trim() : ''
   for (const key of ['command', 'path', 'text']) {
     const value = input[key]
-    if (typeof value === 'string' && value.trim()) return vm + value.trim().split('\n', 1)[0]
+    if (typeof value === 'string' && value.trim()) {
+      return vm + (name ? `${name}: ` : '') + value.trim().split('\n', 1)[0]
+    }
   }
+  if (name) return vm + name
   return Object.entries(input)
     .filter(([key]) => key !== 'approval')
     .map(([, value]) => value)
