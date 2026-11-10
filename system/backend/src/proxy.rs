@@ -21,7 +21,11 @@ use hyper_util::{
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{AppState, tunnels::Tunnel};
+use crate::{
+    AppState,
+    auth::{self, Caller},
+    tunnels::Tunnel,
+};
 
 pub type HttpClient = Client<HttpConnector, Body>;
 
@@ -70,12 +74,23 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
         (None, None) => return (StatusCode::NOT_FOUND, "No such package.").into_response(),
     };
     let prefix = format!("{PREFIX}{name}");
+    // Browsers can't set headers on a WebSocket, so the token may come as `?token=`. It's taken
+    // out of the query either way, so it doesn't end up in the package's logs.
+    let (query, query_token) = take_query_token(uri.query());
     let path_and_query = format!(
         "/{rest}{}",
-        uri.query()
-            .map(|query| format!("?{query}"))
-            .unwrap_or_default()
+        query.map(|query| format!("?{query}")).unwrap_or_default()
     );
+    let caller = match auth::bearer_token(req.headers()).or(query_token.as_deref()) {
+        // An invalid token is no reason to block: the request goes on as anonymous.
+        Some(token) => Caller::from_token(&state, token)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "couldn't check a token; forwarding as anonymous");
+                None
+            }),
+        None => None,
+    };
 
     let peer = req
         .extensions()
@@ -92,6 +107,9 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
     let headers = req.headers_mut();
     remove_hop_by_hop(headers);
     remove_identity_headers(headers);
+    if let Some(caller) = &caller {
+        set_identity_headers(headers, caller);
+    }
     if let Some(protocol) = &upgrade {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(UPGRADE, protocol.clone());
@@ -253,6 +271,44 @@ fn remove_identity_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// Tells the package who is calling: the user, and the package the call comes from (the package
+/// itself for its own page, another one when packages call each other).
+fn set_identity_headers(headers: &mut HeaderMap, caller: &Caller) {
+    if let Some(user) = caller.user() {
+        headers.insert("x-brxsys-user", HeaderValue::from(user.id));
+        if let Ok(username) = HeaderValue::from_str(&user.username) {
+            headers.insert("x-brxsys-username", username);
+        }
+    }
+    if let Some(package) = caller.package()
+        && let Ok(package) = HeaderValue::from_str(package)
+    {
+        headers.insert("x-brxsys-source-pkg", package);
+    }
+}
+
+/// Splits the `token` parameter off a query: (the rest of the query, the token).
+fn take_query_token(query: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(query) = query else {
+        return (None, None);
+    };
+    let mut token = None;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|pair| match pair.strip_prefix("token=") {
+            Some(value) => {
+                if token.is_none() && !value.is_empty() {
+                    token = Some(value.to_owned());
+                }
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let rest = (!rest.is_empty()).then(|| rest.join("&"));
+    (rest, token)
+}
+
 /// Points a redirect from the package back under its prefix. Handles root-relative paths and
 /// absolute URLs to the package itself (by the browser's host or, for a container, its address on
 /// the network).
@@ -288,6 +344,19 @@ fn rewrite_location(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_the_token_out_of_the_query() {
+        let take = |query| take_query_token(Some(query));
+        assert_eq!(take("token=abc"), (None, Some("abc".into())));
+        assert_eq!(
+            take("a=1&token=abc&b=2"),
+            (Some("a=1&b=2".into()), Some("abc".into()))
+        );
+        assert_eq!(take("a=1&tokens=x"), (Some("a=1&tokens=x".into()), None));
+        assert_eq!(take("token="), (None, None));
+        assert_eq!(take_query_token(None), (None, None));
+    }
 
     fn rewrite(location: &str) -> Option<String> {
         let host = HeaderValue::from_static("localhost:8080");

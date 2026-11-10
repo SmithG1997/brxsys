@@ -2,7 +2,7 @@ mod system;
 
 use std::{env, net::SocketAddr, path::PathBuf};
 
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, http::HeaderMap, routing::get};
 use serde::Serialize;
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -23,8 +23,40 @@ async fn health() -> Json<Health> {
     })
 }
 
+#[derive(Serialize)]
+struct User {
+    id: i64,
+    username: String,
+}
+
+#[derive(Serialize)]
+struct Me {
+    /// The signed-in user, when the call carries their token.
+    user: Option<User>,
+    /// The package the call comes from: this one for its own page.
+    source_package: Option<String>,
+}
+
+/// Who is calling, as the system's proxy says in the `X-Brxsys-*` headers.
+async fn me(headers: HeaderMap) -> Json<Me> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let user = header("x-brxsys-user")
+        .and_then(|id| id.parse().ok())
+        .zip(header("x-brxsys-username"))
+        .map(|(id, username)| User {
+            id,
+            username: username.to_owned(),
+        });
+    Json(Me {
+        user,
+        source_package: header("x-brxsys-source-pkg").map(str::to_owned),
+    })
+}
+
 fn app(static_dir: Option<PathBuf>) -> Router {
-    let api = Router::new().route("/health", get(health));
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/me", get(me));
     let router = Router::new().nest("/api", api);
 
     // In dev, Vite serves the frontend and proxies /api here.

@@ -1,4 +1,5 @@
 packages:
   - ui-kit
+  - client
   - system/frontend
   - demo-app/frontend

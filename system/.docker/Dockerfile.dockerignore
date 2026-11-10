@@ -4,6 +4,7 @@
 !pnpm-lock.yaml
 !pnpm-workspace.yaml
 !ui-kit
+!client
 !system/backend
 !system/frontend
 !system/.docker/entrypoint.sh

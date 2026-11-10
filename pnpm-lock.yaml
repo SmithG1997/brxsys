@@ -8,8 +8,13 @@ importers:
 
   .: {}
 
+  client: {}
+
   demo-app/frontend:
     dependencies:
+      '@brxsys/client':
+        specifier: workspace:*
+        version: link:../../client
       '@brxsys/ui-kit':
         specifier: workspace:*
         version: link:../../ui-kit
@@ -44,6 +49,9 @@ importers:
 
   system/frontend:
     dependencies:
+      '@brxsys/client':
+        specifier: workspace:*
+        version: link:../../client
       '@brxsys/ui-kit':
         specifier: workspace:*
         version: link:../../ui-kit

@@ -38,71 +38,108 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/login", post(login))
         .route("/me", get(me))
+        .route("/package-token", post(package_token))
 }
 
 /// Who makes a request, from its `Authorization: Bearer <token>` header: a user (user JWT or
-/// personal API token) or a package (package token). Add it as a handler argument to require
+/// personal API token), a package (package token), or a user inside a package (package-scoped
+/// JWT, e.g. a package page in the shell). Add it as a handler argument to require
 /// authentication. Every caller is allowed the same; the identity says who did what.
 #[derive(Debug, Clone)]
 pub enum Caller {
     User(AuthUser),
     Package(String),
+    PackageUser { user: AuthUser, package: String },
 }
 
 impl Caller {
-    /// The user's or the package's name.
+    /// The user's name, or the package's when there's no user.
     pub fn name(&self) -> &str {
         match self {
-            Self::User(user) => &user.username,
+            Self::User(user) | Self::PackageUser { user, .. } => &user.username,
             Self::Package(package) => package,
         }
     }
+
+    pub fn user(&self) -> Option<&AuthUser> {
+        match self {
+            Self::User(user) | Self::PackageUser { user, .. } => Some(user),
+            Self::Package(_) => None,
+        }
+    }
+
+    pub fn package(&self) -> Option<&str> {
+        match self {
+            Self::Package(package) | Self::PackageUser { package, .. } => Some(package),
+            Self::User(_) => None,
+        }
+    }
+
+    /// Resolves a bearer token. `None` when it isn't valid (unknown, revoked, expired).
+    pub async fn from_token(state: &AppState, token: &str) -> Result<Option<Self>, sqlx::Error> {
+        // The prefix says which kind of token it is; anything else must be a JWT.
+        if token.starts_with(package_tokens::PREFIX) {
+            return Ok(package_tokens::authenticate(&state.db, token)
+                .await?
+                .map(Self::Package));
+        }
+        if token.starts_with(api_tokens::PREFIX) {
+            return Ok(api_tokens::authenticate(&state.db, token)
+                .await?
+                .map(Self::User));
+        }
+        let Some(claims) = state.jwt.verify(token) else {
+            return Ok(None);
+        };
+        let Ok(id) = claims.sub.parse() else {
+            return Ok(None);
+        };
+        let user = AuthUser {
+            id,
+            username: claims.username,
+        };
+        Ok(Some(match claims.pkg {
+            Some(package) => Self::PackageUser { user, package },
+            None => Self::User(user),
+        }))
+    }
 }
 
-/// `user admin` or `package hello_world`, for logs.
+/// `user admin`, `package hello_world` or `user admin in package hello_world`, for logs.
 impl fmt::Display for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::User(user) => write!(f, "user {}", user.username),
             Self::Package(package) => write!(f, "package {package}"),
+            Self::PackageUser { user, package } => {
+                write!(f, "user {} in package {package}", user.username)
+            }
         }
     }
+}
+
+/// The token in an `Authorization: Bearer <token>` header.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
 }
 
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(ApiError::Unauthorized)?;
-        // The prefix says which kind of token it is; anything else must be a user JWT.
-        if token.starts_with(package_tokens::PREFIX) {
-            return package_tokens::authenticate(&state.db, token)
-                .await?
-                .map(Self::Package)
-                .ok_or(ApiError::Unauthorized);
-        }
-        if token.starts_with(api_tokens::PREFIX) {
-            return api_tokens::authenticate(&state.db, token)
-                .await?
-                .map(Self::User)
-                .ok_or(ApiError::Unauthorized);
-        }
-        let claims = state.jwt.verify(token).ok_or(ApiError::Unauthorized)?;
-        let id = claims.sub.parse().map_err(|_| ApiError::Unauthorized)?;
-        Ok(Self::User(AuthUser {
-            id,
-            username: claims.username,
-        }))
+        let token = bearer_token(&parts.headers).ok_or(ApiError::Unauthorized)?;
+        Self::from_token(state, token)
+            .await?
+            .ok_or(ApiError::Unauthorized)
     }
 }
 
-/// A [`Caller`] that is a user. For what belongs to a user account, like its personal API tokens;
-/// a package calling these is refused.
+/// A [`Caller`] with a user, for what belongs to a user account, like its personal API tokens: the
+/// user itself, or the user inside a package (a package page has the same access as the shell).
+/// Packages on their own are refused, as they have no user.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub id: i64,
@@ -114,9 +151,9 @@ impl FromRequestParts<AppState> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         match Caller::from_request_parts(parts, state).await? {
-            Caller::User(user) => Ok(user),
+            Caller::User(user) | Caller::PackageUser { user, .. } => Ok(user),
             Caller::Package(_) => Err(ApiError::Forbidden(
-                "this is for users; packages can't use it".into(),
+                "this is for users; a package token has none".into(),
             )),
         }
     }
@@ -153,4 +190,56 @@ async fn me(State(state): State<AppState>, auth: AuthUser) -> Result<Json<users:
         .await?
         .map(Json)
         .ok_or(ApiError::Unauthorized)
+}
+
+#[derive(Deserialize)]
+struct PackageTokenRequest {
+    package: String,
+}
+
+#[derive(Serialize)]
+struct PackageTokenResponse {
+    token: String,
+    /// Seconds until it expires; relative, so the browser's clock doesn't matter.
+    expires_in: u64,
+    package: String,
+    user: AuthUserView,
+}
+
+#[derive(Serialize)]
+struct AuthUserView {
+    id: i64,
+    username: String,
+}
+
+/// Mints a token for the caller's user inside `package` (an installed package or a connected dev
+/// tunnel), for the package's page in an iframe. The caller needs a user: the shell calls it with
+/// the user JWT, and a package page embedding another package's page with its own scoped token.
+async fn package_token(
+    caller: Caller,
+    State(state): State<AppState>,
+    Json(req): Json<PackageTokenRequest>,
+) -> Result<Json<PackageTokenResponse>, ApiError> {
+    let Some(user) = caller.user() else {
+        return Err(ApiError::Forbidden(
+            "a package token has no user to scope a token to".into(),
+        ));
+    };
+    if state.packages.upstream(&req.package).is_none() && !state.tunnels.contains(&req.package) {
+        return Err(ApiError::NotFound);
+    }
+    let token = state
+        .jwt
+        .issue_scoped(user.id, &user.username, &req.package)
+        .map_err(ApiError::internal)?;
+    tracing::debug!(package = req.package, by = %caller, "issued package-scoped token");
+    Ok(Json(PackageTokenResponse {
+        token,
+        expires_in: jwt::SCOPED_TOKEN_TTL.as_secs(),
+        package: req.package,
+        user: AuthUserView {
+            id: user.id,
+            username: user.username.clone(),
+        },
+    }))
 }

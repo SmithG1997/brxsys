@@ -15,6 +15,7 @@ WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN --mount=type=cache,target=/pnpm-store pnpm fetch --store-dir /pnpm-store
 COPY ui-kit/ ui-kit/
+COPY client/ client/
 COPY system/frontend/ system/frontend/
 RUN --mount=type=cache,target=/pnpm-store \
     pnpm install --offline --frozen-lockfile --store-dir /pnpm-store --filter brxsys-system-frontend... \

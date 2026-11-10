@@ -112,7 +112,7 @@ async fn list(
 
 #[derive(Deserialize)]
 struct RegisterRequest {
-    /// Defaults to the calling package. Users (and packages registering for a dev tunnel) name it.
+    /// Defaults to the calling package. Users (and dev apps calling with a user token) name it.
     package: Option<String>,
     path: String,
     title: String,
@@ -125,12 +125,8 @@ async fn register(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<PageView>, ApiError> {
-    let package = match (req.package, &caller) {
-        (Some(package), _) => package,
-        (None, Caller::Package(package)) => package.clone(),
-        (None, Caller::User(_)) => {
-            return Err(ApiError::BadRequest("package is required".into()));
-        }
+    let Some(package) = req.package.or_else(|| caller.package().map(str::to_owned)) else {
+        return Err(ApiError::BadRequest("package is required".into()));
     };
     if !is_valid_name(&package) {
         return Err(ApiError::BadRequest(format!(
