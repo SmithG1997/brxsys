@@ -19,7 +19,10 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{manifest::Manifest, storage};
+use super::{
+    manifest::{self, Manifest},
+    storage,
+};
 use crate::{
     auth::package_tokens,
     docker::{self, Docker, PACKAGE_LABEL, SYSTEM_LABEL, TYPE_LABEL, status_code},
@@ -247,7 +250,10 @@ async fn create(
     let name = &manifest.name;
     let container = container_name(name);
 
-    if permissions.iter().any(|permission| permission == "docker") {
+    if permissions
+        .iter()
+        .any(|permission| permission == manifest::DOCKER_HOST_ACCESS)
+    {
         mounts.push(storage::bind(DOCKER_SOCKET.as_ref(), DOCKER_SOCKET));
     }
 

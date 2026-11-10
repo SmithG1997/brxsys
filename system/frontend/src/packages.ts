@@ -69,8 +69,8 @@ export function statusPill(status: string): { tone: Tone; label: string } {
 
 /** What each permission a package can request lets it do, shown before granting it. */
 export const PERMISSIONS: Record<string, { label: string; description: string }> = {
-  docker: {
-    label: 'Docker access',
+  docker_host_access: {
+    label: 'Docker host access',
     description: 'It can control the whole system, including other packages.',
   },
 }

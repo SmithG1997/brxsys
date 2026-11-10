@@ -2,8 +2,8 @@
 set -eu
 
 # Runs as app (1000), the system's default uid, which owns the package's /data and /shared. The
-# Docker socket (the docker permission) has a different gid per host, so its group is joined here,
-# then root is dropped.
+# Docker socket (the docker_host_access permission) has a different gid per host, so its group is
+# joined here, then root is dropped.
 if [ "$(id -u)" = 0 ]; then
     groups=app
     if [ -S /var/run/docker.sock ]; then

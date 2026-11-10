@@ -457,7 +457,7 @@ async fn show(
 }
 
 /// `multipart/form-data` with a `file` field holding the `.brx`, and a `grant` field for each
-/// permission the package requests (e.g. `grant=docker`).
+/// permission the package requests (e.g. `grant=docker_host_access`).
 async fn install(
     caller: Caller,
     State(state): State<AppState>,

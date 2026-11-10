@@ -3,5 +3,5 @@
   "version": "0.1.0",
   "icon": "icon.svg",
   "port": 8080,
-  "permissions": ["docker"]
+  "permissions": ["docker_host_access"]
 }

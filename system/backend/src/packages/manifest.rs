@@ -3,8 +3,12 @@ use serde::Deserialize;
 use super::storage::SHARED_DIR;
 use crate::labels::{self, Labels};
 
+/// The host's Docker socket is mounted into the container at `/var/run/docker.sock`. With it the
+/// package controls the host's Docker: other packages, the system, and in effect the host.
+pub const DOCKER_HOST_ACCESS: &str = "docker_host_access";
+
 /// Permissions a manifest may request. Each needs an explicit grant at install.
-pub const KNOWN_PERMISSIONS: &[&str] = &["docker"];
+pub const KNOWN_PERMISSIONS: &[&str] = &[DOCKER_HOST_ACCESS];
 
 /// `manifest.json` in a package. Unknown fields are ignored, so newer packages still install.
 #[derive(Debug, Clone, Deserialize)]
