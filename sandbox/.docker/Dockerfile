@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1
+
+# Release image: the Incus daemon (containers only) on Debian, with the backend (a static musl
+# binary) and the prebuilt frontend. This is the image in the .brx package (scripts/build-brx.sh).
+#
+# The frontend and backend are built on the build platform, the backend cross-compiled. Unlike the
+# other packages, the runtime stage installs Debian packages for the target platform, so building
+# for another architecture than the builder's needs emulation (QEMU binfmt).
+
+# Build context is the repo root: the frontend is a pnpm workspace member that uses ui-kit/.
+# The output is the same for every platform, so it's built once.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
+ARG PNPM_VERSION=10.30.3
+RUN npm install -g pnpm@${PNPM_VERSION}
+WORKDIR /src
+# Fetch from the lockfile alone, so the download layer survives source changes.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN --mount=type=cache,target=/pnpm-store pnpm fetch --store-dir /pnpm-store
+COPY ui-kit/ ui-kit/
+COPY client/ client/
+COPY sandbox/frontend/ sandbox/frontend/
+RUN --mount=type=cache,target=/pnpm-store \
+    pnpm install --offline --frozen-lockfile --store-dir /pnpm-store --filter brxsys-sandbox-frontend... \
+ && pnpm --filter brxsys-sandbox-frontend build
+
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS backend
+ARG TARGETARCH
+RUN apk add --no-cache musl-dev zig cargo-zigbuild
+RUN case "${TARGETARCH}" in \
+        amd64) arch=x86_64 ;; \
+        arm64) arch=aarch64 ;; \
+        *) echo "unsupported platform: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && echo "${arch}-unknown-linux-musl" > /rust-target \
+ && rustup target add "$(cat /rust-target)"
+WORKDIR /src
+COPY sandbox/backend/ ./
+# The caches are per arch, as both platforms may build at once. Cargo's own lock is outside the
+# registry mount, so it's locked here, or parallel builds race unpacking the same crates.
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=sandbox-target-${TARGETARCH},target=/src/target \
+    --mount=type=cache,id=zig-${TARGETARCH},target=/root/.cache \
+    cargo zigbuild --release --locked --target "$(cat /rust-target)" \
+ && cp "target/$(cat /rust-target)/release/brxsys-sandbox" /brxsys-sandbox
+
+FROM debian:trixie-slim
+# incus-base is the daemon without virtual machines (no QEMU); dnsmasq-base gives the bridge its
+# DHCP and DNS, nftables its NAT.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends incus-base dnsmasq-base nftables ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && (getent group incus-admin || groupadd --system incus-admin)
+COPY sandbox/.docker/incus-preseed.yaml /etc/sandbox/incus-preseed.yaml
+COPY sandbox/.docker/incus-start.sh /usr/local/lib/sandbox/incus-start.sh
+COPY --chmod=755 sandbox/.docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --from=backend /brxsys-sandbox /usr/local/bin/brxsys-sandbox
+COPY --from=frontend /src/sandbox/frontend/dist /srv/www
+ENV LISTEN_ADDR=0.0.0.0:8080 \
+    STATIC_DIR=/srv/www \
+    INCUS_DIR=/data/incus
+# Root: incusd needs it (and a privileged container).
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
