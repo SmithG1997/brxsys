@@ -1,8 +1,11 @@
 //! Skills: written-down ways of doing kinds of tasks, as folders in the shared folder,
 //! `/shared/agent/skills/<name>/`, in the Agent Skills format: a `SKILL.md` that starts with
 //! frontmatter (`name`, `description`), and any files it points to. Pinned skills
-//! (`pinned: true`) are in every run's system prompt. The model sees the tools as
-//! `skill_<name>`. Files go through the shared folder's code, so the same paths are allowed.
+//! (`pinned: true`) are in every run's system prompt; the rest are found with `skill_search` (see
+//! `search.rs`). The model sees the tools as `skill_<name>`. Files go through the shared folder's
+//! code, so the same paths are allowed.
+
+pub mod search;
 
 use brxsys_tool_api::{ToolDefinition, ToolOutput};
 use serde::Deserialize;
@@ -22,7 +25,8 @@ const MAX_DESCRIPTION_CHARS: usize = 1024;
 const SHIPPED: &[(&str, &str)] = &[("skills", include_str!("skills/shipped/skills/SKILL.md"))];
 
 const PROMPT: &str = "Skills are written-down ways of doing kinds of tasks, kept by you and the \
-user: before a task a skill covers, read it with skill_view and follow it.";
+user: before a non-trivial task, find the skills for it with skill_search, read them with \
+skill_view and follow them.";
 const PINNED_PROMPT: &str = "These skills are pinned, so you always see them:";
 
 #[derive(Clone)]
@@ -69,6 +73,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
         })
     };
     vec![
+        tool(
+            "search",
+            "Find the skills for a task: say what the task is in a sentence or two, and get the \
+             names of the skills that fit it, with why. Search before a non-trivial task, then \
+             read what fits with skill_view.",
+            json!({ "request": { "type": "string", "description": "The task you're about to do." } }),
+            &["request"],
+        ),
         tool(
             "view",
             "Read a skill: its SKILL.md, followed by a list of its other files, or one of those \
@@ -187,6 +199,7 @@ impl Skills {
             "write" => self.write(input(value)?),
             "edit" => self.edit(input(value)?),
             "delete" => self.delete(input(value)?),
+            // It asks a model, so it's run with the providers (see `search.rs`).
             _ => Err(format!("there's no tool {NAME}_{name}")),
         }
     }

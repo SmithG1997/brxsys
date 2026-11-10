@@ -117,10 +117,11 @@ async fn main() {
     tokio::spawn(system::register_pages());
 
     let system_api = system_api::SystemApi::from_env();
+    let providers = providers::Providers::new(system_api.clone());
     let state = AppState {
         db,
-        providers: providers::Providers::new(system_api.clone()),
-        tools: tools::Tools::new(system_api, shared, skills),
+        providers: providers.clone(),
+        tools: tools::Tools::new(system_api, providers, shared, skills),
         runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))

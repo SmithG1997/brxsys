@@ -21,6 +21,10 @@ pub struct Model {
     /// The level used when none is chosen; one of `efforts`.
     #[serde(default)]
     pub default_effort: Option<Effort>,
+    /// A small model: quicker and cheaper, for simple jobs on the side, such as picking from a
+    /// list. A provider marks at most one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub small: bool,
 }
 
 /// How hard a model works on an answer: more effort, deeper thinking and more tokens. Providers

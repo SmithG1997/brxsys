@@ -88,6 +88,15 @@ impl Providers {
         providers
     }
 
+    /// The model for a quick job on the side of a session: its provider's small model, or else
+    /// the session's own. `None` when the provider doesn't answer, or has neither.
+    pub async fn quick_model(&self, provider: &str, model: &str) -> Option<Model> {
+        let provider = self.list().await.into_iter().find(|p| p.id == provider)?;
+        let models = provider.models;
+        let small = models.iter().find(|m| m.small);
+        small.or_else(|| models.iter().find(|m| m.id == model)).cloned()
+    }
+
     /// Asks a provider for an answer. The stream ends with its `stop` or `error` event; when the
     /// answer breaks off before one, it ends with an error made here.
     pub async fn answer(
@@ -149,8 +158,9 @@ impl Providers {
 }
 
 /// Keeps what the agent can use: models with an id and a name, and effort levels it knows, with a
-/// default among them.
+/// default among them. Only the first model marked small stays marked.
 fn provider(package: Package, list: ModelList) -> Provider {
+    let mut small = false;
     let models = list
         .models
         .into_iter()
@@ -161,6 +171,9 @@ fn provider(package: Package, list: ModelList) -> Provider {
                 .default_effort
                 .filter(|effort| model.efforts.contains(effort))
                 .or_else(|| model.efforts.first().copied());
+            if model.small && std::mem::replace(&mut small, true) {
+                model.small = false;
+            }
             model
         })
         .collect();
@@ -194,6 +207,7 @@ mod tests {
             name: id.to_uppercase(),
             efforts,
             default_effort,
+            small: true,
         };
         let provider = provider(
             Package {
@@ -219,5 +233,7 @@ mod tests {
         assert_eq!(provider.models[0].efforts, [Effort::Low, Effort::High]);
         assert_eq!(provider.models[0].default_effort, Some(Effort::Low));
         assert_eq!(provider.models[1].default_effort, None);
+        let small: Vec<_> = provider.models.iter().map(|m| m.small).collect();
+        assert_eq!(small, [true, false]);
     }
 }

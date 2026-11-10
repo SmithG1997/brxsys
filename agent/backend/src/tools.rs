@@ -11,6 +11,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use crate::{
+    providers::Providers,
     shared::{self, Shared},
     skills::{self, Skills},
     system_api::SystemApi,
@@ -34,8 +35,19 @@ Leave it out otherwise.";
 #[derive(Clone)]
 pub struct Tools {
     api: SystemApi,
+    providers: Providers,
     shared: Shared,
     skills: Skills,
+}
+
+/// Who calls a tool: a session's run.
+pub struct Caller<'a> {
+    pub session: i64,
+    /// Whose session it is.
+    pub user: i64,
+    /// The session's provider and model, for tools that ask a model themselves.
+    pub provider: &'a str,
+    pub model: &'a str,
 }
 
 /// The tools a run has.
@@ -78,9 +90,10 @@ impl Own {
 }
 
 impl Tools {
-    pub fn new(api: SystemApi, shared: Shared, skills: Skills) -> Self {
+    pub fn new(api: SystemApi, providers: Providers, shared: Shared, skills: Skills) -> Self {
         Self {
             api,
+            providers,
             shared,
             skills,
         }
@@ -142,8 +155,7 @@ impl Tools {
         toolset: &Toolset,
         name: &str,
         input: &Value,
-        session: i64,
-        user: i64,
+        caller: &Caller<'_>,
     ) -> ToolOutput {
         let Some(entry) = toolset.tools.iter().find(|entry| entry.name == name) else {
             return ToolOutput::error(format!("there's no tool called {name}"));
@@ -158,13 +170,16 @@ impl Tools {
             Source::Own(Own::Shared) => {
                 return self.shared.call(&entry.definition.name, input).await;
             }
+            Source::Own(Own::Skills) if entry.definition.name == "search" => {
+                return skills::search::call(&self.skills, &self.providers, caller, input).await;
+            }
             Source::Own(Own::Skills) => {
                 return self.skills.call(&entry.definition.name, input).await;
             }
             Source::Package(package) => package,
         };
         let output = self
-            .send(package, &entry.definition.name, &input, session, user)
+            .send(package, &entry.definition.name, &input, caller)
             .await;
         output.unwrap_or_else(|err| {
             tracing::info!(tool = name, %err, "a tool call failed");
@@ -177,14 +192,13 @@ impl Tools {
         package: &str,
         name: &str,
         input: &Value,
-        session: i64,
-        user: i64,
+        caller: &Caller<'_>,
     ) -> Result<ToolOutput, String> {
         let (url, token) = self.api.system()?;
         let call = ToolCall {
             input: input.clone(),
-            session: session.to_string(),
-            user: Some(user),
+            session: caller.session.to_string(),
+            user: Some(caller.user),
         };
         let response = self
             .api

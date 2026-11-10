@@ -430,8 +430,13 @@ impl Run {
             // from here.
             let (results, message) = match &ending {
                 Ending::Stopped(StopReason::ToolUse) => {
-                    self.run_tools(context, &toolset, &calls, session, request.user)
-                        .await
+                    let caller = tools::Caller {
+                        session,
+                        user: request.user,
+                        provider: &request.provider,
+                        model: &request.model,
+                    };
+                    self.run_tools(context, &toolset, &calls, &caller).await
                 }
                 _ => (HashMap::new(), None),
             };
@@ -495,8 +500,7 @@ impl Run {
         context: &Context,
         toolset: &Toolset,
         calls: &[(String, String, Value)],
-        session: i64,
-        user: i64,
+        caller: &tools::Caller<'_>,
     ) -> (HashMap<String, (Vec<ContentBlock>, bool)>, Option<String>) {
         let mut results = HashMap::new();
         let mut declined = false;
@@ -533,7 +537,7 @@ impl Run {
             }
             self.send(RunEvent::ToolStart { id: id.clone() });
             let output = tokio::select! {
-                output = context.tools.call(toolset, name, input, session, user) => output,
+                output = context.tools.call(toolset, name, input, caller) => output,
                 // Dropping the call closes its connection.
                 () = self.stopped() => break,
             };

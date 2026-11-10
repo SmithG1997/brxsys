@@ -14,6 +14,8 @@ const MODELS: [(&str, &str, Effort); 4] = [
     ("claude-fable-5-1", "Claude Fable 5.1", Effort::High),
     ("claude-haiku-5-5", "Claude Haiku 5.5", Effort::Medium),
 ];
+/// The one marked small.
+const SMALL: &str = "claude-haiku-5-5";
 
 /// A model's name and effort levels, if it's one of the list.
 pub fn find(id: &str) -> Option<(&'static str, &'static [Effort])> {
@@ -36,6 +38,7 @@ async fn list(State(state): State<AppState>) -> Json<ModelList> {
                 name: name.into(),
                 efforts: Effort::ALL.to_vec(),
                 default_effort: Some(default_effort),
+                small: id == SMALL,
             })
             .collect()
     } else {
