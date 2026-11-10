@@ -9,7 +9,8 @@ import {
   type ToolResultBlock,
 } from '../api'
 import { Markdown } from './Markdown'
-import { ToolCall } from './ToolCall'
+import { APPROVALS_LABELS } from './models'
+import { ToolCall, type CallState } from './ToolCall'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
@@ -23,12 +24,21 @@ export type ConversationProps = {
   runError: string | null
   /** Whether a reply is on the way: sending waits, and the composer offers Stop. */
   running: boolean
+  /** The tool call that waits for the user's approval. Sending a message declines it. */
+  approval: Approval | null
+  /** Results of the run's calls that finished, by call id, until they're stored. */
+  liveResults: Record<string, ToolResultBlock>
+  /** The call that runs now; calls of the run without a result and not running wait their turn. */
+  current: string | null
   onSend: (text: string) => void
   onStop: () => void
+  onAnswer: (call: string, approve: boolean) => void
   /** The session's settings (the model picker), in a bar above the composer that its settings
    * button opens. */
   settings?: ReactNode
 }
+
+export type Approval = { id: string; reason: string }
 
 export function Conversation({
   messages,
@@ -37,8 +47,12 @@ export function Conversation({
   reply,
   runError,
   running,
+  approval,
+  liveResults,
+  current,
   onSend,
   onStop,
+  onAnswer,
   settings,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -52,10 +66,14 @@ export function Conversation({
   useLayoutEffect(() => {
     const element = scroller.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending, reply, runError])
+  }, [messages, pending, reply, runError, approval, liveResults])
 
   const empty = messages?.length === 0 && pending === null && reply === null
-  const results = useMemo(() => toolResults(messages ?? []), [messages])
+  const results = useMemo(() => {
+    const results = toolResults(messages ?? [])
+    for (const [id, result] of Object.entries(liveResults)) results.set(id, result)
+    return results
+  }, [messages, liveResults])
   // Calls of the run that haven't given a result yet: they're running.
   const waiting = running && (messages ?? []).some((message) =>
     message.content.some((block) => block.type === 'tool_use' && !results.has(block.id)),
@@ -80,12 +98,24 @@ export function Conversation({
                 blocks={message.content}
                 results={results}
                 running={running}
+                current={current}
+                approval={approval}
+                onAnswer={onAnswer}
               />
             ),
         )}
         {pending !== null && <Bubble role="user" text={pending} pending />}
         {reply && (reply.length > 0 || !waiting) && (
-          <Blocks role="assistant" blocks={reply} results={results} running writing />
+          <Blocks
+            role="assistant"
+            blocks={reply}
+            results={results}
+            running
+            current={current}
+            approval={approval}
+            onAnswer={onAnswer}
+            writing
+          />
         )}
         {runError && (
           <Banner className="chat-run-error" title="The reply failed">
@@ -97,8 +127,9 @@ export function Conversation({
       <div className="chat-input">
         {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
         <Composer
-          busy={pending !== null || running}
+          busy={pending !== null || (running && !approval)}
           running={running}
+          answering={approval !== null}
           onSend={onSend}
           onStop={onStop}
           settingsOpen={settings ? settingsOpen : undefined}
@@ -115,13 +146,19 @@ function Blocks({
   blocks,
   results,
   running,
+  current,
+  approval,
+  onAnswer,
   writing = false,
 }: {
   role: Message['role']
   blocks: ContentBlock[]
   results: Map<string, ToolResultBlock>
-  /** The run goes on: calls without a result are running. */
+  /** The run goes on: calls without a result run now or wait their turn. */
   running: boolean
+  current: string | null
+  approval: Approval | null
+  onAnswer: (call: string, approve: boolean) => void
   /** Still coming: the last text ends in a caret, or there are dots before the first block. */
   writing?: boolean
 }) {
@@ -131,6 +168,14 @@ function Blocks({
     <>
       {shown.map((block, index) => {
         const last = writing && index === shown.length - 1
+        if (block.type === 'text' && block.approvals) {
+          return (
+            <p key={index} className="chat-note">
+              {/* A level that's gone shows by its name. */}
+              Approvals: {APPROVALS_LABELS[block.approvals] ?? block.approvals}
+            </p>
+          )
+        }
         if (block.type === 'text') {
           return <Bubble key={index} role={role} text={block.text} writing={last} />
         }
@@ -138,13 +183,26 @@ function Blocks({
           return <Bubble key={index} role={role} text="" thinking={block.thinking} />
         }
         if (block.type === 'tool_use') {
+          const result = results.get(block.id) ?? null
+          const state: CallState =
+            approval?.id === block.id
+              ? 'waiting'
+              : result
+                ? 'finished'
+                : !running
+                  ? 'not-run'
+                  : current === block.id
+                    ? 'running'
+                    : 'queued'
           return (
             <ToolCall
               key={block.id}
               name={block.name}
               input={block.input}
-              result={results.get(block.id) ?? null}
-              running={running}
+              result={result}
+              state={state}
+              approval={approval?.id === block.id ? approval.reason : ''}
+              onAnswer={(approve) => onAnswer(block.id, approve)}
             />
           )
         }
@@ -204,6 +262,7 @@ function Bubble({
 function Composer({
   busy,
   running,
+  answering,
   onSend,
   onStop,
   settingsOpen,
@@ -213,6 +272,8 @@ function Composer({
   busy: boolean
   /** A reply is on the way: the send button stops it instead. */
   running: boolean
+  /** A call waits for approval: what's typed declines it, so the button sends it. */
+  answering: boolean
   onSend: (text: string) => void
   onStop: () => void
   /** Whether the settings bar is open; no settings button when undefined. */
@@ -251,7 +312,7 @@ function Composer({
         className="chat-composer-input"
         rows={1}
         autoFocus
-        placeholder="Ask the agent to change something…"
+        placeholder={answering ? 'Or say what to do instead…' : 'Ask the agent to change something…'}
         aria-label="Message"
         value={text}
         onChange={(event) => setText(event.target.value)}
@@ -276,7 +337,7 @@ function Composer({
           }}
         />
       )}
-      {running ? (
+      {running && !(answering && text.trim()) ? (
         <button
           type="button"
           className="chat-send"

@@ -31,6 +31,8 @@ export type SessionTreeProps = {
   selected: number | null
   /** Sessions waiting for their reply, shown as working. */
   busy: Set<number>
+  /** Sessions whose run waits for the user to approve a call. */
+  waiting: Set<number>
   collapsed: Set<number>
   onToggle: (folder: number) => void
   onSelect: (session: number) => void
@@ -151,7 +153,11 @@ export function SessionTree(props: SessionTreeProps) {
                   <span className="tree-chevron" />
                   <span className="tree-icon">
                     <span
-                      className={cx('tree-dot', props.busy.has(session.id) && 'tree-dot--working')}
+                      className={cx(
+                        'tree-dot',
+                        props.busy.has(session.id) && 'tree-dot--working',
+                        props.waiting.has(session.id) && 'tree-dot--waiting',
+                      )}
                     />
                   </span>
                 </>

@@ -167,6 +167,11 @@ body,
   background: var(--bx-blue);
 }
 
+/* Peach means it waits for you: a tool call needs your approval. */
+.tree-dot--waiting {
+  background: var(--bx-peach);
+}
+
 .tree-label {
   flex: 1;
   min-width: 0;
@@ -790,4 +795,42 @@ body,
 .chat-tool-note {
   margin: 0;
   color: var(--bx-text-3);
+}
+
+.chat-tool--waiting {
+  border-color: var(--bx-peach);
+}
+
+.chat-tool--waiting .chat-tool-icon {
+  color: var(--bx-peach);
+}
+
+/* A change of the session's settings that the model was told about, between the messages. */
+.chat-note {
+  align-self: center;
+  margin: 0;
+  color: var(--bx-text-3);
+  font-size: 12px;
+}
+
+.chat-approval {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  align-self: flex-start;
+  max-width: 85%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bx-peach-soft);
+}
+
+.chat-approval p {
+  flex: 1 1 200px;
+  margin: 0;
+}
+
+.chat-approval-actions {
+  display: flex;
+  gap: 6px;
 }

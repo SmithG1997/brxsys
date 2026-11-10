@@ -29,6 +29,9 @@ export type Model = {
 /** What a session talks to. */
 export type ModelChoice = { provider: string; model: string; effort: Effort | null }
 
+/** How readily a session's agent asks for approval before a tool call. */
+export type Approvals = 'normal' | 'relaxed'
+
 export type Session = {
   id: number
   folder_id: number | null
@@ -37,14 +40,23 @@ export type Session = {
   provider: string | null
   model: string | null
   effort: Effort | null
+  /** Taken by the next message's run. */
+  approvals: Approvals
   created_at: string
   /** When the last message came. */
   updated_at: string
   /** Whether a reply is on the way. */
   running: boolean
+  /** Whether its run waits for the user to approve a tool call. */
+  waiting: boolean
 }
 
-export type TextBlock = { type: 'text'; text: string }
+export type TextBlock = {
+  type: 'text'
+  text: string
+  /** Set on the note, in a user message, that the session's approvals changed to this. */
+  approvals?: Approvals
+}
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
 /** A call of one of the tools packages give the agent, in a reply. */
 export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
@@ -76,6 +88,14 @@ export type RunEvent =
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  /** A tool call waits for the user's approval; the reason may be empty. */
+  | { type: 'approval'; id: string; reason: string }
+  /** It no longer waits. */
+  | { type: 'answered'; id: string }
+  /** A call starts running; the ones after it wait their turn. */
+  | { type: 'tool_start'; id: string }
+  /** A call's result as soon as it has one; stored with the others when the reply's calls are done. */
+  | { type: 'tool_result'; id: string; content: TextBlock[]; is_error: boolean }
   | { type: 'error'; message: string }
   | { type: 'done' }
 
@@ -136,11 +156,19 @@ export const api = {
   deleteFolder: (id: number) => request<void>(`folders/${id}`, { method: 'DELETE' }),
 
   sessions: () => request<Session[]>('sessions'),
-  createSession: (title: string, folderId: number | null, model: ModelChoice | null) =>
-    request<Session>('sessions', { method: 'POST', json: { title, folder_id: folderId, ...model } }),
+  createSession: (
+    title: string,
+    folderId: number | null,
+    model: ModelChoice | null,
+    approvals: Approvals = 'normal',
+  ) =>
+    request<Session>('sessions', {
+      method: 'POST',
+      json: { title, folder_id: folderId, ...model, approvals },
+    }),
   updateSession: (
     id: number,
-    changes: { title?: string; folder_id?: number | null } | ModelChoice,
+    changes: { title?: string; folder_id?: number | null } | ModelChoice | { approvals: Approvals },
   ) =>
     request<Session>(`sessions/${id}`, { method: 'PATCH', json: changes }),
   deleteSession: (id: number) => request<void>(`sessions/${id}`, { method: 'DELETE' }),
@@ -157,12 +185,18 @@ export const api = {
   /** Follows the session's run from where it is; just `done` when there's none. */
   follow: async (sessionId: number) => runEvents(await call(`sessions/${sessionId}/events`)),
   stop: (sessionId: number) => request<void>(`sessions/${sessionId}/stop`, { method: 'POST' }),
+  /** Answers the tool call the run waits on; declining may say what to do instead. */
+  approve: (sessionId: number, call: string, approve: boolean, message?: string) =>
+    request<void>(`sessions/${sessionId}/approval`, {
+      method: 'POST',
+      json: { call, approve, message },
+    }),
 }
 
 /** The text of a message's text blocks. */
 export function messageText(message: Pick<Message, 'content'>): string {
   return message.content
-    .filter((block): block is TextBlock => block.type === 'text')
+    .filter((block): block is TextBlock => block.type === 'text' && !block.approvals)
     .map((block) => block.text)
     .join('\n\n')
 }

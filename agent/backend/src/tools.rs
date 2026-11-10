@@ -7,7 +7,7 @@ use std::{collections::HashSet, time::Duration};
 use brxsys_provider_api::{ContentBlock, Tool};
 use brxsys_tool_api::{Content, LABEL, TOOLS_PATH, ToolCall, ToolDefinition, ToolOutput, VERSION};
 use futures_util::future::join_all;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::system_api::SystemApi;
 
@@ -19,6 +19,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_OUTPUT_BYTES: usize = 100_000;
 /// What the model takes as a tool's name.
 const MAX_NAME_LEN: usize = 64;
+/// The input field, added to every tool's, where the model says a call needs the user's approval,
+/// and why. It's taken out before the call goes to its package.
+pub const APPROVAL_FIELD: &str = "approval";
+const APPROVAL_DESCRIPTION: &str = "Only when your instructions say this call needs the user's \
+approval: why, in a short sentence they read before deciding. The call waits for their answer. \
+Leave it out otherwise.";
 
 #[derive(Clone)]
 pub struct Tools {
@@ -36,6 +42,9 @@ struct Entry {
     name: String,
     package: String,
     definition: ToolDefinition,
+    /// Whether the model is given the approval field (it isn't when the tool always needs
+    /// approval, or has a field of that name itself).
+    asks: bool,
 }
 
 impl Tools {
@@ -93,13 +102,13 @@ impl Tools {
         let Some(entry) = toolset.tools.iter().find(|entry| entry.name == name) else {
             return ToolOutput::error(format!("there's no tool called {name}"));
         };
-        if entry.definition.requires_approval {
-            return ToolOutput::error(
-                "this tool needs the user's approval for each call, which the agent can't ask \
-                 for yet",
-            );
+        let mut input = input.clone();
+        if entry.asks
+            && let Some(fields) = input.as_object_mut()
+        {
+            fields.remove(APPROVAL_FIELD);
         }
-        let output = self.send(entry, input, session, user).await;
+        let output = self.send(entry, &input, session, user).await;
         output.unwrap_or_else(|err| {
             tracing::info!(tool = name, %err, "a tool call failed");
             ToolOutput::error(err)
@@ -158,10 +167,13 @@ impl Toolset {
                     tracing::warn!(package, tool = definition.name, "skipping a tool");
                     continue;
                 }
+                let asks = !definition.requires_approval
+                    && definition.input_schema["properties"].get(APPROVAL_FIELD).is_none();
                 tools.push(Entry {
                     name,
                     package: package.clone(),
                     definition,
+                    asks,
                 });
             }
         }
@@ -173,12 +185,43 @@ impl Toolset {
     pub fn definitions(&self) -> Vec<Tool> {
         self.tools
             .iter()
-            .map(|entry| Tool {
-                name: entry.name.clone(),
-                description: entry.definition.description.clone(),
-                input_schema: entry.definition.input_schema.clone(),
+            .map(|entry| {
+                let mut input_schema = entry.definition.input_schema.clone();
+                if entry.asks {
+                    add_approval_field(&mut input_schema);
+                }
+                Tool {
+                    name: entry.name.clone(),
+                    description: entry.definition.description.clone(),
+                    input_schema,
+                }
             })
             .collect()
+    }
+
+    /// Whether a call waits for the user's approval: when its tool always does, or the model
+    /// asked for it. `Some` with the model's reason (empty when it gave none).
+    pub fn approval(&self, name: &str, input: &Value) -> Option<String> {
+        let entry = self.tools.iter().find(|entry| entry.name == name)?;
+        let reason = input[APPROVAL_FIELD].as_str().map(str::trim).unwrap_or_default();
+        let asked = entry.asks && !reason.is_empty();
+        (entry.definition.requires_approval || asked).then(|| reason.to_owned())
+    }
+}
+
+/// Adds the approval field to an object schema's properties.
+fn add_approval_field(schema: &mut Value) {
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+    let properties = schema
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Default::default()));
+    if let Some(properties) = properties.as_object_mut() {
+        properties.insert(
+            APPROVAL_FIELD.into(),
+            json!({ "type": "string", "description": APPROVAL_DESCRIPTION }),
+        );
     }
 }
 
@@ -222,7 +265,7 @@ pub fn result_content(output: &ToolOutput) -> Vec<ContentBlock> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::collections::HashMap;
 
     use super::*;
 
@@ -248,6 +291,31 @@ mod tests {
             ["dev_sandbox_read_file", "dev_sandbox_shell", "sandbox_shell"]
         );
         assert_eq!(exposed_name(&"p".repeat(70), "x").len(), MAX_NAME_LEN);
+    }
+
+    #[test]
+    fn asks_for_approval() {
+        let mut always = tool("delete");
+        always.requires_approval = true;
+        let mut own = tool("own");
+        own.input_schema = json!({"type": "object", "properties": {"approval": {"type": "boolean"}}});
+        let toolset = Toolset::new(vec![("p".into(), vec![tool("shell"), always, own])]);
+        let schemas: HashMap<_, _> = toolset
+            .definitions()
+            .into_iter()
+            .map(|tool| (tool.name, tool.input_schema))
+            .collect();
+        assert_eq!(schemas["p_shell"]["properties"]["approval"]["type"], "string");
+        assert!(schemas["p_delete"].get("properties").is_none());
+        assert_eq!(schemas["p_own"]["properties"]["approval"]["type"], "boolean");
+
+        let risky = json!({"command": "rm -rf /", "approval": " Deletes everything "});
+        assert_eq!(toolset.approval("p_shell", &risky).as_deref(), Some("Deletes everything"));
+        assert_eq!(toolset.approval("p_shell", &json!({"approval": " "})), None);
+        assert_eq!(toolset.approval("p_shell", &json!({"command": "ls"})), None);
+        assert_eq!(toolset.approval("p_delete", &json!({})).as_deref(), Some(""));
+        assert_eq!(toolset.approval("p_own", &json!({"approval": "yes"})), None);
+        assert_eq!(toolset.approval("p_missing", &risky), None);
     }
 
     #[test]

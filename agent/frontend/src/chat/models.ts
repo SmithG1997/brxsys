@@ -1,4 +1,4 @@
-import type { Effort, ModelChoice, Provider, Session } from '../api'
+import type { Approvals, Effort, ModelChoice, Provider, Session } from '../api'
 
 const LAST_KEY = 'agent.last-model'
 
@@ -8,6 +8,11 @@ export const EFFORT_LABELS: Record<Effort, string> = {
   high: 'High',
   xhigh: 'Extra high',
   max: 'Max',
+}
+
+export const APPROVALS_LABELS: Record<Approvals, string> = {
+  normal: 'Normal',
+  relaxed: 'Relaxed',
 }
 
 /**

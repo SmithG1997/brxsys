@@ -5,6 +5,11 @@
 //! A run is a loop: the provider answers, and when its reply calls tools, they run and the provider
 //! is asked again with their results, until it replies without calling any. Each reply and each
 //! round of results is stored as a message as soon as it's complete.
+//!
+//! A call that needs the user's approval (see `Toolset::approval`) waits for it. Declining one, or
+//! not answering in time, gives it an error result and skips the reply's later calls, so the model
+//! hears about it before it goes on. The user may decline with a message, which is stored after the
+//! results as theirs.
 
 use std::{
     collections::HashMap,
@@ -23,7 +28,7 @@ use brxsys_provider_api::{
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     providers::Providers,
@@ -34,10 +39,61 @@ use crate::{
 const SYSTEM_PROMPT: &str = "You are the brxsys agent: an assistant running as a package on the \
 user's brxsys system, a self-hosted platform that runs apps as packages. Packages on the system \
 give you tools: use them to do what the user asks, and tell the user what you did. Without tools, \
-you can only talk with the user here. Answer in Markdown.";
+you can only talk with the user here. Answer in Markdown.
+
+The calls in one reply run one after another, in the order you write them, so a later call can \
+use what an earlier one did.
+
+Some calls need the user's approval before they run: set the call's `approval` field to say why, \
+and the call waits for their answer. The rules below say which calls need it, also when the user \
+asked for exactly that call: asking isn't approving. When the user declines a call, don't do the \
+same another way: ask them what they want.";
+
+/// When the model asks for approval, by the session's setting; added to the system prompt.
+const NORMAL: &str = "Approvals are normal in this session: set `approval` on calls that delete or \
+overwrite data, are hard to undo, or change systems beyond the one you work in, such as a remote \
+database. Leave it out for everything else.";
+const RELAXED: &str = "Approvals are relaxed in this session: work freely inside the VMs, deleting \
+and overwriting files included. Set `approval` only on calls that reach beyond them and can't be \
+undone, such as changing a remote database or another server, sending messages, or spending \
+money.";
+
+/// How readily the model asks for approval before a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Approvals {
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+impl Approvals {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "normal" => Some(Self::Normal),
+            "relaxed" => Some(Self::Relaxed),
+            _ => None,
+        }
+    }
+
+    fn system_prompt(self) -> String {
+        let rules = match self {
+            Self::Normal => NORMAL,
+            Self::Relaxed => RELAXED,
+        };
+        format!("{SYSTEM_PROMPT} {rules}")
+    }
+}
 
 /// How many times a run asks the provider again with tool results before it gives up.
 const MAX_ROUNDS: usize = 50;
+/// How long a call waits for the user's approval; then it counts as declined.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The results of calls that didn't get the user's approval.
+const DECLINED: &str = "The user declined this call.";
+const DECLINED_WITH_MESSAGE: &str =
+    "The user declined this call, and said what to do instead in their next message.";
+const NOT_ANSWERED: &str = "The user didn't answer within 10 minutes, so this call didn't run.";
+const SKIPPED: &str = "This call didn't run, as the user declined an earlier one.";
 
 #[derive(Default)]
 pub struct Runs {
@@ -45,11 +101,32 @@ pub struct Runs {
 }
 
 struct Run {
-    /// The reply so far, for a page that attaches mid-run. Events are sent while it's locked, so a
+    /// Where the run is, for a page that attaches mid-run. Events are sent while it's locked, so a
     /// page that copies it and subscribes in one go misses nothing and gets nothing twice.
-    progress: Mutex<Vec<ContentBlock>>,
+    progress: Mutex<Progress>,
     events: broadcast::Sender<RunEvent>,
     stopped: watch::Sender<bool>,
+    /// Where the user's answer goes, for the call that waits for it.
+    answer: Mutex<Option<(String, oneshot::Sender<Decision>)>>,
+}
+
+#[derive(Default)]
+struct Progress {
+    /// The reply so far.
+    reply: Vec<ContentBlock>,
+    /// The call that waits for the user's approval, and why it needs it.
+    approval: Option<(String, String)>,
+    /// The call that runs now.
+    running: Option<String>,
+    /// The results of the reply's calls that finished, until they're stored.
+    results: Vec<(String, Vec<ContentBlock>, bool)>,
+}
+
+/// The user's answer to a call that waits for approval.
+pub enum Decision {
+    Approve,
+    /// With what to do instead, which is stored as the user's message.
+    Decline { message: Option<String> },
 }
 
 /// What a page following a run gets, as server-sent events.
@@ -59,6 +136,15 @@ pub enum RunEvent {
     Thinking(String),
     /// A complete tool call of the reply. It runs once the reply is stored.
     ToolUse { id: String, name: String, input: Value },
+    /// A call waits for the user's approval, with the model's reason (it may be empty).
+    Approval { id: String, reason: String },
+    /// It no longer waits: answered, timed out, or the run was stopped.
+    Answered { id: String },
+    /// A call starts running; the calls after it wait their turn.
+    ToolStart { id: String },
+    /// A call's result, as soon as it has one (also when it didn't run). They're all stored
+    /// together when the reply's calls are done.
+    ToolResult { id: String, content: Vec<ContentBlock>, is_error: bool },
     /// A stored message: the user's at the start, then each reply and each round of tool results.
     Message(Arc<Message>),
     Error(String),
@@ -74,6 +160,13 @@ impl RunEvent {
             Self::ToolUse { id, name, input } => (
                 "tool_use",
                 json!({ "id": id, "name": name, "input": input }),
+            ),
+            Self::Approval { id, reason } => ("approval", json!({ "id": id, "reason": reason })),
+            Self::Answered { id } => ("answered", json!({ "id": id })),
+            Self::ToolStart { id } => ("tool_start", json!({ "id": id })),
+            Self::ToolResult { id, content, is_error } => (
+                "tool_result",
+                json!({ "id": id, "content": content, "is_error": is_error }),
             ),
             Self::Message(message) => ("message", json!({ "message": &**message })),
             Self::Error(message) => ("error", json!({ "message": message })),
@@ -91,6 +184,7 @@ pub struct Request {
     pub provider: String,
     pub model: String,
     pub effort: Option<Effort>,
+    pub approvals: Approvals,
     /// The conversation, ending with the user's new message.
     pub messages: Vec<Message>,
 }
@@ -106,6 +200,27 @@ pub struct Context {
 impl Runs {
     pub fn is_running(&self, session: i64) -> bool {
         self.active.lock().unwrap().contains_key(&session)
+    }
+
+    /// Whether the session's run waits for the user to approve a call.
+    pub fn is_waiting(&self, session: i64) -> bool {
+        let run = self.active.lock().unwrap().get(&session).cloned();
+        run.is_some_and(|run| run.progress.lock().unwrap().approval.is_some())
+    }
+
+    /// Answers the call that waits for approval; false when that call doesn't wait.
+    pub fn decide(&self, session: i64, call: &str, decision: Decision) -> bool {
+        let Some(run) = self.active.lock().unwrap().get(&session).cloned() else {
+            return false;
+        };
+        let mut answer = run.answer.lock().unwrap();
+        match answer.take() {
+            Some((id, sender)) if id == call => sender.send(decision).is_ok(),
+            other => {
+                *answer = other;
+                false
+            }
+        }
     }
 
     /// Starts a run unless the session has one. Its events follow `first`.
@@ -125,6 +240,7 @@ impl Runs {
             progress: Mutex::default(),
             events,
             stopped: watch::Sender::new(false),
+            answer: Mutex::default(),
         });
         active.insert(request.session, Arc::clone(&run));
         drop(active);
@@ -139,8 +255,8 @@ impl Runs {
         Some(follow(vec![first], receiver))
     }
 
-    /// The session's run from where it is: the reply so far, then the rest. Just `done` when it has
-    /// none.
+    /// The session's run from where it is: the reply so far and the call that waits for approval,
+    /// then the rest. Just `done` when it has none.
     pub fn attach(&self, session: i64) -> impl Stream<Item = Result<SseEvent, Infallible>> + use<> {
         let run = self.active.lock().unwrap().get(&session).cloned();
         let Some(run) = run else {
@@ -148,7 +264,8 @@ impl Runs {
         };
         let progress = run.progress.lock().unwrap();
         let receiver = run.events.subscribe();
-        let catch_up = progress
+        let mut catch_up: Vec<_> = progress
+            .reply
             .iter()
             .filter_map(|block| match block {
                 ContentBlock::Text { text } => Some(RunEvent::Text(text.clone())),
@@ -161,6 +278,22 @@ impl Runs {
                 _ => None,
             })
             .collect();
+        for (id, content, is_error) in &progress.results {
+            catch_up.push(RunEvent::ToolResult {
+                id: id.clone(),
+                content: content.clone(),
+                is_error: *is_error,
+            });
+        }
+        if let Some(id) = &progress.running {
+            catch_up.push(RunEvent::ToolStart { id: id.clone() });
+        }
+        if let Some((id, reason)) = &progress.approval {
+            catch_up.push(RunEvent::Approval {
+                id: id.clone(),
+                reason: reason.clone(),
+            });
+        }
         drop(progress);
         follow(catch_up, receiver)
     }
@@ -185,22 +318,41 @@ enum Ending {
 impl Run {
     fn send(&self, event: RunEvent) {
         let mut progress = self.progress.lock().unwrap();
+        let reply = &mut progress.reply;
         match &event {
-            RunEvent::Text(text) => match progress.last_mut() {
+            RunEvent::Text(text) => match reply.last_mut() {
                 Some(ContentBlock::Text { text: last }) => last.push_str(text),
-                _ => progress.push(ContentBlock::Text { text: text.clone() }),
+                _ => reply.push(ContentBlock::Text { text: text.clone() }),
             },
-            RunEvent::Thinking(thinking) => match progress.last_mut() {
+            RunEvent::Thinking(thinking) => match reply.last_mut() {
                 Some(ContentBlock::Thinking { thinking: last }) => last.push_str(thinking),
-                _ => progress.push(ContentBlock::Thinking {
+                _ => reply.push(ContentBlock::Thinking {
                     thinking: thinking.clone(),
                 }),
             },
-            RunEvent::ToolUse { id, name, input } => progress.push(ContentBlock::ToolUse {
+            RunEvent::ToolUse { id, name, input } => reply.push(ContentBlock::ToolUse {
                 id: id.clone(),
                 name: name.clone(),
                 input: input.clone(),
             }),
+            RunEvent::Approval { id, reason } => {
+                progress.approval = Some((id.clone(), reason.clone()));
+            }
+            RunEvent::Answered { .. } => progress.approval = None,
+            RunEvent::ToolStart { id } => progress.running = Some(id.clone()),
+            RunEvent::ToolResult {
+                id,
+                content,
+                is_error,
+            } => {
+                progress.running = None;
+                progress.results.push((id.clone(), content.clone(), *is_error));
+            }
+            // Stored results are in the messages now.
+            RunEvent::Message(message) if message.role == "user" => {
+                progress.running = None;
+                progress.results.clear();
+            }
             RunEvent::Message(_) | RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
@@ -236,7 +388,7 @@ impl Run {
             let body = MessagesRequest {
                 model: request.model.clone(),
                 effort: request.effort,
-                system: Some(SYSTEM_PROMPT.into()),
+                system: Some(request.approvals.system_prompt()),
                 messages: messages.clone(),
                 tools: toolset.definitions(),
                 // Lets the provider continue its own session for this one.
@@ -245,7 +397,7 @@ impl Run {
             let ending = self.relay(&context.providers, &request.provider, &body).await;
 
             // What was said is kept, also when it was stopped or broke off.
-            let reply = std::mem::take(&mut *self.progress.lock().unwrap());
+            let reply = std::mem::take(&mut self.progress.lock().unwrap().reply);
             if reply.is_empty() {
                 return match ending {
                     Ending::Failed(error) => Some(error),
@@ -272,12 +424,12 @@ impl Run {
 
             // Every call gets a result, also when they don't run, so the conversation goes on
             // from here.
-            let results = match &ending {
+            let (results, message) = match &ending {
                 Ending::Stopped(StopReason::ToolUse) => {
                     self.run_tools(context, &toolset, &calls, session, request.user)
                         .await
                 }
-                _ => HashMap::new(),
+                _ => (HashMap::new(), None),
             };
             let not_run = match &ending {
                 Ending::Stopped(StopReason::ToolUse) | Ending::Cancelled => {
@@ -302,12 +454,23 @@ impl Run {
                     },
                 })
                 .collect();
-            let results_message = ProviderMessage {
+            let mut results_message = ProviderMessage {
                 role: Role::User,
                 content,
             };
             if let Err(err) = self.store(&context.db, session, &results_message).await {
                 return Some(err);
+            }
+            // Stored on its own, as the user's; the provider gets it with the results.
+            if let Some(text) = message {
+                let message = ProviderMessage {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text }],
+                };
+                if let Err(err) = self.store(&context.db, session, &message).await {
+                    return Some(err);
+                }
+                results_message.content.extend(message.content);
             }
             match ending {
                 Ending::Stopped(StopReason::ToolUse) if !*self.stopped.borrow() => {}
@@ -322,7 +485,7 @@ impl Run {
 
     /// Runs the calls one after another, in the reply's order, as a later one may depend on an
     /// earlier one (an edit, then a command that runs it). Stops when the run is stopped. Returns
-    /// the results of those that finished, by call id.
+    /// the results of those that finished, by call id, and the message the user declined one with.
     async fn run_tools(
         &self,
         context: &Context,
@@ -330,17 +493,79 @@ impl Run {
         calls: &[(String, String, Value)],
         session: i64,
         user: i64,
-    ) -> HashMap<String, (Vec<ContentBlock>, bool)> {
+    ) -> (HashMap<String, (Vec<ContentBlock>, bool)>, Option<String>) {
         let mut results = HashMap::new();
+        let mut declined = false;
+        let mut message = None;
+        let error = |text: &str| (vec![ContentBlock::Text { text: text.into() }], true);
         for (id, name, input) in calls {
+            if declined {
+                self.finish(&mut results, id, error(SKIPPED));
+                continue;
+            }
+            if let Some(reason) = toolset.approval(name, input) {
+                let answer = tokio::select! {
+                    answer = self.ask(id, reason) => Some(answer),
+                    () = self.stopped() => None,
+                };
+                self.answer.lock().unwrap().take();
+                self.send(RunEvent::Answered { id: id.clone() });
+                let refusal = match answer {
+                    // Stopped.
+                    None => break,
+                    Some(Some(Decision::Approve)) => None,
+                    Some(Some(Decision::Decline { message: None })) => Some(DECLINED),
+                    Some(Some(Decision::Decline { message: text })) => {
+                        message = text;
+                        Some(DECLINED_WITH_MESSAGE)
+                    }
+                    Some(None) => Some(NOT_ANSWERED),
+                };
+                if let Some(refusal) = refusal {
+                    self.finish(&mut results, id, error(refusal));
+                    declined = true;
+                    continue;
+                }
+            }
+            self.send(RunEvent::ToolStart { id: id.clone() });
             let output = tokio::select! {
                 output = context.tools.call(toolset, name, input, session, user) => output,
                 // Dropping the call closes its connection.
                 () = self.stopped() => break,
             };
-            results.insert(id.clone(), (tools::result_content(&output), output.is_error));
+            let result = (tools::result_content(&output), output.is_error);
+            self.finish(&mut results, id, result);
         }
-        results
+        (results, message)
+    }
+
+    /// A call's result, for the page now and for the results message later.
+    fn finish(
+        &self,
+        results: &mut HashMap<String, (Vec<ContentBlock>, bool)>,
+        id: &str,
+        (content, is_error): (Vec<ContentBlock>, bool),
+    ) {
+        self.send(RunEvent::ToolResult {
+            id: id.to_owned(),
+            content: content.clone(),
+            is_error,
+        });
+        results.insert(id.to_owned(), (content, is_error));
+    }
+
+    /// Waits for the user to approve the call; `None` when they don't answer in time.
+    async fn ask(&self, id: &str, reason: String) -> Option<Decision> {
+        let (sender, receiver) = oneshot::channel();
+        *self.answer.lock().unwrap() = Some((id.to_owned(), sender));
+        self.send(RunEvent::Approval {
+            id: id.to_owned(),
+            reason,
+        });
+        tokio::time::timeout(APPROVAL_TIMEOUT, receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
     }
 
     async fn store(

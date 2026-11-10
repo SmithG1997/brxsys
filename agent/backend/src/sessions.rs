@@ -26,12 +26,14 @@ use crate::{
 const MAX_TITLE_LEN: usize = 200;
 const MAX_ID_LEN: usize = 200;
 const MAX_MESSAGE_LEN: usize = 100_000;
+/// The field that marks a text block as the note of an approvals change (see `approvals_note`).
+const APPROVALS_NOTE: &str = "approvals";
 
 /// The session columns, as a macro so queries stay `&'static str` (sqlx only takes dynamic SQL
 /// marked safe).
 macro_rules! session_columns {
     () => {
-        "id, folder_id, title, provider, model, effort, created_at, updated_at"
+        "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at"
     };
 }
 
@@ -45,11 +47,16 @@ pub struct Session {
     #[serde(flatten)]
     #[sqlx(flatten)]
     model: ModelChoice,
+    /// How readily its agent asks for approval: `normal` or `relaxed`.
+    approvals: String,
     created_at: String,
     updated_at: String,
     /// Whether a reply is on the way.
     #[sqlx(skip)]
     running: bool,
+    /// Whether its run waits for the user to approve a call.
+    #[sqlx(skip)]
+    waiting: bool,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default)]
@@ -99,6 +106,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}/messages", get(messages).post(send))
         .route("/sessions/{id}/events", get(events))
         .route("/sessions/{id}/stop", post(stop))
+        .route("/sessions/{id}/approval", post(approval))
 }
 
 async fn list(user: User, State(state): State<AppState>) -> Result<Json<Vec<Session>>, ApiError> {
@@ -112,6 +120,7 @@ async fn list(user: User, State(state): State<AppState>) -> Result<Json<Vec<Sess
     .await?;
     for session in &mut sessions {
         session.running = state.runs.is_running(session.id);
+        session.waiting = state.runs.is_waiting(session.id);
     }
     Ok(Json(sessions))
 }
@@ -123,6 +132,8 @@ struct CreateSession {
     folder_id: Option<i64>,
     #[serde(flatten)]
     model: ModelChoice,
+    #[serde(default)]
+    approvals: Option<String>,
 }
 
 async fn create(
@@ -135,9 +146,10 @@ async fn create(
         folders::ensure_owned(&state.db, user, folder).await?;
     }
     let model = validate_model(body.model)?;
+    let approvals = validate_approvals(body.approvals.as_deref().unwrap_or("normal"))?;
     let session = sqlx::query_as(concat!(
-        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING ",
+        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort, approvals)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING ",
         session_columns!()
     ))
     .bind(user.0)
@@ -146,6 +158,7 @@ async fn create(
     .bind(model.provider)
     .bind(model.model)
     .bind(model.effort)
+    .bind(approvals)
     .fetch_one(&state.db)
     .await?;
     Ok((StatusCode::CREATED, Json(session)))
@@ -161,6 +174,9 @@ struct UpdateSession {
     /// Replaces the whole choice when any of it is given.
     #[serde(flatten)]
     model: ModelChoice,
+    /// Taken by the next message's run.
+    #[serde(default)]
+    approvals: Option<String>,
 }
 
 async fn update(
@@ -188,6 +204,13 @@ async fn update(
             .execute(&mut *tx)
             .await?;
     }
+    if let Some(approvals) = &body.approvals {
+        sqlx::query("UPDATE sessions SET approvals = ? WHERE id = ?")
+            .bind(validate_approvals(approvals)?)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     let ModelChoice {
         provider,
         model,
@@ -207,6 +230,7 @@ async fn update(
     tx.commit().await?;
     Ok(Json(Session {
         running: state.runs.is_running(id),
+        waiting: state.runs.is_waiting(id),
         ..session
     }))
 }
@@ -290,16 +314,16 @@ async fn send(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let sent = insert_message(
-        &mut *tx,
-        id,
-        "user",
-        &json!([{ "type": "text", "text": text }]),
-    )
-    .await?;
+    let approvals = fetch(&mut *tx, id).await?.approvals;
+    let earlier = load_messages(&mut *tx, id).await?;
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if approvals_in_effect(&earlier) != approvals {
+        content.insert(0, approvals_note(&approvals));
+    }
+    let sent = insert_message(&mut *tx, id, "user", &Value::Array(content)).await?;
     touch(&mut *tx, id, &sent.created_at).await?;
-    let messages = load_messages(&mut *tx, id).await?;
     tx.commit().await?;
+    let messages = [earlier, vec![sent.clone()]].concat();
 
     let request = runs::Request {
         session: id,
@@ -307,6 +331,7 @@ async fn send(
         provider,
         model: model_id,
         effort,
+        approvals: runs::Approvals::parse(&approvals).unwrap_or_default(),
         messages,
     };
     let events = state
@@ -335,6 +360,43 @@ async fn stop(
 ) -> Result<StatusCode, ApiError> {
     ensure_owned(&state.db, user, id).await?;
     state.runs.stop(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Approval {
+    /// The id of the tool call that waits.
+    call: String,
+    approve: bool,
+    /// When declining: what to do instead, stored as the user's message.
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Answers the tool call the session's run waits on; the run goes on, and its events say how.
+async fn approval(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Approval>,
+) -> Result<StatusCode, ApiError> {
+    ensure_owned(&state.db, user, id).await?;
+    let message = body.message.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    if message.is_some_and(|text| text.len() > MAX_MESSAGE_LEN) {
+        return Err(ApiError::BadRequest(format!(
+            "a message must be 1-{MAX_MESSAGE_LEN} bytes"
+        )));
+    }
+    let decision = if body.approve {
+        runs::Decision::Approve
+    } else {
+        runs::Decision::Decline {
+            message: message.map(str::to_owned),
+        }
+    };
+    if !state.runs.decide(id, &body.call, decision) {
+        return Err(ApiError::Conflict("that call doesn't wait for an answer".into()));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -436,6 +498,39 @@ fn validate_model(choice: ModelChoice) -> Result<ModelChoice, ApiError> {
     Ok(choice)
 }
 
+/// The approvals the conversation was told about last: the latest note's, else normal (what the
+/// system prompt says when nothing was chosen).
+fn approvals_in_effect(messages: &[Message]) -> &str {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+        .flat_map(|message| message.content.as_array().into_iter().flatten())
+        .find_map(|block| block[APPROVALS_NOTE].as_str())
+        .unwrap_or("normal")
+}
+
+/// Tells the model in the conversation that the session's approvals changed. The system prompt
+/// says it too, but a model tends to go on as the calls before it did. Stored as a text block of
+/// the user's message, marked with the level, so the page shows it as a note.
+fn approvals_note(approvals: &str) -> Value {
+    let text = format!(
+        "[The user set approvals to {approvals} from here on. Follow the approval rules in your \
+         instructions for every call, also where earlier calls in this conversation were handled \
+         differently.]"
+    );
+    json!({ "type": "text", "text": text, APPROVALS_NOTE: approvals })
+}
+
+fn validate_approvals(approvals: &str) -> Result<&str, ApiError> {
+    match runs::Approvals::parse(approvals) {
+        Some(_) => Ok(approvals),
+        None => Err(ApiError::BadRequest(
+            "invalid approvals: must be normal or relaxed".into(),
+        )),
+    }
+}
+
 fn validate_title(title: &str) -> Result<&str, ApiError> {
     let title = title.trim();
     if title.is_empty()
@@ -447,4 +542,29 @@ fn validate_title(title: &str) -> Result<&str, ApiError> {
         )));
     }
     Ok(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(content: Value) -> Message {
+        Message {
+            id: 0,
+            role: "user".into(),
+            content,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn finds_the_approvals_in_effect() {
+        assert_eq!(approvals_in_effect(&[]), "normal");
+        let text = user(json!([{ "type": "text", "text": "hi" }]));
+        let relaxed = user(json!([approvals_note("relaxed"), { "type": "text", "text": "go" }]));
+        let normal = user(json!([approvals_note("normal")]));
+        assert_eq!(approvals_in_effect(std::slice::from_ref(&text)), "normal");
+        assert_eq!(approvals_in_effect(&[relaxed.clone(), text.clone()]), "relaxed");
+        assert_eq!(approvals_in_effect(&[relaxed, normal, text]), "normal");
+    }
 }

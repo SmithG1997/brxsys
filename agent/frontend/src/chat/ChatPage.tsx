@@ -5,6 +5,7 @@ import {
   addToReply,
   api,
   isToolResults,
+  type Approvals,
   type ContentBlock,
   type Folder,
   type Message,
@@ -12,16 +13,20 @@ import {
   type Provider,
   type RunEvent,
   type Session,
+  type ToolResultBlock,
 } from '../api'
-import { Conversation } from './Conversation'
+import { Conversation, type Approval } from './Conversation'
+import { Dropdown } from './Dropdown'
 import { ModelPicker } from './ModelPicker'
-import { rememberChoice, resolveChoice, sessionChoice } from './models'
+import { APPROVALS_LABELS, rememberChoice, resolveChoice, sessionChoice } from './models'
 import { SessionTree, type Item } from './SessionTree'
 import './chat.css'
 
 const COLLAPSED_KEY = 'agent.collapsed-folders'
 /** How often the providers are asked again, so one that's installed, signed in or gone shows up. */
 const PROVIDERS_REFRESH_MS = 10_000
+/** How often the sessions are asked again, so runs elsewhere and calls waiting there show up. */
+const SESSIONS_REFRESH_MS = 5_000
 const MAX_TITLE = 60
 
 export function ChatPage() {
@@ -39,6 +44,8 @@ export function ChatPage() {
   const [providers, setProviders] = useState<Provider[] | null>(null)
   /** The model chosen for the next new session, before it exists. */
   const [draft, setDraft] = useState<ModelChoice | null>(null)
+  /** The approvals of the next new session: every one starts at normal. */
+  const [draftApprovals, setDraftApprovals] = useState<Approvals>('normal')
   /** Runs followed here, by session: the reply so far, and how the last one ended. */
   const [runs, setRuns] = useState<Record<number, Live>>({})
   /** Sessions whose run is being followed, so it's followed once. */
@@ -63,6 +70,13 @@ export function ChatPage() {
       },
       (err: unknown) => setLoadError(err instanceof Error ? err.message : String(err)),
     )
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
+    }, SESSIONS_REFRESH_MS)
+    return () => window.clearInterval(timer)
   }, [])
 
   useEffect(() => {
@@ -114,6 +128,16 @@ export function ChatPage() {
     api.updateSession(active, next).then(updateSession, fail)
   }
 
+  const approvals = active === null ? draftApprovals : (activeSession?.approvals ?? 'normal')
+  const chooseApprovals = (next: Approvals) => {
+    if (active === null || !activeSession) {
+      setDraftApprovals(next)
+      return
+    }
+    updateSession({ ...activeSession, approvals: next })
+    api.updateSession(active, { approvals: next }).then(updateSession, fail)
+  }
+
   const updateSession = (session: Session) =>
     setSessions((current) => sortSessions((current ?? []).map((s) => (s.id === session.id ? session : s))))
 
@@ -143,11 +167,31 @@ export function ChatPage() {
             if (event.message.role === 'assistant') {
               // The reply is stored: it shows as a message now.
               updateRun(session, (run) => ({ ...run, reply: [] }))
-            } else if (!isToolResults(event.message)) {
-              setPending(null)
+            } else {
+              // Stored results are in the messages now.
+              updateRun(session, (run) => ({ ...run, results: NO_RESULTS, current: null }))
+              if (!isToolResults(event.message)) setPending(null)
             }
           } else if (event.type === 'text' || event.type === 'thinking' || event.type === 'tool_use') {
             updateRun(session, (run) => ({ ...run, reply: addToReply(run.reply, event) }))
+          } else if (event.type === 'approval') {
+            updateRun(session, (run) => ({ ...run, approval: { id: event.id, reason: event.reason } }))
+          } else if (event.type === 'tool_start') {
+            updateRun(session, (run) => ({ ...run, current: event.id }))
+          } else if (event.type === 'tool_result') {
+            const result: ToolResultBlock = {
+              type: 'tool_result',
+              tool_use_id: event.id,
+              content: event.content,
+              is_error: event.is_error,
+            }
+            updateRun(session, (run) => ({
+              ...run,
+              current: run.current === event.id ? null : run.current,
+              results: { ...run.results, [event.id]: result },
+            }))
+          } else if (event.type === 'answered') {
+            updateRun(session, (run) => (run.approval?.id === event.id ? { ...run, approval: null } : run))
           } else if (event.type === 'error') {
             updateRun(session, (run) => ({ ...run, error: event.message }))
           }
@@ -156,7 +200,7 @@ export function ChatPage() {
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
-        updateRun(session, (run) => ({ ...run, running: false, reply: [] }))
+        updateRun(session, (run) => ({ ...IDLE, error: run.error }))
         setPending((current) => (current?.session === session ? null : current))
         // Its activity time and running mark changed.
         api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
@@ -174,11 +218,22 @@ export function ChatPage() {
 
   const send = async (text: string) => {
     if (!choice) return
+    // While a call waits for approval, a message declines it and says what to do instead.
+    const waitingCall = active === null ? null : runs[active]?.approval
+    if (active !== null && waitingCall) {
+      setPending({ session: active, text })
+      api.approve(active, waitingCall.id, false, text).catch((err: unknown) => {
+        fail(err)
+        setPending(null)
+      })
+      return
+    }
     let session = active
     setPending({ session, text })
     try {
       if (session === null) {
-        const created = await api.createSession(titleFrom(text), null, choice)
+        const created = await api.createSession(titleFrom(text), null, choice, draftApprovals)
+        setDraftApprovals('normal')
         setLoaded({ session: created.id, messages: [], error: null })
         setSessions((current) => sortSessions([created, ...(current ?? [])]))
         session = created.id
@@ -197,6 +252,10 @@ export function ChatPage() {
     if (active !== null) api.stop(active).catch(fail)
   }
 
+  const answer = (call: string, approve: boolean) => {
+    if (active !== null) api.approve(active, call, approve).catch(fail)
+  }
+
   const activeRun = active === null ? null : runs[active]
   const busy = new Set([
     ...(sessions ?? []).filter((session) => session.running).map((session) => session.id),
@@ -204,6 +263,12 @@ export function ChatPage() {
       .filter(([, run]) => run.running)
       .map(([id]) => Number(id)),
   ])
+  // A run followed here knows best; the list may be a few seconds old.
+  const waiting = new Set(
+    (sessions ?? [])
+      .filter((session) => (runs[session.id]?.running ? runs[session.id].approval : session.waiting))
+      .map((session) => session.id),
+  )
 
   const toggle = (folder: number) =>
     setCollapsed((current) => {
@@ -277,6 +342,7 @@ export function ChatPage() {
           sessions={sessions}
           selected={active}
           busy={busy}
+          waiting={waiting}
           collapsed={collapsed}
           onToggle={toggle}
           onSelect={select}
@@ -312,10 +378,22 @@ export function ChatPage() {
             reply={activeRun?.running ? activeRun.reply : null}
             runError={activeRun?.error ?? null}
             running={activeRun?.running ?? false}
+            approval={activeRun?.running ? activeRun.approval : null}
+            liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
+            current={activeRun?.running ? activeRun.current : null}
             onSend={(text) => void send(text)}
             onStop={stop}
+            onAnswer={answer}
             settings={
-              <ModelPicker providers={providers} choice={choice} onChoose={choose} />
+              <>
+                <ModelPicker providers={providers} choice={choice} onChoose={choose} />
+                <Dropdown<Approvals>
+                  label="Approvals"
+                  value={approvals}
+                  options={APPROVALS}
+                  onChange={chooseApprovals}
+                />
+              </>
             }
           />
         )}
@@ -350,9 +428,29 @@ type Live = {
   reply: ContentBlock[]
   /** Why the last run failed. */
   error: string | null
+  /** The tool call that waits for the user's approval. */
+  approval: Approval | null
+  /** The call that runs now; the reply's later calls wait their turn. */
+  current: string | null
+  /** Results of the reply's calls that finished, by call id, until they're stored. */
+  results: Record<string, ToolResultBlock>
 }
 
-const IDLE: Live = { running: false, reply: [], error: null }
+const NO_RESULTS: Record<string, ToolResultBlock> = {}
+
+const APPROVALS = (['normal', 'relaxed'] as const).map((value) => ({
+  value,
+  label: APPROVALS_LABELS[value],
+}))
+
+const IDLE: Live = {
+  running: false,
+  reply: [],
+  error: null,
+  approval: null,
+  current: null,
+  results: NO_RESULTS,
+}
 
 /** A new session's title: the start of its first message. */
 function titleFrom(text: string) {
