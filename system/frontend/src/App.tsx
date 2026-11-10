@@ -1,16 +1,19 @@
-import { useEffect } from 'react'
 import { useAuth } from './auth/AuthContext'
 import { AppShell } from './components/AppShell'
+import { Redirect } from './components/Redirect'
+import { PagesProvider } from './package-pages/PagesProvider'
 import { HomePage } from './pages/HomePage'
 import { LoginPage } from './pages/LoginPage'
 import { NotFoundPage } from './pages/NotFoundPage'
+import { PackagePage } from './pages/PackagePage'
 import { SettingsPage } from './pages/SettingsPage'
 import { SETTINGS_SECTIONS } from './pages/settings/sections'
-import { navigate, usePath } from './router'
+import { usePath } from './router'
 
-function Redirect({ to }: { to: string }) {
-  useEffect(() => navigate(to, { replace: true }), [to])
-  return null
+/** The id in /pages/<id>. */
+function packagePageId(path: string): number | null {
+  const match = /^\/pages\/(\d+)\/?$/.exec(path)
+  return match ? Number(match[1]) : null
 }
 
 function Page({ path }: { path: string }) {
@@ -36,12 +39,22 @@ function App() {
       )
     case 'anonymous':
       return <LoginPage />
-    case 'authenticated':
+    case 'authenticated': {
+      const pageId = packagePageId(path)
       return (
-        <AppShell>
-          <Page path={path} />
-        </AppShell>
+        <PagesProvider>
+          {pageId === null ? (
+            <AppShell>
+              <Page path={path} />
+            </AppShell>
+          ) : (
+            <AppShell fullBleed>
+              <PackagePage id={pageId} />
+            </AppShell>
+          )}
+        </PagesProvider>
       )
+    }
   }
 }
 

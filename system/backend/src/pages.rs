@@ -1,0 +1,259 @@
+//! Pages: URLs inside a package that the shell lists and can pin to its top bar. Packages
+//! register their own pages, idempotently: a page is identified by its package and path, so
+//! registering it again only updates its title.
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, patch},
+};
+use sea_query::{Expr, ExprTrait, Iden, OnConflict, Order, Query};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, SqlitePool};
+
+use crate::{AppState, auth::Caller, db::BuildSqlite, error::ApiError, packages::is_valid_name};
+
+const MAX_TITLE_LEN: usize = 64;
+const MAX_PATH_LEN: usize = 1024;
+
+#[derive(Iden)]
+enum Pages {
+    Table,
+    Id,
+    Package,
+    Path,
+    Title,
+    PinnedAt,
+    CreatedAt,
+    UpdatedAt,
+}
+
+const COLUMNS: [Pages; 7] = [
+    Pages::Id,
+    Pages::Package,
+    Pages::Path,
+    Pages::Title,
+    Pages::PinnedAt,
+    Pages::CreatedAt,
+    Pages::UpdatedAt,
+];
+
+#[derive(FromRow)]
+struct PageRow {
+    id: i64,
+    package: String,
+    path: String,
+    title: String,
+    pinned_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize)]
+struct PageView {
+    id: i64,
+    package: String,
+    path: String,
+    title: String,
+    /// Where the browser opens it, through the proxy.
+    url: String,
+    pinned: bool,
+    pinned_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<PageRow> for PageView {
+    fn from(row: PageRow) -> Self {
+        Self {
+            url: format!("/pkg/{}{}", row.package, row.path),
+            pinned: row.pinned_at.is_some(),
+            pinned_at: row.pinned_at.as_deref().map(utc),
+            created_at: utc(&row.created_at),
+            updated_at: utc(&row.updated_at),
+            id: row.id,
+            package: row.package,
+            path: row.path,
+            title: row.title,
+        }
+    }
+}
+
+/// SQLite's `CURRENT_TIMESTAMP` is UTC without a zone; make it RFC 3339.
+fn utc(timestamp: &str) -> String {
+    format!("{}Z", timestamp.replacen(' ', "T", 1))
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/", get(list).put(register))
+        .route("/{id}", patch(update).delete(remove))
+}
+
+/// Every page; pinned ones first, in the order they were pinned.
+async fn list(
+    _caller: Caller,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PageView>>, ApiError> {
+    let (sql, values) = Query::select()
+        .columns(COLUMNS)
+        .from(Pages::Table)
+        .order_by_expr(Expr::col(Pages::PinnedAt).is_null(), Order::Asc)
+        .order_by(Pages::PinnedAt, Order::Asc)
+        .order_by(Pages::Title, Order::Asc)
+        .order_by(Pages::Id, Order::Asc)
+        .build_sqlite();
+    let rows: Vec<PageRow> = sqlx::query_as_with(sql, values)
+        .fetch_all(&state.db)
+        .await?;
+    Ok(Json(rows.into_iter().map(PageView::from).collect()))
+}
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    /// Defaults to the calling package. Users (and packages registering for a dev tunnel) name it.
+    package: Option<String>,
+    path: String,
+    title: String,
+}
+
+/// Adds the page, or updates its title if the package already has one at this path. Its pin is
+/// kept, so a package can register its pages every time it starts.
+async fn register(
+    caller: Caller,
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRequest>,
+) -> Result<Json<PageView>, ApiError> {
+    let package = match (req.package, &caller) {
+        (Some(package), _) => package,
+        (None, Caller::Package(package)) => package.clone(),
+        (None, Caller::User(_)) => {
+            return Err(ApiError::BadRequest("package is required".into()));
+        }
+    };
+    if !is_valid_name(&package) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid package name {package:?}"
+        )));
+    }
+    validate_path(&req.path).map_err(ApiError::BadRequest)?;
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "the title must be 1-{MAX_TITLE_LEN} characters"
+        )));
+    }
+
+    let (sql, values) = Query::insert()
+        .into_table(Pages::Table)
+        .columns([Pages::Package, Pages::Path, Pages::Title])
+        .values_panic([
+            package.as_str().into(),
+            req.path.as_str().into(),
+            title.into(),
+        ])
+        .on_conflict(
+            OnConflict::columns([Pages::Package, Pages::Path])
+                .update_column(Pages::Title)
+                .value(Pages::UpdatedAt, Expr::current_timestamp())
+                .to_owned(),
+        )
+        .returning(Query::returning().columns(COLUMNS))
+        .build_sqlite();
+    let row: PageRow = sqlx::query_as_with(sql, values)
+        .fetch_one(&state.db)
+        .await?;
+    tracing::info!(package, path = req.path, by = %caller, "registered page");
+    Ok(Json(row.into()))
+}
+
+/// A path inside the package, as it goes after `/pkg/<name>`: absolute, but not `//host`, which
+/// browsers would read as another origin.
+fn validate_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.starts_with("//") {
+        return Err("the path must start with a single /".into());
+    }
+    if path.len() > MAX_PATH_LEN || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "the path must be at most {MAX_PATH_LEN} characters, without spaces"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct UpdateRequest {
+    pinned: bool,
+}
+
+async fn update(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateRequest>,
+) -> Result<Json<PageView>, ApiError> {
+    // Pinning an already pinned page keeps its place.
+    let pinned_at = match req.pinned {
+        true => Expr::cust("COALESCE(pinned_at, CURRENT_TIMESTAMP)"),
+        false => Expr::cust("NULL"),
+    };
+    let (sql, values) = Query::update()
+        .table(Pages::Table)
+        .value(Pages::PinnedAt, pinned_at)
+        .and_where(Expr::col(Pages::Id).eq(id))
+        .returning(Query::returning().columns(COLUMNS))
+        .build_sqlite();
+    let row: PageRow = sqlx::query_as_with(sql, values)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    tracing::info!(page = id, pinned = req.pinned, by = %caller, "updated page");
+    Ok(Json(row.into()))
+}
+
+async fn remove(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let (sql, values) = Query::delete()
+        .from_table(Pages::Table)
+        .and_where(Expr::col(Pages::Id).eq(id))
+        .build_sqlite();
+    if sqlx::query_with(sql, values)
+        .execute(&state.db)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(ApiError::NotFound);
+    }
+    tracing::info!(page = id, by = %caller, "deleted page");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes a package's pages, when the package is deleted.
+pub async fn delete_for_package(db: &SqlitePool, package: &str) -> Result<(), sqlx::Error> {
+    let (sql, values) = Query::delete()
+        .from_table(Pages::Table)
+        .and_where(Expr::col(Pages::Package).eq(package))
+        .build_sqlite();
+    sqlx::query_with(sql, values).execute(db).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        for valid in ["/", "/settings", "/a/b?x=1#y"] {
+            assert!(validate_path(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["", "x", "//evil.example", "/a b", "/a\n"] {
+            assert!(validate_path(invalid).is_err(), "{invalid:?}");
+        }
+    }
+}

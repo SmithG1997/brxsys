@@ -25,7 +25,7 @@ use sqlx::SqlitePool;
 use tempfile::NamedTempFile;
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 
-pub use self::manifest::Manifest;
+pub use self::manifest::{Manifest, is_valid_name};
 use self::repo::PackageRow;
 use crate::{
     AppState,
@@ -278,6 +278,7 @@ impl Manager {
         runtime::remove_image(&self.docker, name).await;
         repo::delete(&self.db, name).await?;
         package_tokens::revoke(&self.db, name).await?;
+        crate::pages::delete_for_package(&self.db, name).await?;
         self.upstreams.write().unwrap().remove(name);
         tracing::info!(package = name, by = %caller, "deleted package");
         Ok(())

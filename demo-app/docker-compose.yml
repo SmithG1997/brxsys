@@ -19,8 +19,13 @@ services:
     init: true
     environment:
       RUST_LOG: ${RUST_LOG:-info,brxsys_demo_app=debug}
-      # Where the tunnel serves the app; the dev server needs it for its URLs.
+      # What the system gives an installed package, for the app as tunnelled: its name, where it's
+      # served (the dev server needs it for its URLs), and the system's address. The dev client's
+      # API token stands in for the package token.
+      BRXSYS_PKG_NAME: dev_demo_app
       BRXSYS_PUBLIC_PATH: /pkg/dev_demo_app/
+      BRXSYS_URL: http://brxsys-system:8080
+      BRXSYS_TOKEN: ${BRXSYS_API_TOKEN:-}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
       interval: 30s
@@ -36,6 +41,9 @@ services:
       - pnpm-store:/home/dev/.local/share/pnpm
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/home/dev/target
+    networks:
+      - default
+      - brxsys
 
   dev-client:
     image: brxsys/dev-client:latest

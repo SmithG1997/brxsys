@@ -48,8 +48,125 @@
   padding-top: 48px;
 }
 
+/* The signed-in frame: the top bar, then the page. */
+.shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* A full-bleed page gets exactly the viewport below the top bar, and scrolls inside itself. */
+.shell--full {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.package-frame {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.home {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 36px;
+  padding-top: 72px;
+}
+
+.home-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.home-intro .bx-brand-mark {
+  margin-bottom: 12px;
+}
+
+.home-steps {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  width: 100%;
+  max-width: 680px;
+}
+
+@media (max-width: 640px) {
+  .home-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The whole card is the link. */
+.home-step {
+  flex-direction: row;
+  align-items: center;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  transition:
+    box-shadow var(--bx-transition),
+    transform var(--bx-transition);
+}
+
+.home-step:hover {
+  transform: translateY(-2px);
+}
+
+.home-step:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+
+.home-step-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.home-step-number {
+  color: var(--bx-accent-text);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}
+
+.home-step-title {
+  font-size: var(--bx-text-lead);
+  font-weight: 700;
+}
+
+.home-step-description {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.home-step-arrow {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--bx-text-3);
+  transition:
+    transform var(--bx-transition),
+    color var(--bx-transition);
+}
+
+.home-step:hover .home-step-arrow {
+  color: var(--bx-accent-text);
+  transform: translateX(3px);
+}
+
 .topbar {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 32px;
   padding-top: 16px;

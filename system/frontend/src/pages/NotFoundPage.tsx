@@ -8,7 +8,7 @@ export function NotFoundPage() {
       icon={<Compass />}
       title="Nothing here"
       description="This page doesn't exist."
-      action={<Button onClick={() => navigate('/')}>Back to the dashboard</Button>}
+      action={<Button onClick={() => navigate('/')}>Back home</Button>}
     />
   )
 }

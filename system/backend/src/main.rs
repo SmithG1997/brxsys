@@ -3,6 +3,7 @@ mod db;
 mod docker;
 mod error;
 mod packages;
+mod pages;
 mod proxy;
 mod settings;
 mod tunnels;
@@ -67,6 +68,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .nest("/auth", auth::router())
         .nest("/packages", packages::router())
+        .nest("/pages", pages::router())
         .nest("/tokens", auth::api_tokens::router())
         .nest("/tunnels", tunnels::router())
         .with_state(state.clone());

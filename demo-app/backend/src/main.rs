@@ -1,3 +1,5 @@
+mod system;
+
 use std::{env, net::SocketAddr, path::PathBuf};
 
 use axum::{Json, Router, routing::get};
@@ -66,6 +68,7 @@ async fn main() {
         .await
         .expect("failed to bind listener");
     tracing::info!(%addr, ?static_dir, "listening");
+    tokio::spawn(system::register_pages());
 
     axum::serve(listener, app(static_dir))
         .with_graceful_shutdown(shutdown_signal())
