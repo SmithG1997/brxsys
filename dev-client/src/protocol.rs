@@ -5,13 +5,20 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
 
+/// The protocol's version. Version 2 added flow control.
+pub const PROTOCOL: u32 = 2;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
     Hello {
+        protocol: u32,
         manifest: serde_json::Value,
     },
     Ready {
+        /// Missing from systems older than version 2.
+        #[serde(default)]
+        protocol: u32,
         name: String,
         path: String,
     },
@@ -43,6 +50,11 @@ pub enum Control {
     },
     Cancel {
         id: u32,
+    },
+    /// The sender's consumer took `bytes` of the exchange's data: that much more may be sent.
+    Window {
+        id: u32,
+        bytes: u32,
     },
 }
 

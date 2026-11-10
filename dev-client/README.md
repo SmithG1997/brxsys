@@ -3,7 +3,8 @@
 Tunnels an app under development to a brxsys system, so it's served at `/pkg/<name>/` as if it
 were installed. It runs next to the app in the app's dev compose, connects to the system over a
 WebSocket and forwards the system's requests (including WebSockets) to the app. The tunnel exists
-while the dev client is connected; it reconnects on its own.
+while the dev client is connected; it reconnects on its own. The dev client and the system have to
+speak the same tunnel protocol: if they don't, the tunnel is refused, saying which one to update.
 
 ## Configuration
 

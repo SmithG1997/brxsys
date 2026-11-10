@@ -4,14 +4,21 @@
 //!
 //! Protocol, over one WebSocket (keep in sync with `dev-client/src/protocol.rs`):
 //! - Text frames are JSON control messages ([`Control`]). The client starts with `hello`, the
-//!   server answers `ready` or `rejected`.
+//!   server answers `ready` or `rejected`. Both carry [`PROTOCOL`], and a mismatch is rejected.
 //! - Many HTTP exchanges share the socket, each with a request id. The server sends `request`,
 //!   the client answers `response` (or `error` if the app can't be reached).
 //! - Bodies travel as binary frames: a 4-byte big-endian request id, then the bytes. `end` closes
 //!   a body. After a `101` response, binary frames carry the upgraded connection's raw bytes both
 //!   ways (e.g. a browser WebSocket), and `end` from either side closes it.
+//! - Each exchange has its own flow control ([`flow`]): data is sent only as far as the other
+//!   side's window allows, and `window` gives credit back. So long-lived streams (SSE,
+//!   WebSockets) and exchanges nobody reads don't hold up the rest.
+//! - Messages that don't have to stay in order with an exchange's data (heads, `window`, `cancel`)
+//!   go out before queued data, so a new request doesn't wait behind someone's download.
 //! - `cancel` from the server means the browser went away.
 //! - `replaced` tells a client that a newer connection took its name over; it shouldn't reconnect.
+
+mod flow;
 
 use std::{
     collections::HashMap,
@@ -42,8 +49,13 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
 };
 
+use self::flow::{Credit, Inbox, MAX_FRAME};
 use crate::{AppState, auth::Caller, error::ApiError, packages::Manifest};
 
+/// The protocol's version. Version 2 added flow control.
+const PROTOCOL: u32 = 2;
+/// Data frames queued for the socket, from all exchanges. Few, so they take turns.
+const DATA_QUEUE: usize = 8;
 /// The client must say hello within this time after connecting.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pings keep idle tunnels alive through NATs and proxies, and show that the client is still there.
@@ -57,9 +69,13 @@ const PIPE_SIZE: usize = 64 * 1024;
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Control {
     Hello {
+        /// Missing from dev clients older than version 2.
+        #[serde(default)]
+        protocol: u32,
         manifest: serde_json::Value,
     },
     Ready {
+        protocol: u32,
         name: String,
         path: String,
     },
@@ -91,6 +107,11 @@ enum Control {
     },
     Cancel {
         id: u32,
+    },
+    /// The sender's consumer took `bytes` of the exchange's data: that much more may be sent.
+    Window {
+        id: u32,
+        bytes: u32,
     },
 }
 
@@ -158,7 +179,11 @@ struct Head {
 /// An exchange waiting for its response, or streaming its response body.
 struct Pending {
     head: Option<oneshot::Sender<Result<Head, String>>>,
-    data: mpsc::Sender<io::Result<Bytes>>,
+    /// Unbounded, so delivering never waits: the window bounds it.
+    data: mpsc::UnboundedSender<io::Result<Bytes>>,
+    inbox: Arc<Inbox>,
+    /// For the request body, or the browser's side of an upgraded connection.
+    credit: Arc<Credit>,
 }
 
 /// A tunnel as the API lists it.
@@ -190,7 +215,10 @@ enum Stop {
 
 pub struct Tunnel {
     info: TunnelInfo,
-    outgoing: mpsc::Sender<Message>,
+    /// Messages that go out before queued data: heads, `window`, `cancel`, ...
+    control: mpsc::UnboundedSender<Message>,
+    /// Data frames, and the messages that must stay in order with them (`end`).
+    data: mpsc::Sender<Message>,
     pending: Mutex<HashMap<u32, Pending>>,
     next_id: AtomicU32,
     stop: Notify,
@@ -198,10 +226,15 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    fn new(info: TunnelInfo, outgoing: mpsc::Sender<Message>) -> Self {
+    fn new(
+        info: TunnelInfo,
+        control: mpsc::UnboundedSender<Message>,
+        data: mpsc::Sender<Message>,
+    ) -> Self {
         Self {
             info,
-            outgoing,
+            control,
+            data,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
             stop: Notify::new(),
@@ -209,7 +242,7 @@ impl Tunnel {
         }
     }
 
-    /// Ends the session, even if it's stuck delivering to a slow browser.
+    /// Ends the session, even while it's waiting for the client's next message.
     fn stop(&self, reason: Stop) {
         self.stop_reason.lock().unwrap().get_or_insert(reason);
         self.stop.notify_one();
@@ -232,14 +265,24 @@ impl Tunnel {
     ) -> Result<(Response, Option<DuplexStream>), String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (head_tx, head_rx) = oneshot::channel();
-        let (data_tx, data_rx) = mpsc::channel(32);
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let inbox = Arc::new(Inbox::default());
+        let credit = Arc::new(Credit::new());
         self.pending.lock().unwrap().insert(
             id,
             Pending {
                 head: Some(head_tx),
                 data: data_tx,
+                inbox: Arc::clone(&inbox),
+                credit: Arc::clone(&credit),
             },
         );
+        // Cancels the exchange if this request is dropped meanwhile, e.g. the browser leaves.
+        let consumer = Consumer {
+            tunnel: Arc::clone(self),
+            id,
+            inbox,
+        };
 
         let (parts, body) = req.into_parts();
         let has_body = !upgrade && !axum::body::HttpBody::is_end_stream(&body);
@@ -250,12 +293,11 @@ impl Tunnel {
             headers: header_pairs(&parts.headers),
             body: has_body,
         };
-        if self.outgoing.send(request.message()).await.is_err() {
-            self.pending.lock().unwrap().remove(&id);
+        if self.control.send(request.message()).is_err() {
             return Err("the tunnel disconnected".into());
         }
         if has_body {
-            tokio::spawn(Arc::clone(self).send_body(id, body));
+            tokio::spawn(Arc::clone(self).send_body(id, body, Arc::clone(&credit)));
         }
 
         let head = head_rx
@@ -273,36 +315,67 @@ impl Tunnel {
 
         if head.status == StatusCode::SWITCHING_PROTOCOLS.as_u16() {
             let (proxy_side, tunnel_side) = tokio::io::duplex(PIPE_SIZE);
-            tokio::spawn(Arc::clone(self).pipe(id, tunnel_side, data_rx));
+            tokio::spawn(Arc::clone(self).pipe(id, tunnel_side, data_rx, consumer, credit));
             let response = response
                 .body(Body::empty())
                 .map_err(|err| err.to_string())?;
             return Ok((response, Some(proxy_side)));
         }
 
-        let stream = futures_util::stream::unfold(data_rx, |mut data_rx| async move {
-            data_rx.recv().await.map(|chunk| (chunk, data_rx))
-        });
+        // Hyper asks for the next chunk once it took the last one, so that's when it's consumed.
+        let stream = futures_util::stream::unfold(
+            (data_rx, consumer),
+            |(mut data_rx, consumer)| async move {
+                let chunk = data_rx.recv().await?;
+                if let Ok(chunk) = &chunk {
+                    consumer.took(chunk.len());
+                }
+                Some((chunk, (data_rx, consumer)))
+            },
+        );
         let response = response
             .body(Body::from_stream(stream))
             .map_err(|err| err.to_string())?;
         Ok((response, None))
     }
 
-    async fn send_body(self: Arc<Self>, id: u32, body: Body) {
+    async fn send_body(self: Arc<Self>, id: u32, body: Body, credit: Arc<Credit>) {
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
-            let message = match chunk {
-                Ok(chunk) => data_frame(id, &chunk),
+            match chunk {
+                Ok(chunk) => {
+                    if !self.send_data(id, &credit, &chunk).await {
+                        return;
+                    }
+                }
                 // The browser stopped sending; the app shouldn't wait for the rest.
-                Err(_) => Control::Cancel { id }.message(),
-            };
-            let cancelled = matches!(message, Message::Text(_));
-            if self.outgoing.send(message).await.is_err() || cancelled {
-                return;
+                Err(_) => {
+                    self.cancel(id);
+                    return;
+                }
             }
         }
-        let _ = self.outgoing.send(Control::End { id }.message()).await;
+        let _ = self.data.send(Control::End { id }.message()).await;
+    }
+
+    /// Sends data frames as far as the client's window allows. False once the exchange or the
+    /// tunnel is over.
+    async fn send_data(&self, id: u32, credit: &Credit, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let Some(bytes) = credit.take(data.len().min(MAX_FRAME)).await else {
+                return false;
+            };
+            if self
+                .data
+                .send(data_frame(id, &data[..bytes]))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            data = &data[bytes..];
+        }
+        true
     }
 
     /// Carries an upgraded connection: bytes written by the proxy go out as data frames, data
@@ -311,54 +384,57 @@ impl Tunnel {
         self: Arc<Self>,
         id: u32,
         stream: DuplexStream,
-        mut data_rx: mpsc::Receiver<io::Result<Bytes>>,
+        mut data_rx: mpsc::UnboundedReceiver<io::Result<Bytes>>,
+        consumer: Consumer,
+        credit: Arc<Credit>,
     ) {
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let outgoing = self.outgoing.clone();
-        let upstream = async move {
-            let mut buf = vec![0; 16 * 1024];
+        let upstream = async {
+            let mut buf = vec![0; MAX_FRAME];
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
-                        if outgoing.send(data_frame(id, &buf[..read])).await.is_err() {
-                            return;
+                        if !self.send_data(id, &credit, &buf[..read]).await {
+                            break;
                         }
                     }
                 }
             }
-            let _ = outgoing.send(Control::End { id }.message()).await;
+            // Also when the client ended its side first: its other half waits for this.
+            let _ = self.data.send(Control::End { id }.message()).await;
         };
-        let downstream = async move {
+        let downstream = async {
             while let Some(Ok(chunk)) = data_rx.recv().await {
                 if writer.write_all(&chunk).await.is_err() {
                     break;
                 }
+                consumer.took(chunk.len());
             }
             let _ = writer.shutdown().await;
         };
         tokio::join!(upstream, downstream);
-        self.pending.lock().unwrap().remove(&id);
+        self.remove(id);
     }
 
     /// Handles a message from the client. Returns false when the connection should close.
-    async fn receive(&self, message: Message) -> bool {
+    /// Never waits, so one exchange can't hold up the others.
+    fn receive(&self, message: Message) -> bool {
         match message {
             Message::Binary(frame) if frame.len() >= 4 => {
                 let id = u32::from_be_bytes(frame[..4].try_into().unwrap());
-                let data = self
+                let data = frame.slice(4..);
+                // Gone, not listening anymore, or sent past its window: tell the client to stop.
+                let delivered = self
                     .pending
                     .lock()
                     .unwrap()
                     .get(&id)
-                    .map(|pending| pending.data.clone());
-                // Gone or not listening anymore: the browser left, so tell the client to stop.
-                let delivered = match data {
-                    Some(data) => data.send(Ok(frame.slice(4..))).await.is_ok(),
-                    None => false,
-                };
+                    .is_some_and(|pending| {
+                        pending.inbox.receive(data.len()) && pending.data.send(Ok(data)).is_ok()
+                    });
                 if !delivered {
-                    self.cancel(id).await;
+                    self.cancel(id);
                 }
             }
             Message::Text(text) => match serde_json::from_str(&text) {
@@ -376,26 +452,31 @@ impl Tunnel {
                     let delivered =
                         head.is_some_and(|head| head.send(Ok(Head { status, headers })).is_ok());
                     if !delivered {
-                        self.cancel(id).await;
+                        self.cancel(id);
+                    }
+                }
+                Ok(Control::Window { id, bytes }) => {
+                    if let Some(pending) = self.pending.lock().unwrap().get(&id) {
+                        pending.credit.grant(bytes);
                     }
                 }
                 Ok(Control::End { id }) => {
                     // Dropping the sender ends the response body, or closes an upgraded connection.
-                    if let Some(pending) = self.pending.lock().unwrap().remove(&id)
+                    if let Some(pending) = self.remove(id)
                         && let Some(head) = pending.head
                     {
                         let _ = head.send(Err("the app sent no response".into()));
                     }
                 }
                 Ok(Control::Error { id, message }) => {
-                    if let Some(pending) = self.pending.lock().unwrap().remove(&id) {
+                    if let Some(pending) = self.remove(id) {
                         match pending.head {
                             Some(head) => {
                                 let _ = head.send(Err(message));
                             }
                             // Already streaming: abort the body, so the browser sees it's cut off.
                             None => {
-                                let _ = pending.data.try_send(Err(io::Error::other(message)));
+                                let _ = pending.data.send(Err(io::Error::other(message)));
                             }
                         }
                     }
@@ -409,14 +490,22 @@ impl Tunnel {
         true
     }
 
-    async fn cancel(&self, id: u32) {
-        self.pending.lock().unwrap().remove(&id);
-        let _ = self.outgoing.send(Control::Cancel { id }.message()).await;
+    /// Forgets the exchange, and stops sending its data.
+    fn remove(&self, id: u32) -> Option<Pending> {
+        let pending = self.pending.lock().unwrap().remove(&id)?;
+        pending.credit.close();
+        Some(pending)
+    }
+
+    fn cancel(&self, id: u32) {
+        self.remove(id);
+        let _ = self.control.send(Control::Cancel { id }.message());
     }
 
     /// Fails every exchange still in flight; their browsers get a 502 or a cut-off body.
     fn fail_all(&self) {
         for (_, pending) in self.pending.lock().unwrap().drain() {
+            pending.credit.close();
             match pending.head {
                 Some(head) => {
                     let _ = head.send(Err("the tunnel disconnected".into()));
@@ -424,9 +513,36 @@ impl Tunnel {
                 None => {
                     let _ = pending
                         .data
-                        .try_send(Err(io::Error::other("the tunnel disconnected")));
+                        .send(Err(io::Error::other("the tunnel disconnected")));
                 }
             }
+        }
+    }
+}
+
+/// Whoever takes an exchange's data on the browser's side. Gives the client credit back as the data
+/// is taken, and cancels the exchange when dropped before it's over (the browser left): the client
+/// waits for credit then, so no more frames would come to notice it by.
+struct Consumer {
+    tunnel: Arc<Tunnel>,
+    id: u32,
+    inbox: Arc<Inbox>,
+}
+
+impl Consumer {
+    fn took(&self, bytes: usize) {
+        if let Some(bytes) = self.inbox.consume(bytes) {
+            let window = Control::Window { id: self.id, bytes };
+            let _ = self.tunnel.control.send(window.message());
+        }
+    }
+}
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        let pending = self.tunnel.pending.lock().unwrap().contains_key(&self.id);
+        if pending {
+            self.tunnel.cancel(self.id);
         }
     }
 }
@@ -498,14 +614,15 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
         return;
     }
 
-    let (outgoing, mut outgoing_rx) = mpsc::channel(64);
+    let (control, mut control_rx) = mpsc::unbounded_channel();
+    let (data, mut data_rx) = mpsc::channel(DATA_QUEUE);
     let info = TunnelInfo {
         name: name.clone(),
         version: manifest.version.clone(),
         connected_by: caller.name().to_owned(),
         connected_at: rfc3339(SystemTime::now()),
     };
-    let tunnel = Arc::new(Tunnel::new(info, outgoing));
+    let tunnel = Arc::new(Tunnel::new(info, control, data));
     // A restarted dev client may connect before the server noticed the old connection is gone.
     if let Some(previous) = state.tunnels.insert(&name, Arc::clone(&tunnel)) {
         previous.stop(Stop::Replaced);
@@ -519,25 +636,25 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
     );
 
     let (mut sink, mut stream) = socket.split();
-    let _ = tunnel
-        .outgoing
-        .send(
-            Control::Ready {
-                name: name.clone(),
-                path,
-            }
-            .message(),
-        )
-        .await;
+    let _ = tunnel.control.send(
+        Control::Ready {
+            protocol: PROTOCOL,
+            name: name.clone(),
+            path,
+        }
+        .message(),
+    );
     let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING_INTERVAL);
         loop {
             let message = tokio::select! {
-                message = outgoing_rx.recv() => match message {
+                biased;
+                message = control_rx.recv() => match message {
                     Some(message) => message,
                     None => break,
                 },
                 _ = ping.tick() => Message::Ping(Bytes::new()),
+                Some(message) = data_rx.recv() => message,
             };
             let closing = matches!(message, Message::Close(_));
             if sink.send(message).await.is_err() || closing {
@@ -550,7 +667,7 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
                 Ok(Some(Ok(message))) => {
-                    if !tunnel.receive(message).await {
+                    if !tunnel.receive(message) {
                         break;
                     }
                 }
@@ -562,8 +679,8 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
             }
         }
     };
-    // Raced against the whole read loop rather than checked between messages, so a stop also
-    // works while delivering a message is stuck on a slow browser.
+    // Raced against the read loop rather than checked between messages, so a stop also works
+    // while it waits for the client's next message.
     tokio::select! {
         _ = tunnel.stop.notified() => {}
         _ = read => {}
@@ -572,12 +689,12 @@ async fn run(state: AppState, caller: Caller, mut socket: WebSocket) {
 
     state.tunnels.remove(&name, &tunnel);
     tunnel.fail_all();
-    // Close gracefully, but without waiting on a client that may be stuck or gone: try_send never
-    // blocks, and the writer gets two seconds.
+    // Close gracefully, but without waiting on a client that may be stuck or gone: the writer gets
+    // two seconds.
     if matches!(stop, Some(Stop::Replaced)) {
-        let _ = tunnel.outgoing.try_send(Control::Replaced.message());
+        let _ = tunnel.control.send(Control::Replaced.message());
     }
-    let _ = tunnel.outgoing.try_send(Message::Close(None));
+    let _ = tunnel.control.send(Message::Close(None));
     let abort = writer.abort_handle();
     if tokio::time::timeout(Duration::from_secs(2), writer)
         .await
@@ -621,7 +738,15 @@ async fn hello(socket: &mut WebSocket) -> Result<Manifest, String> {
         return Err("expected a hello message".into());
     };
     match serde_json::from_str(&text) {
-        Ok(Control::Hello { manifest }) => Manifest::parse(&manifest.to_string()),
+        Ok(Control::Hello { protocol, manifest }) => {
+            if protocol < PROTOCOL {
+                return Err("this dev client is too old for the system; update it".into());
+            }
+            if protocol > PROTOCOL {
+                return Err("this dev client is newer than the system; upgrade the system".into());
+            }
+            Manifest::parse(&manifest.to_string())
+        }
         _ => Err("expected a hello message".into()),
     }
 }

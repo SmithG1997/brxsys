@@ -2,6 +2,7 @@
 //! `/pkg/<name>/` as if it were installed. Runs next to the app in its dev compose.
 
 mod config;
+mod flow;
 mod protocol;
 mod tunnel;
 
