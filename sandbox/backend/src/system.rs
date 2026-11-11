@@ -70,6 +70,6 @@ pub async fn register_pages() {
     }
 }
 
-fn non_empty(name: &str) -> Option<String> {
+pub fn non_empty(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }

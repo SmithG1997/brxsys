@@ -1,3 +1,4 @@
+mod brx;
 mod error;
 mod incus;
 mod shells;
@@ -159,6 +160,7 @@ async fn main() {
         shells: Arc::default(),
     };
     state.shells.sweep();
+    brx::start(state.incus.clone());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

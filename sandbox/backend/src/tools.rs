@@ -90,7 +90,9 @@ fn definitions() -> Vec<ToolDefinition> {
              then shell_wait gets more of its output, and shell_send gives it input or interrupts \
              it. There is no pager and apt doesn't ask; avoid commands that wait for input, or \
              answer them with shell_send. Shells close after 30 minutes without use, and when the \
-             VM restarts.",
+             VM restarts. BRX_URL and BRX_API_KEY in the environment reach the brxsys system and \
+             its packages, e.g. curl -H \"Authorization: Bearer $BRX_API_KEY\" \
+             \"$BRX_URL/pkg/<package>/...\"; don't print the key.",
             json!({
                 "vm": vm,
                 "command": { "type": "string", "description": "Bash, any number of lines." },
