@@ -1967,8 +1967,6 @@ body,
 }
 
 .flow-node--start,
-.flow-node--parallel,
-.flow-node--join,
 .flow-node--move,
 .flow-node--fail {
   width: 196px;
@@ -2297,4 +2295,47 @@ body,
 
 .pipe-outputs span {
   color: var(--bx-text-2);
+}
+
+/* A join: a small circle where links meet. */
+.flow-join {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  box-sizing: border-box;
+  border: 2px solid var(--bx-blue);
+  border-radius: 50%;
+  background: var(--bx-surface);
+  color: var(--bx-blue);
+  box-shadow: var(--bx-shadow);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.flow-join--any {
+  border-style: dashed;
+}
+
+.flow-join--on {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bx-accent) 25%, transparent), var(--bx-shadow);
+}
+
+.flow-join .react-flow__handle {
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--bx-surface);
+  background: var(--bx-blue);
+}
+
+.flow-port--neutral {
+  color: var(--bx-text-3);
+}
+
+.pipe-join {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 560px;
 }

@@ -4,8 +4,11 @@
 //! - `agent`: an agent session with a prompt; its outputs are `success`, `question` (it needs an
 //!   answer) and `failure`. Links can lead back to an earlier step, for feedback: a failed check
 //!   to a fixer, the fixer back to the check. A round limit stops such a loop.
-//! - `parallel`: goes on along all its branches at once.
-//! - `join`: waits until every link into it has arrived.
+//! - `join`: where several links come into one node. It goes on when all of them have arrived,
+//!   or when any one has (e.g. a check reached first from the step it checks, later from a fixer).
+//!
+//! An output linked to several nodes goes on to all of them at once; there's no parallel node. A
+//! node's input takes one link: several go through a join, which the editor puts in by itself.
 //! - `move` and `fail`: the ends. Move the task to a column (the run succeeded or failed), or flag
 //!   it where it is.
 //!
@@ -36,11 +39,10 @@ const MAX_NAME: usize = 60;
 const MAX_PROMPT: usize = 20_000;
 /// How far from the origin a node can be put on the canvas.
 const MAX_COORD: f64 = 10_000.0;
-const MAX_BRANCHES: i64 = 8;
 /// How many times one agent step may run in one run, e.g. round a feedback loop.
 const MAX_ROUNDS: i64 = 20;
 
-const KINDS: &[&str] = &["start", "agent", "parallel", "join", "move", "fail"];
+const KINDS: &[&str] = &["start", "agent", "join", "move", "fail"];
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Node {
@@ -92,13 +94,10 @@ pub struct Pipeline {
 }
 
 /// The outputs a node has, which links leave from.
-pub fn outputs(kind: &str, config: &Value) -> Vec<String> {
+pub fn outputs(kind: &str) -> Vec<String> {
     match kind {
         "start" | "join" => vec!["next".into()],
         "agent" => ["success", "question", "failure"].map(String::from).into(),
-        "parallel" => (1..=config["branches"].as_i64().unwrap_or(2))
-            .map(|branch| format!("branch-{branch}"))
-            .collect(),
         _ => Vec::new(),
     }
 }
@@ -284,7 +283,11 @@ fn config(kind: &str, what: &str, raw: &Value) -> Result<Value, ApiError> {
                 "max_rounds": number("max_rounds", 3, 1..=MAX_ROUNDS, "rounds")?,
             })
         }
-        "parallel" => json!({ "branches": number("branches", 2, 2..=MAX_BRANCHES, "branches")? }),
+        "join" => {
+            let mode = string("mode", "all");
+            one_of("join's mode", &mode, &["all", "any"])?;
+            json!({ "mode": mode })
+        }
         "move" => {
             let outcome = string("outcome", "success");
             one_of("outcome", &outcome, &["success", "failure"])?;
@@ -295,7 +298,7 @@ fn config(kind: &str, what: &str, raw: &Value) -> Result<Value, ApiError> {
 }
 
 /// Refuses loops that have no agent step in them. Feedback loops go through agent steps, which
-/// have a round limit; a loop of only parallels and waits would go round at once, forever.
+/// have a round limit; a loop of only joins would go round at once, forever.
 fn check_loops(nodes: &[Node], edges: &[(usize, String, usize)]) -> Result<(), ApiError> {
     let plain: Vec<(usize, usize)> = edges
         .iter()
@@ -419,7 +422,7 @@ async fn save(
         if from == to {
             return Err(bad("a node can't link to itself".into()));
         }
-        if !outputs(&nodes[from].kind, &nodes[from].config).contains(&edge.port) {
+        if !outputs(&nodes[from].kind).contains(&edge.port) {
             return Err(bad(format!(
                 "a {} node has no output “{}”",
                 nodes[from].kind, edge.port
@@ -431,6 +434,18 @@ async fn save(
         let edge = (from, edge.port.clone(), to);
         if !edges.contains(&edge) {
             edges.push(edge);
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if node.kind != "join" && edges.iter().filter(|(_, _, to)| *to == index).count() > 1 {
+            return Err(bad(format!(
+                "“{}” can have only one link coming in; several go through a join",
+                if node.name.is_empty() {
+                    &node.kind
+                } else {
+                    &node.name
+                }
+            )));
         }
     }
     check_loops(&nodes, &edges)?;

@@ -12,7 +12,6 @@ import {
   Rocket,
   Search,
   ShieldCheck,
-  Split,
   SquareCheck,
   TestTube,
   Wrench,
@@ -52,19 +51,13 @@ export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: To
     label: 'Agent step',
     icon: Bot,
     tone: 'accent',
-    hint: 'An agent session with a prompt. It ends as succeeded, needing an answer, or failed, and each goes on along its own links.',
-  },
-  parallel: {
-    label: 'Parallel',
-    icon: Split,
-    tone: 'blue',
-    hint: 'Goes on along all its branches at once.',
+    hint: 'An agent session with a prompt. It ends as succeeded, needing an answer, or failed, and each goes on along its own links. Link an output to several nodes to run them at once.',
   },
   join: {
-    label: 'Wait for all',
+    label: 'Join',
     icon: Merge,
     tone: 'blue',
-    hint: 'Waits until every link coming in has arrived, e.g. the branches of a Parallel, then goes on.',
+    hint: 'Where several links come into one node. It goes on when all of them have finished, or when one has. Drawing a second link into a node puts one in.',
   },
   move: {
     label: 'Move to column',
@@ -81,18 +74,16 @@ export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: To
 }
 
 /** The kinds that can be added; a pipeline has its one start from the beginning. */
-export const ADDABLE: NodeKind[] = ['agent', 'parallel', 'join', 'move', 'fail']
+export const ADDABLE: NodeKind[] = ['agent', 'move', 'fail']
 
 /** The outputs a node has, which links leave from; the backend has the same. */
-export function outputs(node: Pick<DraftNode, 'kind' | 'config'>): string[] {
+export function outputs(node: Pick<DraftNode, 'kind'>): string[] {
   switch (node.kind) {
     case 'start':
     case 'join':
       return ['next']
     case 'agent':
       return ['success', 'question', 'failure']
-    case 'parallel':
-      return Array.from({ length: node.config.branches ?? 2 }, (_, i) => `branch-${i + 1}`)
     default:
       return []
   }
@@ -102,7 +93,6 @@ export function portLabel(port: string): string {
   if (port === 'success') return 'Succeeded'
   if (port === 'question') return 'Needs an answer'
   if (port === 'failure') return 'Failed'
-  if (port.startsWith('branch-')) return `Branch ${port.slice(7)}`
   return 'Then'
 }
 
@@ -123,6 +113,7 @@ export function nodeTitle(node: DraftNode, columns: Column[]): string {
     const column = columns.find((c) => c.id === node.target_column_id)
     return column ? `Move to ${column.name}` : 'Move to…'
   }
+  if (node.kind === 'join') return node.config.mode === 'any' ? 'Join: any' : 'Join: all'
   return node.name || KINDS[node.kind].label
 }
 
@@ -148,17 +139,16 @@ const newKey = () => `new-${Date.now().toString(36)}-${++fresh}`
 const DEFAULTS: Record<NodeKind, () => { name: string; config: NodeConfig }> = {
   start: () => ({ name: '', config: {} }),
   agent: () => ({ name: '', config: { prompt: '', color: 'accent', icon: 'bot', model: '', approvals: 'relaxed', max_rounds: 3 } }),
-  parallel: () => ({ name: 'Parallel', config: { branches: 2 } }),
-  join: () => ({ name: 'Wait for all', config: {} }),
+  join: () => ({ name: '', config: { mode: 'all' } }),
   move: () => ({ name: '', config: { outcome: 'success' } }),
   fail: () => ({ name: 'Flag the task', config: {} }),
 }
 
 /** A new node at a place, moved down until it doesn't sit on another. */
-export function addNode(draft: Draft, kind: NodeKind, x: number, y: number): [Draft, string] {
+export function addNode(draft: Draft, kind: NodeKind, x: number, y: number, exact = false): [Draft, string] {
   const { name, config } = DEFAULTS[kind]()
   const steps = draft.nodes.filter((n) => n.kind === 'agent').length
-  while (draft.nodes.some((n) => Math.abs(n.x - x) < 200 && Math.abs(n.y - y) < 110)) y += 130
+  while (!exact && draft.nodes.some((n) => Math.abs(n.x - x) < 200 && Math.abs(n.y - y) < 110)) y += 130
   const node: DraftNode = {
     id: null,
     key: newKey(),
@@ -183,20 +173,35 @@ export function updateNode(draft: Draft, key: string, changes: Partial<DraftNode
   return { ...draft, nodes: draft.nodes.map((n) => (n.key === key ? { ...n, ...changes } : n)) }
 }
 
-/** Fewer branches drop the links out of the ones gone. */
-export function setBranches(draft: Draft, key: string, branches: number): Draft {
-  const next = updateNode(draft, key, { config: { ...draft.nodes.find((n) => n.key === key)!.config, branches } })
-  const kept = new Set(Array.from({ length: branches }, (_, i) => `branch-${i + 1}`))
-  return { ...next, edges: next.edges.filter((e) => e.from !== key || kept.has(e.port)) }
-}
-
 export function removeNode(draft: Draft, key: string): Draft {
   if (draft.nodes.find((n) => n.key === key)?.kind === 'start') return draft
-  return {
+  return foldJoins({
     ...draft,
     nodes: draft.nodes.filter((n) => n.key !== key),
     edges: draft.edges.filter((e) => e.from !== key && e.to !== key),
+  })
+}
+
+const kindOf = (draft: Draft, key: string) => draft.nodes.find((n) => n.key === key)?.kind
+
+/**
+ * Joins left with one link coming in are folded back into direct links from it, and joins with
+ * none go. Joins are put in by themselves, so they go by themselves too.
+ */
+export function foldJoins(draft: Draft): Draft {
+  let next = draft
+  for (const join of draft.nodes.filter((n) => n.kind === 'join')) {
+    const incoming = next.edges.filter((e) => e.to === join.key)
+    if (incoming.length > 1) continue
+    const out = next.edges.filter((e) => e.from === join.key)
+    let edges = next.edges.filter((e) => e.to !== join.key && e.from !== join.key)
+    if (incoming.length === 1) {
+      const { from, port } = incoming[0]
+      for (const e of out) if (!edges.some((x) => x.from === from && x.port === port && x.to === e.to)) edges = [...edges, { from, port, to: e.to }]
+    }
+    next = { ...next, nodes: next.nodes.filter((n) => n.key !== join.key), edges }
   }
+  return next
 }
 
 export function addEdge(draft: Draft, edge: DraftEdge): Draft {
@@ -205,31 +210,61 @@ export function addEdge(draft: Draft, edge: DraftEdge): Draft {
 }
 
 export function removeEdge(draft: Draft, id: string): Draft {
-  return { ...draft, edges: draft.edges.filter((e) => edgeId(e) !== id) }
+  return foldJoins({ ...draft, edges: draft.edges.filter((e) => edgeId(e) !== id) })
+}
+
+/** Whether `to` leads (maybe through others) back to `from`. */
+function reaches(draft: Draft, to: string, from: string): boolean {
+  const seen = new Set<string>()
+  const visit = (key: string): boolean => {
+    if (key === from) return true
+    if (seen.has(key)) return false
+    seen.add(key)
+    return draft.edges.some((e) => e.from === key && visit(e.to))
+  }
+  return visit(to)
+}
+
+/** Whether there's a loop of joins only, which would go round forever. */
+function joinLoop(draft: Draft): boolean {
+  const joins = draft.nodes.filter((n) => n.kind === 'join').map((n) => n.key)
+  const only = { ...draft, edges: draft.edges.filter((e) => joins.includes(e.from) && joins.includes(e.to)) }
+  return joins.some((j) => only.edges.some((e) => e.from === j && reaches(only, e.to, j)))
 }
 
 /**
- * Why a link can't be made, or null. Loops are fine through an agent step (feedback: a failed
- * check to a fixer and back), as steps have a round limit; a loop of only parallels and waits
- * would go round forever, so it's refused, as the backend does.
+ * Links an output into a node. A node's input takes one link, so a second one puts a join in front
+ * of it, with both going into the join; one more into a node a join feeds goes into that join
+ * (when the join feeds only that node). Linking into a join adds to it. A join closing a loop (a
+ * fixer back to the check) goes on when any link arrives, as all of them never would; others wait
+ * for all. Gives the new draft, or why the link can't be made.
  */
-export function linkProblem(draft: Draft, from: string, port: string, to: string): string | null {
+export function connect(draft: Draft, from: string, port: string, to: string): Draft | string {
   if (from === to) return 'A node can’t link to itself.'
-  const kind = (key: string) => draft.nodes.find((n) => n.key === key)?.kind
-  if (kind(to) === 'start') return 'Nothing links into “Task enters”.'
-  if (draft.edges.some((e) => e.from === from && e.port === port && e.to === to)) return 'They’re linked already.'
-  const plain = (key: string) => kind(key) !== 'agent'
-  if (plain(from) && plain(to)) {
-    const seen = new Set<string>()
-    const reaches = (key: string): boolean => {
-      if (key === from) return true
-      if (seen.has(key)) return false
-      seen.add(key)
-      return draft.edges.some((e) => e.from === key && plain(e.to) && reaches(e.to))
+  if (kindOf(draft, to) === 'start') return 'Nothing links into “Task enters”.'
+  const incoming = draft.edges.filter((e) => e.to === to)
+  const same = (e: DraftEdge) => e.from === from && e.port === port
+  if (incoming.some(same)) return 'They’re linked already.'
+  let next: Draft
+  const feeder = incoming.length === 1 && kindOf(draft, incoming[0].from) === 'join' ? incoming[0].from : null
+  if (kindOf(draft, to) === 'join' || incoming.length === 0) {
+    next = addEdge(draft, { from, port, to })
+  } else if (feeder && draft.edges.filter((e) => e.from === feeder).every((e) => e.to === to)) {
+    if (draft.edges.some((e) => e.to === feeder && same(e))) return 'They’re linked already.'
+    next = addEdge(draft, { from, port, to: feeder })
+  } else {
+    const target = draft.nodes.find((n) => n.key === to)!
+    const loop = reaches(draft, to, from)
+    // Close in front of the target's input (halfway down a step), clear of what's left of it.
+    const [withJoin, join] = addNode(draft, 'join', target.x - 52, target.y + (target.kind === 'agent' ? 42 : 10), true)
+    next = updateNode(withJoin, join, { config: { mode: loop ? 'any' : 'all' } })
+    next = {
+      ...next,
+      edges: [...next.edges.map((e) => (e.to === to ? { ...e, to: join } : e)), { from, port, to: join }, { from: join, port: 'next', to }],
     }
-    if (reaches(to)) return 'That makes a loop with no agent step in it, which would go round forever.'
   }
-  return null
+  if (joinLoop(next)) return 'That makes a loop of joins only, which would go round forever.'
+  return next
 }
 
 /** Lays the nodes out in columns by how many links they are from the start. */

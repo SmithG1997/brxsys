@@ -21,10 +21,9 @@ import { memo, useReducer, useRef, type RefObject } from 'react'
 import type { Column, NodeKind } from './api'
 import {
   ADDABLE,
-  addEdge,
   edgeId,
   KINDS,
-  linkProblem,
+  connect,
   nodeTitle,
   outputs,
   PORT_COLORS,
@@ -47,6 +46,17 @@ type StepNode = FlowNode<Data, 'step'>
 /** A node on the canvas: its kind's icon and title, a line on what it does, and its outputs. */
 const NodeView = memo(function NodeView({ data, selected }: NodeProps<StepNode>) {
   const { node, title, sub, warning } = data
+  if (node.kind === 'join') {
+    // Not a full node: a small circle where links meet, saying whether it waits for all of them.
+    const any = node.config.mode === 'any'
+    return (
+      <div className={cx('flow-join', any && 'flow-join--any', selected && 'flow-join--on')} data-node={node.key} title={title} aria-label={title}>
+        <Handle type="target" position={Position.Left} id="in" className="flow-handle flow-handle--in" />
+        {any ? 'Any' : 'All'}
+        <Handle type="source" position={Position.Right} id="next" className="flow-handle" />
+      </div>
+    )
+  }
   const kind = KINDS[node.kind]
   const Icon = node.kind === 'agent' ? (STEP_ICONS[node.config.icon ?? 'bot'] ?? kind.icon) : kind.icon
   const tone = node.kind === 'agent' ? (node.config.color ?? 'accent') : kind.tone
@@ -88,10 +98,8 @@ function describe(node: DraftNode, column: Column): Pick<Data, 'sub' | 'warning'
       return { sub: `When a task enters ${column.name}`, warning: null }
     case 'agent':
       return { sub: promptLine(node.config.prompt), warning: null }
-    case 'parallel':
-      return { sub: `${node.config.branches ?? 2} branches at once`, warning: null }
     case 'join':
-      return { sub: 'When every link in has arrived', warning: null }
+      return { sub: null, warning: null }
     case 'move':
       return {
         sub: node.config.outcome === 'failure' ? 'Ends the run as failed' : 'Ends the run as succeeded',
@@ -199,9 +207,9 @@ export function PipelineFlow({ draft, column, columns, selected, onSelect, onCha
 
   const onConnect = ({ source, sourceHandle, target }: Connection) => {
     if (!sourceHandle) return
-    const problem = linkProblem(draft, source, sourceHandle, target)
-    if (problem) onProblem(problem)
-    else onChange((current) => addEdge(current, { from: source, port: sourceHandle, to: target }))
+    const next = connect(draft, source, sourceHandle, target)
+    if (typeof next === 'string') onProblem(next)
+    else onChange(() => next)
   }
 
   return (

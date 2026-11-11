@@ -15,7 +15,6 @@ import {
   removeEdge,
   removeNode,
   sameDraft,
-  setBranches,
   STEP_ICONS,
   tidy,
   toDraft,
@@ -169,8 +168,9 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
       <header className="automations-head">
         <h1>Automations</h1>
         <p>
-          Each column has a pipeline. When a task enters the column, a run starts at “Task enters” and follows the links: agent steps, parallel branches,
-          waits, and the ends that move the task on or flag it. Link a step’s outputs anywhere, also back to an earlier step for feedback. Pipelines are
+          Each column has a pipeline. When a task enters the column, a run starts at “Task enters” and follows the links: agent steps, and the ends that
+          move the task on or flag it. Link an output to several nodes to run them at once, also back to an earlier step for feedback. Several links
+          into one node meet in a join, which goes on when all of them have finished, or one. Pipelines are
           only set up here for now: nothing runs them yet.
         </p>
       </header>
@@ -430,7 +430,7 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
   return (
     <div className={`pipe-panel pipe-panel--${node.kind}`}>
       <Head icon={<Icon aria-hidden />} tone={tone}>
-        {node.kind === 'start' || node.kind === 'move' ? (
+        {node.kind === 'start' || node.kind === 'move' || node.kind === 'join' ? (
           <h2>{nodeTitle(node, columns)}</h2>
         ) : (
           <Input
@@ -450,6 +450,7 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
             <IconButton
               variant="ghost"
               label="Duplicate"
+              hidden={node.kind === 'join'}
               icon={<Copy />}
               disabled={draft.nodes.length >= 50}
               onClick={() => {
@@ -557,18 +558,7 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
         </div>
       )}
 
-      {node.kind === 'parallel' && (
-        <div className="pipe-fields pipe-fields--narrow">
-          <NumberField
-            label="Branches"
-            hint="Each has an output to link. Fewer branches drop the links of the ones gone."
-            value={config.branches ?? 2}
-            min={2}
-            max={8}
-            onSet={(n) => onChange((d) => setBranches(d, key, n))}
-          />
-        </div>
-      )}
+      {node.kind === 'join' && <JoinSettings draft={draft} columns={columns} node={node} onSet={(mode) => set({ mode })} />}
 
       {node.kind === 'move' && (
         <div className="pipe-fields pipe-fields--narrow">
@@ -599,6 +589,42 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
           />
         </div>
       )}
+    </div>
+  )
+}
+
+/** A join: which links meet in it, and whether it waits for all of them or goes on at the first. */
+function JoinSettings({ draft, columns, node, onSet }: { draft: Draft; columns: Column[]; node: DraftNode; onSet: (mode: 'all' | 'any') => void }) {
+  const title = (key: string) => {
+    const other = draft.nodes.find((n) => n.key === key)
+    return other ? nodeTitle(other, columns) : '?'
+  }
+  const incoming = draft.edges.filter((e) => e.to === node.key)
+  const out = draft.edges.filter((e) => e.from === node.key)
+  return (
+    <div className="pipe-join">
+      <Segmented
+        label="Goes on when"
+        value={node.config.mode ?? 'all'}
+        options={[
+          ['all', 'All of them have finished'],
+          ['any', 'One of them has finished'],
+        ]}
+        onSet={onSet}
+      />
+      <Section title="Links coming in" hint="Draw another link into the same node, or onto this circle, to add one. Removing all but one takes the join away.">
+        <ul className="pipe-outputs">
+          {incoming.map((e) => (
+            <li key={edgeId(e)} className="flow-port--neutral">
+              <strong>{title(e.from)}</strong>
+              <span>{portLabel(e.port)}</span>
+            </li>
+          ))}
+        </ul>
+      </Section>
+      <Section title="Then">
+        <p className="pipe-kind-hint">{out.length ? out.map((e) => title(e.to)).join(', ') : 'Nothing yet: link its output to a node.'}</p>
+      </Section>
     </div>
   )
 }

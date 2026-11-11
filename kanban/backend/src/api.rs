@@ -733,7 +733,9 @@ mod tests {
         };
         let link =
             |from: &str, port: &str, to: &str| json!({ "from": from, "port": port, "to": to });
-        // Parallel branches joined, a feedback loop between a check and a fixer, and two ends.
+        // Two steps started together and joined, a feedback loop between a check and a fixer
+        // (joined with "any", as the check is reached first from the steps, later from the fixer),
+        // and two ends.
         let saved = api
             .ok(
                 Method::PUT,
@@ -742,24 +744,26 @@ mod tests {
                     "nodes": [
                         { "key": "s", "kind": "start", "x": 0, "y": 100 },
                         agent("impl", "Implement"),
+                        agent("test", "Browser test"),
                         agent("check", "Run the checks"),
                         agent("fix", "Fix it"),
-                        { "key": "p", "kind": "parallel", "config": { "branches": 3 } },
                         { "key": "j", "kind": "join" },
+                        { "key": "j2", "kind": "join", "config": { "mode": "any" } },
                         { "key": "review", "kind": "move", "target_column_id": done },
                         { "key": "back", "kind": "move", "target_column_id": todo,
                           "config": { "outcome": "failure" } },
                         { "key": "flag", "kind": "fail", "name": "Give up" },
                     ],
                     "edges": [
-                        link("s", "next", "p"),
-                        link("p", "branch-1", "impl"),
-                        link("p", "branch-3", "j"),
+                        link("s", "next", "impl"),
+                        link("s", "next", "test"),
                         link("impl", "success", "j"),
-                        link("j", "next", "check"),
+                        link("test", "success", "j"),
+                        link("j", "next", "j2"),
+                        link("fix", "success", "j2"),
+                        link("j2", "next", "check"),
                         link("check", "success", "review"),
                         link("check", "failure", "fix"),
-                        link("fix", "success", "check"),
                         link("fix", "failure", "back"),
                         link("impl", "failure", "flag"),
                         link("impl", "failure", "flag"),
@@ -769,10 +773,10 @@ mod tests {
             .await;
         let nodes = saved["nodes"].as_array().unwrap();
         let id = |i: usize| nodes[i]["id"].as_i64().unwrap();
-        assert_eq!(nodes.len(), 9);
+        assert_eq!(nodes.len(), 10);
         assert_eq!(
             saved["edges"].as_array().unwrap().len(),
-            10,
+            11,
             "a repeated link is kept once"
         );
         assert_eq!(
@@ -780,15 +784,16 @@ mod tests {
             json!({ "prompt": "Do Implement", "color": "accent", "icon": "bot", "model": "",
                     "approvals": "relaxed", "max_rounds": 3 })
         );
-        assert_eq!(nodes[4]["config"], json!({ "branches": 3 }));
-        assert_eq!(nodes[6]["config"], json!({ "outcome": "success" }));
-        assert_eq!(nodes[6]["target_column_id"], done);
+        assert_eq!(nodes[5]["config"], json!({ "mode": "all" }));
+        assert_eq!(nodes[6]["config"], json!({ "mode": "any" }));
+        assert_eq!(nodes[7]["config"], json!({ "outcome": "success" }));
+        assert_eq!(nodes[7]["target_column_id"], done);
         assert!(nodes[1]["target_column_id"].is_null());
         assert!(
             saved["edges"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({ "from": id(3), "port": "success", "to": id(2) }))
+                .contains(&json!({ "from": id(4), "port": "success", "to": id(6) }))
         );
 
         // Saving it back as it is changes nothing and records nothing.
@@ -843,8 +848,11 @@ mod tests {
             json!({ "nodes": [a] }),
             json!({ "nodes": [start, { "key": "t", "kind": "start" }] }),
             json!({ "nodes": [start, { "key": "s", "kind": "join" }] }),
-            json!({ "nodes": [start, { "key": "p", "kind": "parallel" }, { "key": "j", "kind": "join" }],
-                    "edges": [link("p", "branch-1", "j"), link("j", "next", "p")] }),
+            json!({ "nodes": [start, { "key": "i", "kind": "join" }, { "key": "j", "kind": "join" }],
+                    "edges": [link("i", "next", "j"), link("j", "next", "i")] }),
+            json!({ "nodes": [start, a, agent("b", "B")],
+                    "edges": [link("s", "next", "a"), link("b", "success", "a")] }),
+            json!({ "nodes": [start, { "key": "j", "kind": "join", "config": { "mode": "some" } }] }),
             json!({ "nodes": [start, a], "edges": [link("a", "success", "a")] }),
             json!({ "nodes": [start, a], "edges": [link("s", "branch-1", "a")] }),
             json!({ "nodes": [start, a], "edges": [link("a", "success", "s")] }),
@@ -853,7 +861,7 @@ mod tests {
             json!({ "nodes": [start, { "key": "a", "kind": "robot" }] }),
             json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "approvals": "never" } }] }),
             json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "max_rounds": 0 } }] }),
-            json!({ "nodes": [start, { "key": "p", "kind": "parallel", "config": { "branches": 9 } }] }),
+            json!({ "nodes": [start, { "key": "p", "kind": "parallel" }] }),
             json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": doing }] }),
             json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": others[0] }] }),
             json!({ "nodes": [start, { "key": "m", "kind": "move", "config": { "outcome": "maybe" } }] }),

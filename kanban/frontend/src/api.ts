@@ -102,8 +102,8 @@ export type TaskDetail = TypeLook & {
 export type Tree = { folders: Folder[]; boards: Board[] }
 export type BoardView = { board: Board; columns: Column[]; types: TaskType[]; tasks: TaskCard[] }
 
-/** What a pipeline's node is: where a run starts, an agent step, branches, a wait, or an end. */
-export type NodeKind = 'start' | 'agent' | 'parallel' | 'join' | 'move' | 'fail'
+/** What a pipeline's node is: where a run starts, an agent step, a join of links, or an end. */
+export type NodeKind = 'start' | 'agent' | 'join' | 'move' | 'fail'
 
 /** What a node has set for its kind; the backend fills in every field of the kind. */
 export type NodeConfig = {
@@ -116,8 +116,8 @@ export type NodeConfig = {
   approvals?: 'ask' | 'relaxed'
   /** How many times the step may run in one run, e.g. round a feedback loop. */
   max_rounds?: number
-  /** Parallel: how many branches. */
-  branches?: number
+  /** Join: go on when all links coming in have arrived, or any one. */
+  mode?: 'all' | 'any'
   /** Move: whether the run ends as succeeded or failed. */
   outcome?: 'success' | 'failure'
 }
