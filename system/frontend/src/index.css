@@ -69,6 +69,18 @@
   border: 0;
 }
 
+/* A package's frame fades in once its page has loaded: before that the browser paints it white,
+   which flashes in the dark theme. */
+.package-frame,
+.settings-frame {
+  transition: opacity 120ms ease-out;
+}
+
+.frame-loading {
+  opacity: 0;
+  transition: none;
+}
+
 .home {
   display: flex;
   flex-direction: column;

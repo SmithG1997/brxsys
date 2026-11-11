@@ -35,6 +35,9 @@ function watchHistory(win: Window, onChange: () => void) {
  * It opens `src`, and goes there again whenever `src` changes to somewhere it isn't. When the page
  * navigates by itself, `onNavigate` gets where it went (path, query and fragment), so the shell's
  * URL can follow, and its `src` changing to that doesn't load it again.
+ *
+ * It stays hidden until its first page has loaded: until then the browser paints the frame white,
+ * which flashes in the dark theme. The shell's background shows through instead.
  */
 export function PackageFrame({
   pkg,
@@ -56,6 +59,7 @@ export function PackageFrame({
   // Where the frame is, as far as it's known: where it was sent, or where it said it went.
   const shown = useRef(src)
   const latestOnNavigate = useRef(onNavigate)
+  const [loaded, setLoaded] = useState(false)
 
   useEffect(() => {
     latestOnNavigate.current = onNavigate
@@ -78,6 +82,7 @@ export function PackageFrame({
   }, [src])
 
   const onLoad = () => {
+    setLoaded(true)
     const win = iframe.current?.contentWindow
     if (!win) return
     const report = () => {
@@ -94,7 +99,7 @@ export function PackageFrame({
   return (
     <iframe
       ref={iframe}
-      className={className}
+      className={loaded ? className : `${className ?? ''} frame-loading`.trim()}
       src={initialSrc}
       title={title}
       onLoad={onLoad}
