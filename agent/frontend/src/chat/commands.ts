@@ -1,4 +1,5 @@
-/** Slash commands: a message starting with `/name` runs a command instead of being sent. */
+/** Slash commands: a message starting with a command's `/name` runs it instead of being sent. Any
+ * other message is sent, also one that starts with `/` (e.g. a path). */
 
 export type CommandName = 'compact'
 
@@ -17,16 +18,13 @@ export const COMMANDS: Command[] = [
   },
 ]
 
-/** A command line as typed: the command, or the name of one there isn't, and what follows it. */
-export type Parsed = { command: Command; args: string } | { unknown: string }
-
-/** The command a message runs, or null when it's a message. */
-export function parseCommand(text: string): Parsed | null {
+/** The command a message runs, with what follows its name; null when it's a message. */
+export function parseCommand(text: string): { command: Command; args: string } | null {
   const match = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim())
   if (!match) return null
   const [, name, args = ''] = match
   const command = COMMANDS.find((command) => command.name === name)
-  return command ? { command, args: args.trim() } : { unknown: name }
+  return command ? { command, args: args.trim() } : null
 }
 
 /** The commands the text could be the start of: while it's `/` and part of a name. */

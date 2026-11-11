@@ -227,10 +227,6 @@ export function ChatPage() {
       void send(text)
       return true
     }
-    if ('unknown' in parsed) {
-      fail(`There's no command /${parsed.unknown}`)
-      return false
-    }
     switch (parsed.command.name) {
       case 'compact':
         return compact(parsed.args)
