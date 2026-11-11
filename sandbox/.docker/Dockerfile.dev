@@ -18,6 +18,9 @@ RUN npm install -g pnpm@${PNPM_VERSION}
 # swtpm and virtiofsd. Incus also needs what QEMU only recommends: UEFI firmware (per architecture),
 # qemu-img, and the SPICE module, as Incus always starts VMs with a SPICE display. dnsmasq-base gives
 # the bridge its DHCP and DNS, nftables its NAT.
+# dnsmasq is copied to where incusd finds it first (its PATH starts with /usr/libexec/incus): a
+# host with AppArmor may have a profile that attaches to any /usr/sbin/dnsmasq, also in containers
+# (Manjaro's does), and it keeps dnsmasq from reading its config under $INCUS_DIR.
 RUN case "$(dpkg --print-architecture)" in \
         amd64) firmware=ovmf ;; \
         arm64) firmware=qemu-efi-aarch64 ;; \
@@ -27,6 +30,7 @@ RUN case "$(dpkg --print-architecture)" in \
  && apt-get install -y --no-install-recommends incus "${firmware}" qemu-utils \
     qemu-system-modules-spice dnsmasq-base nftables ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
+ && cp /usr/sbin/dnsmasq /usr/libexec/incus/dnsmasq \
  && (getent group incus-admin || groupadd --system incus-admin)
 
 RUN rustup component add rustfmt clippy \
