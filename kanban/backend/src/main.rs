@@ -1,21 +1,37 @@
 mod api;
-mod board;
+mod attachments;
+mod boards;
+mod comments;
 mod db;
 mod error;
+mod events;
+mod folders;
+mod patch;
 mod system;
+mod tasks;
+mod types;
 mod user;
 
-use std::{env, net::SocketAddr, path::PathBuf};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::Router;
+use sqlx::SqlitePool;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
 use tracing_subscriber::EnvFilter;
 
-fn app(board: board::Board, static_dir: Option<PathBuf>) -> Router {
-    let router = Router::new().nest("/api", api::router(board));
+#[derive(Clone)]
+pub struct AppState {
+    pub db: SqlitePool,
+    pub events: events::Events,
+    /// The data dir, where attachments' files are kept.
+    pub files: Arc<PathBuf>,
+}
+
+fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let router = Router::new().nest("/api", api::router(state));
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
@@ -55,10 +71,14 @@ async fn main() {
     let static_dir = env::var_os("STATIC_DIR").map(PathBuf::from);
     let data_dir = PathBuf::from(env::var_os("DATA_DIR").unwrap_or_else(|| "/data".into()));
 
-    let pool = db::open(&data_dir.join("board.db"))
+    let db = db::open(&data_dir.join("board.db"))
         .await
         .expect("failed to open the database");
-    let board = board::Board::new(pool);
+    let state = AppState {
+        db,
+        events: events::Events::new(),
+        files: Arc::new(data_dir.clone()),
+    };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -66,7 +86,7 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, ?data_dir, "listening");
     tokio::spawn(system::register_pages());
 
-    axum::serve(listener, app(board, static_dir))
+    axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");

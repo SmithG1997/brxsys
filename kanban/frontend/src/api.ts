@@ -1,24 +1,105 @@
+import type { Tone } from '@brxsys/ui-kit'
 import { session } from './session'
 
-export type Column = { id: number; name: string; position: number }
+export type Folder = { id: number; parent_id: number | null; name: string; created_at: string }
 
-export type Card = {
+export type Board = {
   id: number
+  folder_id: number | null
+  name: string
+  description: string
+  color: Tone
+  created_at: string
+}
+
+export type Column = { id: number; board_id: number; name: string; position: number; done: boolean }
+
+export type TaskType = { id: number; name: string; color: Tone; icon: string; position: number }
+
+/** A task as the board shows it. */
+export type TaskCard = {
+  id: number
+  board_id: number
   column_id: number
+  parent_id: number | null
+  parent_title: string | null
+  parent_type_id: number | null
+  type_id: number
+  position: number
+  title: string
+  created_by: string
+  created_at: string
+  updated_at: string
+  subtasks: number
+  subtasks_done: number
+  comments: number
+  attachments: number
+  /** Tasks it depends on that aren't done. */
+  waiting_on: number
+}
+
+/** Another task, as a task links to it. */
+export type TaskRef = {
+  id: number
+  title: string
+  type_id: number
+  board_id: number
+  board_name: string
+  column_name: string
+  done: boolean
+}
+
+export type Comment = {
+  id: number
+  task_id: number
+  author: string
+  body: string
+  created_at: string
+  updated_at: string
+}
+
+export type Attachment = {
+  id: number
+  task_id: number
+  filename: string
+  content_type: string
+  size: number
+  uploaded_by: string
+  created_at: string
+}
+
+export type TaskDetail = {
+  id: number
+  board_id: number
+  column_id: number
+  parent_id: number | null
+  type_id: number
   position: number
   title: string
   description: string
   created_by: string
   created_at: string
   updated_at: string
+  board_name: string
+  column_name: string
+  done: boolean
+  parent: TaskRef | null
+  subtasks: TaskRef[]
+  depends_on: TaskRef[]
+  blocks: TaskRef[]
+  comments: Comment[]
+  attachments: Attachment[]
 }
 
-export type Snapshot = { columns: Column[]; cards: Card[] }
+export type Tree = { folders: Folder[]; boards: Board[] }
+export type BoardView = { board: Board; columns: Column[]; tasks: TaskCard[] }
 
 export type BoardEvent = {
   id: number
-  card_id: number | null
-  kind: 'created' | 'updated' | 'moved' | 'deleted'
+  board_id: number | null
+  task_id: number | null
+  kind: string
+  summary: string
   data: Record<string, unknown>
   actor: string
   at: string
@@ -39,30 +120,99 @@ async function request<T>(path: string, init?: RequestInit & { json?: unknown })
   return (response.status === 204 ? undefined : await response.json()) as T
 }
 
+const post = <T>(path: string, json?: unknown) => request<T>(path, { method: 'POST', json: json ?? {} })
+const patch = <T>(path: string, json: unknown) => request<T>(path, { method: 'PATCH', json })
+const del = (path: string) => request<void>(path, { method: 'DELETE' })
+
 export const api = {
-  board: () => request<Snapshot>('board'),
-  events: (limit = 50) => request<BoardEvent[]>(`events?limit=${limit}`),
-  createCard: (columnId: number, title: string, description = '') =>
-    request<Card>('cards', { method: 'POST', json: { column_id: columnId, title, description } }),
-  updateCard: (id: number, changes: { title?: string; description?: string }) =>
-    request<Card>(`cards/${id}`, { method: 'PATCH', json: changes }),
-  moveCard: (id: number, columnId: number, index: number) =>
-    request<Card>(`cards/${id}/move`, { method: 'POST', json: { column_id: columnId, index } }),
-  deleteCard: (id: number) => request<void>(`cards/${id}`, { method: 'DELETE' }),
+  tree: () => request<Tree>('tree'),
+  createFolder: (name: string, parentId: number | null) => post<Folder>('folders', { name, parent_id: parentId }),
+  updateFolder: (id: number, changes: { name?: string; parent_id?: number | null }) =>
+    patch<Folder>(`folders/${id}`, changes),
+  deleteFolder: (id: number) => del(`folders/${id}`),
+
+  board: (id: number) => request<BoardView>(`boards/${id}`),
+  createBoard: (name: string, folderId: number | null) => post<Board>('boards', { name, folder_id: folderId }),
+  updateBoard: (
+    id: number,
+    changes: { name?: string; description?: string; color?: Tone; folder_id?: number | null },
+  ) => patch<Board>(`boards/${id}`, changes),
+  deleteBoard: (id: number) => del(`boards/${id}`),
+  addColumn: (boardId: number, name: string) => post<Column>(`boards/${boardId}/columns`, { name }),
+  updateColumn: (id: number, changes: { name?: string; done?: boolean }) => patch<Column>(`columns/${id}`, changes),
+  moveColumn: (id: number, index: number) => post<Column[]>(`columns/${id}/move`, { index }),
+  deleteColumn: (id: number) => del(`columns/${id}`),
+
+  types: () => request<TaskType[]>('task-types'),
+  createType: (name: string, color: Tone, icon: string) => post<TaskType>('task-types', { name, color, icon }),
+  updateType: (id: number, changes: { name?: string; color?: Tone; icon?: string }) =>
+    patch<TaskType>(`task-types/${id}`, changes),
+  deleteType: (id: number) => del(`task-types/${id}`),
+
+  task: (id: number) => request<TaskDetail>(`tasks/${id}`),
+  searchTasks: (q: string) => request<TaskRef[]>(`tasks?q=${encodeURIComponent(q)}&limit=12`),
+  createTask: (task: { board_id: number; column_id?: number; title: string; type_id?: number; parent_id?: number }) =>
+    post<TaskDetail>('tasks', task),
+  updateTask: (
+    id: number,
+    changes: { title?: string; description?: string; type_id?: number; parent_id?: number | null },
+  ) => patch<TaskDetail>(`tasks/${id}`, changes),
+  moveTask: (id: number, columnId: number, index: number) =>
+    post<TaskDetail>(`tasks/${id}/move`, { column_id: columnId, index }),
+  deleteTask: (id: number) => del(`tasks/${id}`),
+  addDependency: (id: number, dependsOn: number) => post<void>(`tasks/${id}/dependencies`, { depends_on: dependsOn }),
+  removeDependency: (id: number, dependsOn: number) => del(`tasks/${id}/dependencies/${dependsOn}`),
+
+  comment: (taskId: number, body: string) => post<Comment>(`tasks/${taskId}/comments`, { body }),
+  updateComment: (id: number, body: string) => patch<Comment>(`comments/${id}`, { body }),
+  deleteComment: (id: number) => del(`comments/${id}`),
+
+  /** Uploads a file to a task; the result's id is linked as `api/attachments/<id>`. */
+  upload: (taskId: number, file: File) =>
+    request<Attachment>(`tasks/${taskId}/attachments?filename=${encodeURIComponent(file.name || 'pasted')}`, {
+      method: 'POST',
+      headers: { 'content-type': file.type || 'application/octet-stream' },
+      body: file,
+    }),
+  deleteAttachment: (id: number) => del(`attachments/${id}`),
+
+  events: (boardId: number) => request<BoardEvent[]>(`events?board_id=${boardId}&limit=50`),
+}
+
+/** How Markdown links to an attachment, and how to tell such a link. */
+export const attachmentUrl = (id: number) => `api/attachments/${id}`
+export const attachmentId = (url: string | undefined) => {
+  const match = /^(?:\.\/)?api\/attachments\/(\d+)$/.exec(url ?? '')
+  return match ? Number(match[1]) : null
+}
+
+/** An attachment's bytes as a blob URL, fetched with the user's token; kept for the page's life. */
+const blobs = new Map<number, Promise<string>>()
+export function attachmentBlob(id: number): Promise<string> {
+  let url = blobs.get(id)
+  if (!url) {
+    url = session.fetch(attachmentUrl(id)).then(async (response) => {
+      if (!response.ok) throw new Error(`couldn't load the file (${response.status})`)
+      return URL.createObjectURL(await response.blob())
+    })
+    url.catch(() => blobs.delete(id))
+    blobs.set(id, url)
+  }
+  return url
 }
 
 export type StreamMessage =
-  /** The stream is up: anything from now on comes through it. */
+  /** The stream is up: anything from now on comes through it. Reload. */
   | { type: 'ready' }
   | { type: 'event'; event: BoardEvent }
   /** Events were missed: reload. */
   | { type: 'resync' }
 
 /**
- * Follows the board's events until `signal` aborts, reconnecting when the stream breaks off.
+ * Follows every event until `signal` aborts, reconnecting when the stream breaks off.
  * Every (re)connect starts with `ready`, so the caller reloads then and misses nothing.
  */
-export async function watchBoard(
+export async function watch(
   onMessage: (message: StreamMessage) => void,
   onStatus: (live: boolean) => void,
   signal: AbortSignal,

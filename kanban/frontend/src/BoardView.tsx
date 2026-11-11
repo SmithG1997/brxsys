@@ -1,29 +1,35 @@
 import { Button, cx, Textarea } from '@brxsys/ui-kit'
-import { Plus } from '@brxsys/ui-kit/icons'
+import { Diamond, ListTree, Lock, MessageSquare, Paperclip, Plus } from '@brxsys/ui-kit/icons'
 import { useState, type DragEvent, type KeyboardEvent } from 'react'
-import type { Card, Column, Snapshot } from './api'
+import type { Column, TaskCard, TaskType } from './api'
+import { TypeIcon, typeOf } from './taskTypes'
 
 type Props = {
-  board: Snapshot
-  onMove: (card: Card, columnId: number, index: number) => void
-  onOpen: (card: Card) => void
+  columns: Column[]
+  tasks: TaskCard[]
+  types: TaskType[]
+  onMove: (task: TaskCard, columnId: number, index: number) => void
+  onOpen: (task: TaskCard) => void
   onCreate: (columnId: number, title: string) => Promise<void>
+  /** The column whose add form is open. */
+  adding: number | null
+  setAdding: (column: number | null) => void
 }
 
-/** Where a dragged card would land: a column, and the index among the column's other cards. */
+/** Where a dragged task would land: a column, and the index among the column's other tasks. */
 type Drop = { columnId: number; index: number }
 
-export function BoardView({ board, onMove, onOpen, onCreate }: Props) {
-  const [dragged, setDragged] = useState<Card | null>(null)
+export function BoardView({ columns, tasks, types, onMove, onOpen, onCreate, adding, setAdding }: Props) {
+  const [dragged, setDragged] = useState<TaskCard | null>(null)
   const [drop, setDrop] = useState<Drop | null>(null)
 
-  const cardsIn = (column: Column) =>
-    board.cards.filter((card) => card.column_id === column.id).sort((a, b) => a.position - b.position)
+  const tasksIn = (column: Column) =>
+    tasks.filter((task) => task.column_id === column.id).sort((a, b) => a.position - b.position)
 
-  /** The index among the column's cards (without the dragged one) above which the pointer is. */
+  /** The index among the column's tasks (without the dragged one) above which the pointer is. */
   const dropIndex = (event: DragEvent<HTMLElement>) => {
-    const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[data-card]')].filter(
-      (item) => Number(item.dataset.card) !== dragged?.id,
+    const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[data-task]')].filter(
+      (item) => Number(item.dataset.task) !== dragged?.id,
     )
     const below = items.findIndex((item) => {
       const box = item.getBoundingClientRect()
@@ -33,12 +39,11 @@ export function BoardView({ board, onMove, onOpen, onCreate }: Props) {
   }
 
   return (
-    <div className="board" role="list" aria-label="Board">
-      {board.columns.map((column) => {
-        const cards = cardsIn(column)
+    <div className="board" role="list" aria-label="Columns">
+      {columns.map((column) => {
+        const cards = tasksIn(column)
         const target = drop?.columnId === column.id ? drop.index : null
-        // The indicator goes above the card at that index, among the cards that stay.
-        const staying = cards.filter((card) => card.id !== dragged?.id)
+        const staying = cards.filter((task) => task.id !== dragged?.id)
         const above = target === null ? undefined : staying[target]?.id
         return (
           <section
@@ -65,39 +70,75 @@ export function BoardView({ board, onMove, onOpen, onCreate }: Props) {
           >
             <header className="column-header">
               <h2>{column.name}</h2>
+              {column.done && <span className="column-done">done</span>}
               <span className="column-count">{cards.length}</span>
             </header>
-            <ol className="column-cards" aria-label={`${column.name} cards`}>
-              {cards.map((card) => (
+            <ol className="column-cards" aria-label={`${column.name} tasks`}>
+              {cards.map((task) => (
                 <li
-                  key={card.id}
-                  data-card={card.id}
+                  key={task.id}
+                  data-task={task.id}
                   className={cx(
                     'card',
-                    card.id === dragged?.id && 'card--dragged',
-                    card.id === above && 'card--drop-above',
+                    task.waiting_on > 0 && !column.done && 'card--waiting',
+                    task.id === dragged?.id && 'card--dragged',
+                    task.id === above && 'card--drop-above',
                   )}
                   draggable
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = 'move'
-                    event.dataTransfer.setData('text/plain', card.title)
-                    setDragged(card)
+                    event.dataTransfer.setData('text/plain', task.title)
+                    setDragged(task)
                   }}
                   onDragEnd={() => {
                     setDragged(null)
                     setDrop(null)
                   }}
                 >
-                  <button type="button" className="card-open" onClick={() => onOpen(card)}>
-                    <span className="card-title">{card.title}</span>
-                    {card.description && <span className="card-description">{card.description}</span>}
-                    <span className="card-meta">#{card.id} · {card.created_by}</span>
+                  <button type="button" className="card-open" onClick={() => onOpen(task)}>
+                    {task.parent_id !== null && (
+                      <span className={cx('card-parent', `bx-tone-${typeOf(types, task.parent_type_id)?.color ?? 'neutral'}`)}>
+                        <Diamond aria-hidden />
+                        <span>{task.parent_title}</span>
+                      </span>
+                    )}
+                    <span className="card-title">
+                      <TypeIcon type={typeOf(types, task.type_id)} />
+                      <span>{task.title}</span>
+                    </span>
+                    <span className="card-meta">
+                      <span>#{task.id}</span>
+                      {task.waiting_on > 0 && !column.done && (
+                        <span className="card-badge card-badge--waiting" title={`Waiting on ${task.waiting_on} unfinished task(s)`}>
+                          <Lock aria-hidden />
+                          waits on {task.waiting_on}
+                        </span>
+                      )}
+                      {task.subtasks > 0 && (
+                        <span className="card-badge" title={`${task.subtasks_done} of ${task.subtasks} subtasks done`}>
+                          <ListTree aria-hidden />
+                          {task.subtasks_done}/{task.subtasks}
+                        </span>
+                      )}
+                      {task.comments > 0 && (
+                        <span className="card-badge" title={`${task.comments} comment(s)`}>
+                          <MessageSquare aria-hidden />
+                          {task.comments}
+                        </span>
+                      )}
+                      {task.attachments > 0 && (
+                        <span className="card-badge" title={`${task.attachments} file(s)`}>
+                          <Paperclip aria-hidden />
+                          {task.attachments}
+                        </span>
+                      )}
+                    </span>
                   </button>
                 </li>
               ))}
               {target !== null && above === undefined && <li className="drop-end" aria-hidden />}
             </ol>
-            <NewCard column={column} onCreate={onCreate} />
+            <NewTask column={column} onCreate={onCreate} open={adding === column.id} setOpen={(open) => setAdding(open ? column.id : null)} />
           </section>
         )
       })}
@@ -105,8 +146,17 @@ export function BoardView({ board, onMove, onOpen, onCreate }: Props) {
   )
 }
 
-function NewCard({ column, onCreate }: { column: Column; onCreate: Props['onCreate'] }) {
-  const [open, setOpen] = useState(false)
+function NewTask({
+  column,
+  onCreate,
+  open,
+  setOpen,
+}: {
+  column: Column
+  onCreate: Props['onCreate']
+  open: boolean
+  setOpen: (open: boolean) => void
+}) {
   const [title, setTitle] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -117,21 +167,21 @@ function NewCard({ column, onCreate }: { column: Column; onCreate: Props['onCrea
     setBusy(false)
     setTitle('')
   }
-
+  const close = () => {
+    setOpen(false)
+    setTitle('')
+  }
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       void submit()
-    } else if (event.key === 'Escape') {
-      setOpen(false)
-      setTitle('')
-    }
+    } else if (event.key === 'Escape') close()
   }
 
   if (!open) {
     return (
       <Button variant="ghost" size="sm" icon={<Plus />} className="column-add" onClick={() => setOpen(true)}>
-        Add card
+        Add task
       </Button>
     )
   }
@@ -142,7 +192,7 @@ function NewCard({ column, onCreate }: { column: Column; onCreate: Props['onCrea
         rows={2}
         value={title}
         placeholder="What needs doing?"
-        aria-label={`New card in ${column.name}`}
+        aria-label={`New task in ${column.name}`}
         onChange={(event) => setTitle(event.target.value)}
         onKeyDown={onKeyDown}
       />
@@ -150,14 +200,7 @@ function NewCard({ column, onCreate }: { column: Column; onCreate: Props['onCrea
         <Button size="sm" variant="primary" loading={busy} disabled={!title.trim()} onClick={() => void submit()}>
           Add
         </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            setOpen(false)
-            setTitle('')
-          }}
-        >
+        <Button size="sm" variant="ghost" onClick={close}>
           Cancel
         </Button>
       </div>

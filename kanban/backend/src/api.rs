@@ -1,34 +1,21 @@
 //! The HTTP API under `/api`. Everything but `/health` needs a signed-in user.
 
-use std::{convert::Infallible, time::Duration};
+use axum::{Json, Router, routing::get};
+use serde::Serialize;
 
-use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::sse::{self, KeepAlive, Sse},
-    routing::{get, patch, post},
-};
-use futures_util::{Stream, stream};
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast::error::RecvError;
+use crate::{AppState, attachments, boards, comments, events, folders, tasks, types};
 
-use crate::{
-    board::{Board, Card, Event, Snapshot},
-    error::ApiError,
-    user::User,
-};
-
-pub fn router(board: Board) -> Router {
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/board", get(snapshot))
-        .route("/cards", post(create_card))
-        .route("/cards/{id}", patch(update_card).delete(delete_card))
-        .route("/cards/{id}/move", post(move_card))
-        .route("/events", get(events))
-        .route("/events/stream", get(stream_events))
-        .with_state(board)
+        .merge(folders::router())
+        .merge(boards::router())
+        .merge(tasks::router())
+        .merge(comments::router())
+        .merge(attachments::router())
+        .merge(types::router())
+        .merge(events::router())
+        .with_state(state)
 }
 
 #[derive(Serialize)]
@@ -44,112 +31,498 @@ async fn health() -> Json<Health> {
     })
 }
 
-async fn snapshot(_: User, State(board): State<Board>) -> Result<Json<Snapshot>, ApiError> {
-    Ok(Json(board.snapshot().await?))
-}
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
 
-#[derive(Deserialize)]
-struct NewCard {
-    column_id: i64,
-    title: String,
-    #[serde(default)]
-    description: String,
-}
+    use crate::{AppState, events::Events};
 
-async fn create_card(
-    user: User,
-    State(board): State<Board>,
-    Json(body): Json<NewCard>,
-) -> Result<(StatusCode, Json<Card>), ApiError> {
-    let card = board
-        .create_card(&user.name, body.column_id, &body.title, &body.description)
-        .await?;
-    Ok((StatusCode::CREATED, Json(card)))
-}
+    struct Api {
+        app: axum::Router,
+        _dir: tempfile::TempDir,
+    }
 
-#[derive(Deserialize)]
-struct CardChanges {
-    title: Option<String>,
-    description: Option<String>,
-}
+    impl Api {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::open(&dir.path().join("board.db")).await.unwrap();
+            let state = AppState {
+                db,
+                events: Events::new(),
+                files: dir.path().to_path_buf().into(),
+            };
+            Self {
+                app: super::router(state),
+                _dir: dir,
+            }
+        }
 
-async fn update_card(
-    user: User,
-    State(board): State<Board>,
-    Path(id): Path<i64>,
-    Json(body): Json<CardChanges>,
-) -> Result<Json<Card>, ApiError> {
-    let card = board
-        .update_card(
-            &user.name,
-            id,
-            body.title.as_deref(),
-            body.description.as_deref(),
+        async fn send(
+            &self,
+            method: Method,
+            path: &str,
+            body: Body,
+            user: &str,
+        ) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-brxsys-user", "1")
+                .header("x-brxsys-username", user)
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let response = self.app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        async fn call(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+            let body = if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            };
+            self.send(method, path, body, "alice").await
+        }
+
+        /// The response's body, after checking the call worked.
+        async fn ok(&self, method: Method, path: &str, body: Value) -> Value {
+            let (status, value) = self.call(method, path, body).await;
+            assert!(status.is_success(), "{path}: {status} {value}");
+            value
+        }
+    }
+
+    /// A board with the default columns: its id and its columns' ids.
+    async fn board(api: &Api, name: &str, folder: Option<i64>) -> (i64, Vec<i64>) {
+        let board = api
+            .ok(
+                Method::POST,
+                "/boards",
+                json!({ "name": name, "folder_id": folder }),
+            )
+            .await;
+        let id = board["id"].as_i64().unwrap();
+        let view = api
+            .ok(Method::GET, &format!("/boards/{id}"), Value::Null)
+            .await;
+        let columns = view["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_i64().unwrap())
+            .collect();
+        (id, columns)
+    }
+
+    async fn task(api: &Api, board: i64, title: &str, extra: Value) -> i64 {
+        let mut body = json!({ "board_id": board, "title": title });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        api.ok(Method::POST, "/tasks", body).await["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn needs_a_user() {
+        let api = Api::new().await;
+        let request = Request::builder().uri("/tree").body(Body::empty()).unwrap();
+        let response = api.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn folders_hold_boards_and_deleting_one_keeps_them() {
+        let api = Api::new().await;
+        let project = api
+            .ok(Method::POST, "/folders", json!({ "name": "brxsys" }))
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let sub = api
+            .ok(
+                Method::POST,
+                "/folders",
+                json!({ "name": "Ops", "parent_id": project }),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let (b, _) = board(&api, "Incidents", Some(sub)).await;
+
+        // Not into itself, however deep.
+        let (status, _) = api
+            .call(
+                Method::PATCH,
+                &format!("/folders/{project}"),
+                json!({ "parent_id": sub }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        api.ok(Method::DELETE, &format!("/folders/{sub}"), Value::Null)
+            .await;
+        let tree = api.ok(Method::GET, "/tree", Value::Null).await;
+        assert_eq!(tree["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(tree["boards"][0]["id"], b);
+        assert_eq!(tree["boards"][0]["folder_id"], project);
+
+        api.ok(
+            Method::PATCH,
+            &format!("/boards/{b}"),
+            json!({ "folder_id": null }),
         )
-        .await?;
-    Ok(Json(card))
-}
+        .await;
+        let tree = api.ok(Method::GET, "/tree", Value::Null).await;
+        assert_eq!(tree["boards"][0]["folder_id"], Value::Null);
+    }
 
-#[derive(Deserialize)]
-struct Move {
-    column_id: i64,
-    /// Where in the column, 0 for the top.
-    index: usize,
-}
+    #[tokio::test]
+    async fn columns_can_be_edited_but_not_emptied_of_tasks() {
+        let api = Api::new().await;
+        let (b, cols) = board(&api, "Dev", None).await;
+        let review = api
+            .ok(
+                Method::POST,
+                &format!("/boards/{b}/columns"),
+                json!({ "name": "Review" }),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let order = api
+            .ok(
+                Method::POST,
+                &format!("/columns/{review}/move"),
+                json!({ "index": 2 }),
+            )
+            .await;
+        let names: Vec<_> = order
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["To do", "In progress", "Review", "Done"]);
 
-async fn move_card(
-    user: User,
-    State(board): State<Board>,
-    Path(id): Path<i64>,
-    Json(body): Json<Move>,
-) -> Result<Json<Card>, ApiError> {
-    let card = board
-        .move_card(&user.name, id, body.column_id, body.index)
-        .await?;
-    Ok(Json(card))
-}
+        task(&api, b, "busy", json!({ "column_id": cols[0] })).await;
+        let (status, _) = api
+            .call(
+                Method::DELETE,
+                &format!("/columns/{}", cols[0]),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        api.ok(Method::DELETE, &format!("/columns/{review}"), Value::Null)
+            .await;
+    }
 
-async fn delete_card(
-    user: User,
-    State(board): State<Board>,
-    Path(id): Path<i64>,
-) -> Result<StatusCode, ApiError> {
-    board.delete_card(&user.name, id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
+    #[tokio::test]
+    async fn tasks_move_within_and_between_boards() {
+        let api = Api::new().await;
+        let (b1, c1) = board(&api, "One", None).await;
+        let (b2, c2) = board(&api, "Two", None).await;
+        let a = task(&api, b1, "a", json!({})).await;
+        task(&api, b1, "b", json!({})).await;
+        let c = task(&api, b1, "c", json!({})).await;
 
-#[derive(Deserialize)]
-struct EventsQuery {
-    limit: Option<i64>,
-}
-
-async fn events(
-    _: User,
-    State(board): State<Board>,
-    Query(query): Query<EventsQuery>,
-) -> Result<Json<Vec<Event>>, ApiError> {
-    Ok(Json(board.recent_events(query.limit.unwrap_or(50)).await?))
-}
-
-/// The board's events as they happen, as server-sent events: `event` messages with the event as
-/// JSON, and `resync` when this watcher fell behind and missed some (reload the board then).
-async fn stream_events(
-    _: User,
-    State(board): State<Board>,
-) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
-    let events = stream::unfold(board.subscribe(), |mut events| async move {
-        let message = match events.recv().await {
-            Ok(event) => sse::Event::default()
-                .event("event")
-                .json_data(&event)
-                .unwrap_or_else(|_| sse::Event::default().event("resync").data("")),
-            Err(RecvError::Lagged(_)) => sse::Event::default().event("resync").data(""),
-            Err(RecvError::Closed) => return None,
+        api.ok(
+            Method::POST,
+            &format!("/tasks/{c}/move"),
+            json!({ "column_id": c1[0], "index": 0 }),
+        )
+        .await;
+        let titles = |view: &Value, column: i64| -> Vec<String> {
+            view["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["column_id"] == column)
+                .map(|t| t["title"].as_str().unwrap().to_owned())
+                .collect()
         };
-        Some((Ok(message), events))
-    });
-    // A first message, so the page knows the stream is up and can load the board after it.
-    let ready = stream::once(async { Ok(sse::Event::default().event("ready").data("")) });
-    Sse::new(stream::StreamExt::chain(ready, events))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+        let view = api
+            .ok(Method::GET, &format!("/boards/{b1}"), Value::Null)
+            .await;
+        assert_eq!(titles(&view, c1[0]), ["c", "a", "b"]);
+
+        let moved = api
+            .ok(
+                Method::POST,
+                &format!("/tasks/{a}/move"),
+                json!({ "column_id": c2[1], "index": 5 }),
+            )
+            .await;
+        assert_eq!(moved["board_id"], b2);
+        let view = api
+            .ok(Method::GET, &format!("/boards/{b1}"), Value::Null)
+            .await;
+        assert_eq!(titles(&view, c1[0]), ["c", "b"]);
+        let view = api
+            .ok(Method::GET, &format!("/boards/{b2}"), Value::Null)
+            .await;
+        assert_eq!(titles(&view, c2[1]), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn subtasks_dependencies_and_their_cycles() {
+        let api = Api::new().await;
+        let (b, cols) = board(&api, "Dev", None).await;
+        let types = api.ok(Method::GET, "/task-types", Value::Null).await;
+        let epic = types
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "Epic")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let e = task(&api, b, "Automations", json!({ "type_id": epic })).await;
+        let s1 = task(&api, b, "Table", json!({ "parent_id": e })).await;
+        let s2 = task(&api, b, "Runner", json!({ "parent_id": e })).await;
+        let s3 = task(&api, b, "Editor", json!({ "parent_id": e })).await;
+
+        // A parent can't be its own subtask.
+        let (status, _) = api
+            .call(
+                Method::PATCH,
+                &format!("/tasks/{e}"),
+                json!({ "parent_id": s1 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // s3 waits on s2, which waits on s1: s1 can't wait on s3.
+        api.ok(
+            Method::POST,
+            &format!("/tasks/{s2}/dependencies"),
+            json!({ "depends_on": s1 }),
+        )
+        .await;
+        api.ok(
+            Method::POST,
+            &format!("/tasks/{s3}/dependencies"),
+            json!({ "depends_on": s2 }),
+        )
+        .await;
+        let (status, _) = api
+            .call(
+                Method::POST,
+                &format!("/tasks/{s1}/dependencies"),
+                json!({ "depends_on": s3 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let view = api
+            .ok(Method::GET, &format!("/boards/{b}"), Value::Null)
+            .await;
+        let card = |id: i64| {
+            view["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(card(e)["subtasks"], 3);
+        assert_eq!(card(s2)["waiting_on"], 1);
+        assert_eq!(card(s1)["parent_title"], "Automations");
+
+        // Done unblocks: s1 to the done column.
+        api.ok(
+            Method::POST,
+            &format!("/tasks/{s1}/move"),
+            json!({ "column_id": cols[2], "index": 0 }),
+        )
+        .await;
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{s2}"), Value::Null)
+            .await;
+        assert_eq!(detail["depends_on"][0]["done"], true);
+        assert_eq!(detail["blocks"][0]["id"], s3);
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{e}"), Value::Null)
+            .await;
+        assert_eq!(detail["subtasks"].as_array().unwrap().len(), 3);
+
+        // Deleting the epic keeps its subtasks.
+        api.ok(Method::DELETE, &format!("/tasks/{e}"), Value::Null)
+            .await;
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{s1}"), Value::Null)
+            .await;
+        assert_eq!(detail["parent"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn comments_belong_to_their_author() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let c = api
+            .ok(
+                Method::POST,
+                &format!("/tasks/{t}/comments"),
+                json!({ "body": "**hi**" }),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let (status, _) = api
+            .send(
+                Method::PATCH,
+                &format!("/comments/{c}"),
+                Body::from(json!({ "body": "x" }).to_string()),
+                "bob",
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        api.ok(
+            Method::PATCH,
+            &format!("/comments/{c}"),
+            json!({ "body": "edited" }),
+        )
+        .await;
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{t}"), Value::Null)
+            .await;
+        assert_eq!(detail["comments"][0]["body"], "edited");
+    }
+
+    #[tokio::test]
+    async fn attachments_are_stored_and_served() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/tasks/{t}/attachments?filename=..%2Fshot.png"))
+            .header("x-brxsys-user", "1")
+            .header("x-brxsys-username", "alice")
+            .header("content-type", "image/png")
+            .body(Body::from(vec![1u8, 2, 3]))
+            .unwrap();
+        let response = api.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(created["filename"], "shot.png");
+
+        let request = Request::builder()
+            .uri(format!("/attachments/{}", created["id"]))
+            .header("x-brxsys-user", "1")
+            .body(Body::empty())
+            .unwrap();
+        let response = api.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.headers()["content-type"], "image/png");
+        assert!(
+            response.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("inline")
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            [1, 2, 3]
+        );
+
+        // Deleting the task removes its files.
+        api.ok(Method::DELETE, &format!("/tasks/{t}"), Value::Null)
+            .await;
+        let (status, _) = api
+            .call(
+                Method::GET,
+                &format!("/attachments/{}", created["id"]),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn types_in_use_stay() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let spike = api
+            .ok(
+                Method::POST,
+                "/task-types",
+                json!({ "name": "Spike", "color": "peach", "icon": "zap" }),
+            )
+            .await["id"]
+            .as_i64()
+            .unwrap();
+        let t = task(&api, b, "t", json!({ "type_id": spike })).await;
+        let (status, _) = api
+            .call(Method::DELETE, &format!("/task-types/{spike}"), Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        api.ok(Method::DELETE, &format!("/tasks/{t}"), Value::Null)
+            .await;
+        api.ok(Method::DELETE, &format!("/task-types/{spike}"), Value::Null)
+            .await;
+        // New tasks are Tasks.
+        let t = task(&api, b, "t2", json!({})).await;
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{t}"), Value::Null)
+            .await;
+        let types = api.ok(Method::GET, "/task-types", Value::Null).await;
+        let task_type = types
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ty| ty["id"] == detail["type_id"])
+            .unwrap()
+            .clone();
+        assert_eq!(task_type["name"], "Task");
+    }
+
+    #[tokio::test]
+    async fn events_say_what_happened() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "Ship it", json!({})).await;
+        api.ok(
+            Method::PATCH,
+            &format!("/tasks/{t}"),
+            json!({ "title": "Ship it now" }),
+        )
+        .await;
+        let events = api
+            .ok(Method::GET, &format!("/events?board_id={b}"), Value::Null)
+            .await;
+        let summaries: Vec<_> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["summary"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            summaries,
+            [
+                format!("edited the title of #{t} “Ship it now”"),
+                format!("added #{t} “Ship it” to To do"),
+                "created the board “Dev”".to_owned(),
+            ]
+        );
+    }
 }

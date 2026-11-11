@@ -1,0 +1,225 @@
+/* The projects tree: the agent's session tree (agent/frontend/src/chat/chat.css), renamed. */
+
+.kb-sidebar {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 262px;
+  min-height: 0;
+  padding: 10px 8px 14px;
+  border-radius: var(--bx-radius-card);
+  background: var(--bx-surface-2);
+}
+
+.kb-sidebar .bx-icon-button--ghost:hover {
+  background: var(--bx-surface-3);
+}
+
+.kb-sidebar-header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 8px;
+}
+
+.kb-sidebar-header h2 {
+  flex: 1;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+}
+
+.kb-sidebar-divider {
+  height: 1px;
+  margin: 10px 4px 12px;
+  background: var(--bx-line);
+}
+
+.kb-sidebar-hint {
+  padding: 12px 8px 0;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
+/* Tree */
+
+.tree,
+.tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding-right: 6px;
+  border-radius: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tree-row:hover {
+  background: color-mix(in srgb, var(--bx-surface) 55%, transparent);
+}
+
+.tree-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.tree-chevron,
+.tree-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.tree-chevron {
+  width: 12px;
+  color: var(--bx-text-3);
+}
+
+.tree-chevron .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.tree-icon {
+  width: 16px;
+  margin-right: 4px;
+  color: var(--bx-text-2);
+}
+
+.tree-icon .lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.tree-icon--open {
+  color: var(--bx-accent-text);
+}
+
+.tree-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bx-green);
+}
+
+/* Blue means working: the session's reply is on the way. */
+.tree-dot--working {
+  background: var(--bx-blue);
+}
+
+/* Peach means it waits for you: a tool call needs your approval. */
+.tree-dot--waiting {
+  background: var(--bx-peach);
+}
+
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tree-folder .tree-label {
+  color: var(--bx-text);
+  font-weight: 700;
+}
+
+.tree-board .tree-label {
+  color: var(--bx-text-2);
+  font-weight: 500;
+}
+
+.tree-board--selected,
+.tree-board--selected:hover {
+  background: var(--bx-surface);
+}
+
+.tree-board--selected .tree-label {
+  color: var(--bx-text);
+  font-weight: 600;
+}
+
+.tree-meta {
+  flex-shrink: 0;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
+/* The row's actions take the place of its meta while it's hovered or focused from the keyboard. */
+.tree-actions {
+  display: none;
+  flex-shrink: 0;
+}
+
+.tree-row:hover .tree-actions,
+.tree-row:has(:focus-visible) .tree-actions,
+.tree-row:focus-visible .tree-actions {
+  display: inline-flex;
+}
+
+.tree-row:hover .tree-meta,
+.tree-row:has(:focus-visible) .tree-meta,
+.tree-row:focus-visible .tree-meta {
+  display: none;
+}
+
+.tree-actions .bx-icon-button {
+  width: 24px;
+  height: 24px;
+}
+
+.tree-actions .bx-icon-button .lucide {
+  width: 13px;
+  height: 13px;
+}
+
+.tree-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1.5px solid var(--bx-accent);
+  border-radius: 8px;
+  outline: 0;
+  background: var(--bx-surface);
+  font-size: 13.5px;
+}
+
+.tree-row--drop,
+.tree-row--drop:hover {
+  outline: 1.5px dashed var(--bx-accent);
+  outline-offset: -1.5px;
+  background: var(--bx-accent-soft);
+}
+
+.tree-drop-root {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  margin: 6px 0 0 8px;
+  padding: 0 14px;
+  border: 1.5px dashed var(--bx-accent);
+  border-radius: 8px;
+  color: var(--bx-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tree-drop-root--active {
+  background: var(--bx-accent-soft);
+}
+

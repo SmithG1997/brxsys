@@ -1,180 +1,364 @@
-import { Banner, Button, EmptyState, PageHeader, Pill, useToast } from '@brxsys/ui-kit'
-import { Activity, LockKeyhole } from '@brxsys/ui-kit/icons'
+import { Banner, Button, EmptyState, IconButton, Modal, Pill, useToast } from '@brxsys/ui-kit'
+import { Activity, FolderPlus, LockKeyhole, Plus, Settings, SquareKanban, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { api, watchBoard, type BoardEvent, type Card, type Snapshot } from './api'
 import { ActivityPanel } from './ActivityPanel'
+import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type TaskType, type Tree } from './api'
+import { BoardSettings } from './BoardSettings'
 import { BoardView } from './BoardView'
-import { CardDialog } from './CardDialog'
 import { session } from './session'
+import { Sidebar, type Item } from './Sidebar'
+import { TaskDialog } from './TaskDialog'
+import { TypesDialog } from './TypesDialog'
+
+/** Where the page is: `#/board/<id>` or `#/board/<id>/task/<id>`. The shell keeps it in its URL. */
+type Route = { board: number | null; task: number | null }
+
+const parseRoute = (): Route => {
+  const match = /^#\/board\/(\d+)(?:\/task\/(\d+))?/.exec(window.location.hash)
+  return { board: match ? Number(match[1]) : null, task: match?.[2] ? Number(match[2]) : null }
+}
+
+function useRoute() {
+  const [route, setRoute] = useState(parseRoute)
+  useEffect(() => {
+    const onChange = () => setRoute(parseRoute())
+    window.addEventListener('hashchange', onChange)
+    return () => window.removeEventListener('hashchange', onChange)
+  }, [])
+  /** Goes to a board or task; `replace` doesn't add a history entry. */
+  const navigate = useCallback((next: Route, replace = false) => {
+    const hash = next.board === null ? '' : `#/board/${next.board}${next.task === null ? '' : `/task/${next.task}`}`
+    if (hash !== window.location.hash) {
+      const url = hash || window.location.pathname + window.location.search
+      if (replace) history.replaceState(null, '', url)
+      else history.pushState(null, '', url)
+      setRoute(next)
+    }
+  }, [])
+  return [route, navigate] as const
+}
+
+const COLLAPSED_KEY = 'kanban.collapsed'
 
 export default function App() {
   const sessionState = useSyncExternalStore(session.subscribe, session.getState)
+  const me = sessionState.status === 'ready' ? sessionState.grant.user.username : null
   const toast = useToast()
-  const [board, setBoard] = useState<Snapshot | null>(null)
+  const [route, navigate] = useRoute()
+  const [tree, setTree] = useState<Tree | null>(null)
+  const [types, setTypes] = useState<TaskType[]>([])
+  const [view, setView] = useState<View | null>(null)
   const [events, setEvents] = useState<BoardEvent[]>([])
   const [error, setError] = useState<string | null>(null)
   const [live, setLive] = useState(false)
   const [showActivity, setShowActivity] = useState(false)
-  const [openCard, setOpenCard] = useState<number | null>(null)
-
-  // Loads are numbered so a slow, older answer can't overwrite a newer one.
-  const loads = useRef(0)
-  const reload = useCallback(async () => {
-    const load = ++loads.current
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [typesOpen, setTypesOpen] = useState(false)
+  const [adding, setAdding] = useState<number | null>(null)
+  const [taskVersion, setTaskVersion] = useState(0)
+  const [deleting, setDeleting] = useState<{ id: number; name: string } | null>(null)
+  const [collapsed, setCollapsed] = useState<Set<number>>(() => {
     try {
-      const [snapshot, recent] = await Promise.all([api.board(), api.events()])
-      if (load !== loads.current) return
-      setBoard(snapshot)
-      setEvents(recent)
+      return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]') as number[])
+    } catch {
+      return new Set()
+    }
+  })
+
+  const fail = useCallback(
+    (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
+    [toast],
+  )
+
+  const loadTree = useCallback(async () => {
+    try {
+      const [loaded, loadedTypes] = await Promise.all([api.tree(), api.types()])
+      setTree(loaded)
+      setTypes(loadedTypes)
       setError(null)
     } catch (err) {
-      if (load === loads.current) setError(err instanceof Error ? err.message : String(err))
+      setError(err instanceof Error ? err.message : String(err))
     }
   }, [])
 
-  // Every change anyone makes comes back as an event; the board is reloaded then, so all open
-  // pages show the same thing.
+  // Loads are numbered so a slow, older answer can't overwrite a newer one.
+  const loads = useRef(0)
+  const boardRef = useRef(route.board)
+  boardRef.current = route.board
+  const loadBoard = useCallback(async () => {
+    const board = boardRef.current
+    const load = ++loads.current
+    if (board === null) {
+      setView(null)
+      return
+    }
+    try {
+      const [loaded, recent] = await Promise.all([api.board(board), api.events(board)])
+      if (load !== loads.current) return
+      setView(loaded)
+      setEvents(recent)
+      setError(null)
+    } catch (err) {
+      if (load !== loads.current) return
+      setView(null)
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadBoard()
+    setAdding(null)
+  }, [route.board, loadBoard])
+
+  // The first board, when none is chosen.
+  useEffect(() => {
+    if (route.board === null && tree?.boards.length) navigate({ board: tree.boards[0].id, task: null }, true)
+  }, [route.board, tree, navigate])
+
+  // Everyone's changes come back as events: reload what they touch.
   const anonymous = sessionState.status === 'anonymous'
   useEffect(() => {
     if (anonymous) return
     const abort = new AbortController()
-    void watchBoard(() => void reload(), setLive, abort.signal)
+    void watch(
+      (message) => {
+        if (message.type !== 'event') {
+          void loadTree()
+          void loadBoard()
+          setTaskVersion((v) => v + 1)
+          return
+        }
+        const { kind, board_id } = message.event
+        if (/^(folder|board|type)\./.test(kind)) void loadTree()
+        if (board_id !== null && board_id === boardRef.current) void loadBoard()
+        if (/^(task|comment|attachment|column|type)\./.test(kind)) setTaskVersion((v) => v + 1)
+      },
+      setLive,
+      abort.signal,
+    )
     return () => abort.abort()
-  }, [anonymous, reload])
+  }, [anonymous, loadTree, loadBoard])
 
-  const fail = (err: unknown) => {
-    toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) })
-    void reload()
+  const run = async (change: () => Promise<unknown>) => {
+    try {
+      await change()
+      return true
+    } catch (err) {
+      fail(err)
+      return false
+    }
   }
 
-  /** Moves the card on the page right away, then on the server. */
-  const move = (card: Card, columnId: number, index: number) => {
-    setBoard((current) => current && moveLocally(current, card.id, columnId, index))
-    api.moveCard(card.id, columnId, index).catch(fail)
+  /** Moves the task on the page right away, then on the server. */
+  const move = (task: TaskCard, columnId: number, index: number) => {
+    setView((current) => current && { ...current, tasks: moveLocally(current.tasks, task.id, columnId, index) })
+    api.moveTask(task.id, columnId, index).catch((err) => {
+      fail(err)
+      void loadBoard()
+    })
   }
 
   if (anonymous) {
     return (
-      <main className="page">
+      <main className="page-message">
         <EmptyState
           icon={<LockKeyhole />}
-          title="Open the board in brxsys"
-          description="The board needs to know who you are, which the system tells it when it's opened as one of its pages."
+          title="Open the boards in brxsys"
+          description="The boards need to know who you are, which the system tells them when they're opened as one of its pages."
         />
       </main>
     )
   }
 
-  const card = board?.cards.find((card) => card.id === openCard) ?? null
+  const board = view?.board.id === route.board ? view : null
+  const toggle = (folder: number) =>
+    setCollapsed((current) => {
+      const next = new Set(current)
+      if (!next.delete(folder)) next.add(folder)
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]))
+      return next
+    })
 
   return (
-    <main className="page">
-      <PageHeader
-        title="Pipeline"
-        description={
-          board ? (
-            <>
-              <strong>{board.cards.length} {board.cards.length === 1 ? 'card' : 'cards'}.</strong> Drag them
-              between stages; everyone sees changes as they happen.
-            </>
-          ) : (
-            'Loading the board…'
+    <div className="app">
+      <Sidebar
+        folders={tree?.folders ?? []}
+        boards={tree?.boards ?? []}
+        selected={route.board}
+        collapsed={collapsed}
+        onToggle={toggle}
+        onSelect={(id) => navigate({ board: id, task: null })}
+        onCreateFolder={(name, parent) => void run(() => api.createFolder(name, parent)).then(() => loadTree())}
+        onCreateBoard={async (name, folder) => {
+          try {
+            const created = await api.createBoard(name, folder)
+            await loadTree()
+            navigate({ board: created.id, task: null })
+          } catch (err) {
+            fail(err)
+          }
+        }}
+        onRename={(item: Item, name) =>
+          void run(() => (item.kind === 'folder' ? api.updateFolder(item.id, { name }) : api.updateBoard(item.id, { name }))).then(() =>
+            loadTree(),
           )
         }
+        onDelete={(item) => {
+          if (item.kind === 'folder') void run(() => api.deleteFolder(item.id)).then(() => loadTree())
+          else setDeleting({ id: item.id, name: tree?.boards.find((b) => b.id === item.id)?.name ?? 'the board' })
+        }}
+        onMove={(item, folder) =>
+          void run(() =>
+            item.kind === 'folder' ? api.updateFolder(item.id, { parent_id: folder }) : api.updateBoard(item.id, { folder_id: folder }),
+          ).then(() => loadTree())
+        }
+        onTypes={() => setTypesOpen(true)}
+      />
+
+      <main className="main">
+        {error && (
+          <Banner
+            title="Something went wrong"
+            actions={
+              <Button size="sm" onClick={() => void Promise.all([loadTree(), loadBoard()])}>
+                Retry
+              </Button>
+            }
+          >
+            {error}
+          </Banner>
+        )}
+        {board ? (
+          <>
+            <header className="board-header">
+              <span className={`board-tile board-tile--large bx-tone-${board.board.color}`}>
+                <SquareKanban aria-hidden />
+              </span>
+              <div className="board-heading">
+                <h1>{board.board.name}</h1>
+                {board.board.description && <p>{board.board.description}</p>}
+              </div>
+              <div className="board-actions">
+                <Pill tone={live ? 'green' : 'neutral'} dot title={live ? 'Changes show up live' : 'Reconnecting'}>
+                  {live ? 'Live' : 'Offline'}
+                </Pill>
+                <Button
+                  variant={showActivity ? 'soft' : 'default'}
+                  icon={<Activity />}
+                  aria-pressed={showActivity}
+                  onClick={() => setShowActivity((shown) => !shown)}
+                >
+                  Activity
+                </Button>
+                <IconButton label="Board settings" icon={<Settings />} onClick={() => setSettingsOpen(true)} />
+                <Button variant="primary" icon={<Plus />} onClick={() => setAdding(board.columns[0]?.id ?? null)}>
+                  New task
+                </Button>
+              </div>
+            </header>
+            <div className="workspace">
+              <BoardView
+                columns={board.columns}
+                tasks={board.tasks}
+                types={types}
+                onMove={move}
+                onOpen={(task) => navigate({ board: board.board.id, task: task.id })}
+                onCreate={(columnId, title) =>
+                  run(() => api.createTask({ board_id: board.board.id, column_id: columnId, title })).then(() => loadBoard())
+                }
+                adding={adding}
+                setAdding={setAdding}
+              />
+              {showActivity && <ActivityPanel events={events} />}
+            </div>
+            <BoardSettings
+              open={settingsOpen}
+              board={board.board}
+              columns={board.columns}
+              folders={tree?.folders ?? []}
+              onClose={() => setSettingsOpen(false)}
+              onChanged={() => void Promise.all([loadTree(), loadBoard()])}
+              onDeleted={() => {
+                setSettingsOpen(false)
+                navigate({ board: null, task: null })
+                void loadTree()
+              }}
+            />
+          </>
+        ) : (
+          tree &&
+          !tree.boards.length && (
+            <EmptyState
+              className="page-message"
+              icon={<FolderPlus />}
+              title="No boards yet"
+              description="Make a folder for each project in the sidebar, then add boards to it: each board has its own columns."
+            />
+          )
+        )}
+      </main>
+
+      <TaskDialog
+        taskId={route.task}
+        types={types}
+        me={me}
+        version={taskVersion}
+        onClose={() => navigate({ board: route.board, task: null })}
+        onOpen={(task) => navigate({ board: route.board, task })}
+      />
+      <TypesDialog open={typesOpen} types={types} onClose={() => setTypesOpen(false)} onChanged={() => void Promise.all([loadTree(), loadBoard()])} />
+      <Modal
+        open={deleting !== null}
+        onClose={() => setDeleting(null)}
+        icon={<Trash2 />}
+        tone="rose"
+        title={`Delete “${deleting?.name}”?`}
+        description="Its columns, tasks, comments and files are deleted too. Subtasks on other boards stay."
         actions={
           <>
-            <Pill tone={live ? 'green' : 'neutral'} dot title={live ? 'Changes show up live' : 'Reconnecting'}>
-              {live ? 'Live' : 'Offline'}
-            </Pill>
+            <Button variant="ghost" onClick={() => setDeleting(null)}>
+              Keep it
+            </Button>
             <Button
-              variant={showActivity ? 'soft' : 'default'}
-              icon={<Activity />}
-              aria-pressed={showActivity}
-              onClick={() => setShowActivity((shown) => !shown)}
+              variant="danger"
+              onClick={() => {
+                const target = deleting
+                setDeleting(null)
+                if (!target) return
+                void run(() => api.deleteBoard(target.id)).then((ok) => {
+                  if (!ok) return
+                  if (route.board === target.id) navigate({ board: null, task: null })
+                  void loadTree()
+                })
+              }}
             >
-              Activity
+              Delete board
             </Button>
           </>
         }
       />
-      {error && (
-        <Banner
-          title="Couldn't load the board"
-          actions={
-            <Button size="sm" onClick={() => void reload()}>
-              Retry
-            </Button>
-          }
-        >
-          {error}
-        </Banner>
-      )}
-      <div className="workspace">
-        {board && (
-          <BoardView
-            board={board}
-            onMove={move}
-            onOpen={(card) => setOpenCard(card.id)}
-            onCreate={(columnId, title) => api.createCard(columnId, title).then(() => reload(), fail)}
-          />
-        )}
-        {showActivity && board && <ActivityPanel events={events} columns={board.columns} />}
-      </div>
-      {board && (
-        <CardDialog
-          card={card}
-          columns={board.columns}
-          onClose={() => setOpenCard(null)}
-          onSave={async (changes) => {
-            if (!card) return
-            try {
-              await api.updateCard(card.id, changes)
-              setOpenCard(null)
-            } catch (err) {
-              fail(err)
-            }
-          }}
-          onMove={(columnId) => card && move(card, columnId, Number.MAX_SAFE_INTEGER)}
-          onDelete={async () => {
-            if (!card) return
-            try {
-              await api.deleteCard(card.id)
-              setOpenCard(null)
-              toast({ tone: 'green', message: `Deleted “${card.title}”` })
-            } catch (err) {
-              fail(err)
-            }
-          }}
-        />
-      )}
-    </main>
+    </div>
   )
 }
 
-/** The board with a card moved to `index` in a column, as the server will have it. */
-function moveLocally(board: Snapshot, cardId: number, columnId: number, index: number): Snapshot {
-  const card = board.cards.find((card) => card.id === cardId)
-  if (!card) return board
-  const target = board.cards
-    .filter((other) => other.column_id === columnId && other.id !== cardId)
-    .sort((a, b) => a.position - b.position)
-  target.splice(Math.min(index, target.length), 0, { ...card, column_id: columnId })
-  const positions = new Map(target.map((card, position) => [card.id, position]))
-  if (card.column_id !== columnId) {
-    // Close the gap it left.
-    board.cards
-      .filter((other) => other.column_id === card.column_id && other.id !== cardId)
+/** The tasks with one moved to `index` in a column, as the server will have them. */
+function moveLocally(tasks: TaskCard[], taskId: number, columnId: number, index: number): TaskCard[] {
+  const task = tasks.find((t) => t.id === taskId)
+  if (!task) return tasks
+  const target = tasks.filter((t) => t.column_id === columnId && t.id !== taskId).sort((a, b) => a.position - b.position)
+  target.splice(Math.min(index, target.length), 0, { ...task, column_id: columnId })
+  const positions = new Map(target.map((t, position) => [t.id, position]))
+  if (task.column_id !== columnId) {
+    tasks
+      .filter((t) => t.column_id === task.column_id && t.id !== taskId)
       .sort((a, b) => a.position - b.position)
-      .forEach((card, position) => positions.set(card.id, position))
+      .forEach((t, position) => positions.set(t.id, position))
   }
-  return {
-    ...board,
-    cards: board.cards.map((other) =>
-      other.id === cardId
-        ? { ...other, column_id: columnId, position: positions.get(cardId)! }
-        : positions.has(other.id)
-          ? { ...other, position: positions.get(other.id)! }
-          : other,
-    ),
-  }
+  return tasks.map((t) =>
+    t.id === taskId
+      ? { ...t, column_id: columnId, position: positions.get(taskId)! }
+      : positions.has(t.id)
+        ? { ...t, position: positions.get(t.id)! }
+        : t,
+  )
 }

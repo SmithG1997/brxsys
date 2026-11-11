@@ -1,0 +1,186 @@
+//! What happened, for the activity feed, the live updates, and (later) automations.
+//!
+//! Every change goes through a [`Change`]: its writes and its events are one transaction, and the
+//! events are broadcast only once it's committed, so watchers never see a change that didn't
+//! happen.
+
+use std::{convert::Infallible, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    response::sse::{self, KeepAlive, Sse},
+    routing::get,
+};
+use futures_util::{Stream, stream};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+use crate::{AppState, error::ApiError, user::User};
+
+#[derive(Serialize, Debug, Clone)]
+pub struct Event {
+    pub id: i64,
+    pub board_id: Option<i64>,
+    pub task_id: Option<i64>,
+    pub kind: String,
+    pub summary: String,
+    pub data: Value,
+    pub actor: String,
+    pub at: String,
+}
+
+#[derive(FromRow)]
+struct EventRow {
+    id: i64,
+    board_id: Option<i64>,
+    task_id: Option<i64>,
+    kind: String,
+    summary: String,
+    data: String,
+    actor: String,
+    at: String,
+}
+
+impl From<EventRow> for Event {
+    fn from(row: EventRow) -> Self {
+        Self {
+            id: row.id,
+            board_id: row.board_id,
+            task_id: row.task_id,
+            kind: row.kind,
+            summary: row.summary,
+            data: serde_json::from_str(&row.data).unwrap_or(Value::Null),
+            actor: row.actor,
+            at: row.at,
+        }
+    }
+}
+
+/// The channel events go out on once committed.
+#[derive(Clone)]
+pub struct Events(broadcast::Sender<Event>);
+
+impl Events {
+    pub fn new() -> Self {
+        Self(broadcast::channel(512).0)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.0.subscribe()
+    }
+
+    fn publish(&self, events: Vec<Event>) {
+        for event in events {
+            tracing::debug!(id = event.id, kind = event.kind, "event");
+            // No receivers is fine: nobody's watching.
+            let _ = self.0.send(event);
+        }
+    }
+}
+
+/// An event to record: what it's about, and what happened.
+pub struct NewEvent<'a> {
+    pub board_id: Option<i64>,
+    pub task_id: Option<i64>,
+    pub kind: &'a str,
+    pub summary: String,
+    pub data: Value,
+}
+
+/// A change by a user: a transaction, and the events it records.
+pub struct Change {
+    tx: Transaction<'static, Sqlite>,
+    events: Vec<Event>,
+    pub actor: String,
+}
+
+impl Change {
+    pub async fn begin(state: &AppState, user: &User) -> Result<Self, ApiError> {
+        Ok(Self {
+            tx: state.db.begin().await?,
+            events: Vec::new(),
+            actor: user.name.clone(),
+        })
+    }
+
+    pub fn conn(&mut self) -> &mut SqliteConnection {
+        &mut self.tx
+    }
+
+    pub async fn record(&mut self, event: NewEvent<'_>) -> Result<(), ApiError> {
+        let row: EventRow = sqlx::query_as(
+            "INSERT INTO events (board_id, task_id, kind, summary, data, actor)
+             VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
+        )
+        .bind(event.board_id)
+        .bind(event.task_id)
+        .bind(event.kind)
+        .bind(&event.summary)
+        .bind(event.data.to_string())
+        .bind(&self.actor)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        self.events.push(row.into());
+        Ok(())
+    }
+
+    pub async fn commit(self, state: &AppState) -> Result<(), ApiError> {
+        self.tx.commit().await?;
+        state.events.publish(self.events);
+        Ok(())
+    }
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/events", get(list))
+        .route("/events/stream", get(stream_events))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    board_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+/// The latest events, newest first; a board's, or all of them.
+async fn list(
+    _: User,
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Vec<Event>>, ApiError> {
+    let rows: Vec<EventRow> = sqlx::query_as(
+        "SELECT * FROM events WHERE ?1 IS NULL OR board_id = ?1 ORDER BY id DESC LIMIT ?2",
+    )
+    .bind(query.board_id)
+    .bind(query.limit.unwrap_or(50).clamp(1, 500))
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows.into_iter().map(Event::from).collect()))
+}
+
+/// Every event as it happens, as server-sent events: `event` with the event as JSON, and
+/// `resync` when this watcher fell behind and missed some (reload then). Each connection starts
+/// with `ready`, so a page loads after it and misses nothing in between.
+async fn stream_events(
+    _: User,
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
+    let events = stream::unfold(state.events.subscribe(), |mut events| async move {
+        let message = match events.recv().await {
+            Ok(event) => sse::Event::default()
+                .event("event")
+                .json_data(&event)
+                .unwrap_or_else(|_| sse::Event::default().event("resync").data("")),
+            Err(RecvError::Lagged(_)) => sse::Event::default().event("resync").data(""),
+            Err(RecvError::Closed) => return None,
+        };
+        Some((Ok(message), events))
+    });
+    let ready = stream::once(async { Ok(sse::Event::default().event("ready").data("")) });
+    Sse::new(stream::StreamExt::chain(ready, events))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+}
