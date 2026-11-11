@@ -677,67 +677,6 @@ async fn remove_dependency(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Where a task is and what it's tied to, as lines of Markdown, for the agent.
-pub async fn describe(conn: &mut SqliteConnection, task: &Task) -> Result<String, ApiError> {
-    let this = reference(conn, task.id).await?;
-    let mut text = format!(
-        "{} in {} on the board “{}”{}.\n",
-        this.type_name,
-        this.column_name,
-        this.board_name,
-        if this.done { " (done)" } else { "" }
-    );
-    let line = |task: &TaskRef| {
-        format!(
-            "- #{} {} ({}, {}{})\n",
-            task.id,
-            task.title,
-            task.type_name,
-            task.column_name,
-            if task.done { ", done" } else { "" }
-        )
-    };
-    if let Some(parent) = task.parent_id {
-        text += &format!("Subtask of:\n{}", line(&reference(conn, parent).await?));
-    }
-    let lists: [(&str, Vec<TaskRef>); 3] = [
-        (
-            "Subtasks",
-            sqlx::query_as(refs!("WHERE t.parent_id = ? ORDER BY c.done, t.id"))
-                .bind(task.id)
-                .fetch_all(&mut *conn)
-                .await?,
-        ),
-        (
-            "Waits on",
-            sqlx::query_as(refs!(
-                "JOIN task_dependencies d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id"
-            ))
-            .bind(task.id)
-            .fetch_all(&mut *conn)
-            .await?,
-        ),
-        (
-            "Blocks",
-            sqlx::query_as(refs!(
-                "JOIN task_dependencies d ON d.task_id = t.id WHERE d.depends_on = ? ORDER BY t.id"
-            ))
-            .bind(task.id)
-            .fetch_all(&mut *conn)
-            .await?,
-        ),
-    ];
-    for (title, tasks) in lists {
-        if !tasks.is_empty() {
-            text += &format!("{title}:\n");
-            for task in &tasks {
-                text += &line(task);
-            }
-        }
-    }
-    Ok(text)
-}
-
 pub async fn find(conn: &mut SqliteConnection, id: i64) -> Result<Task, ApiError> {
     sqlx::query_as("SELECT * FROM tasks WHERE id = ?")
         .bind(id)

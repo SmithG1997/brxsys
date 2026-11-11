@@ -1,8 +1,9 @@
 //! Running the pipelines (see `pipelines.rs`). A task entering a column with a pipeline starts a
 //! run, which keeps a copy of the pipeline and follows it: each agent step it reaches is a step of
 //! the run, done by a session in the agent package (see `agent.rs`), started for the user whose
-//! move set the run off, in their `.automations` folder. The agent reports how a step went with
-//! the kanban's `finish` tool (see `ai_tools.rs`), and the run goes on along that output.
+//! move set the run off, in their `.automations` folder. The session is told to follow the
+//! kanban's `automation-step` skill (see `skills.rs`), and reports how the step went over HTTP with
+//! the step's token (`POST /api/steps/{id}/finish`); the run goes on along that output.
 //!
 //! Runs and steps are kept however they end, a step that ran again in a loop as a step of its
 //! own; only the sessions go, when their task is closed (moved to a done column) or deleted.
@@ -52,7 +53,7 @@ use crate::{
     error::ApiError,
     events::{Change, Event, NewEvent},
     pipelines::{self, Node, Pipeline},
-    settings, tasks,
+    settings, skills, tasks,
     user::User,
 };
 
@@ -73,7 +74,7 @@ macro_rules! active {
 
 pub struct Automations {
     pub agent: Agent,
-    /// The kanban's package name, as the agent's tools are named after it.
+    /// The kanban's package name, as the agent knows its skills by it.
     package: String,
     lock: Mutex<()>,
 }
@@ -98,6 +99,34 @@ struct Step {
     name: String,
     status: String,
     session_id: Option<i64>,
+}
+
+/// A step being reported, with what the report is checked against.
+#[derive(FromRow)]
+struct Reporting {
+    #[sqlx(flatten)]
+    step: Step,
+    token: Option<String>,
+    run_status: String,
+}
+
+/// A step's token: 128 random bits, as hex.
+fn new_token() -> Result<String, ApiError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Compares tokens in a time that doesn't depend on where they differ. An empty one (a step that
+/// never started) matches nothing.
+fn same(given: &[u8], expected: &[u8]) -> bool {
+    !expected.is_empty()
+        && given.len() == expected.len()
+        && given
+            .iter()
+            .zip(expected)
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }
 
 /// Where a run's joins are.
@@ -151,7 +180,7 @@ pub struct StepView {
 impl Run {
     fn user(&self) -> User {
         User {
-            id: self.user_id,
+            id: Some(self.user_id),
             name: self.username.clone(),
         }
     }
@@ -295,12 +324,24 @@ impl Automations {
         if !pipeline.edges.iter().any(|edge| edge.from == start.id) {
             return Ok(());
         }
-        let Some(user_id) = event.actor_id else {
+        // A package's move (e.g. an agent's, over HTTP) goes on as the user of the task's latest
+        // run, whose automation it most likely is.
+        let user =
+            match event.actor_id {
+                Some(id) => Some((id, event.actor.clone())),
+                None => sqlx::query_as(
+                    "SELECT user_id, username FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                )
+                .bind(task_id)
+                .fetch_optional(&state.db)
+                .await?,
+            };
+        let Some((user_id, username)) = user else {
             return Ok(());
         };
         let user = User {
-            id: user_id,
-            name: event.actor.clone(),
+            id: Some(user_id),
+            name: username,
         };
 
         let mut change = Change::begin(state, &user).await?;
@@ -313,7 +354,7 @@ impl Automations {
         .bind(column.board_id)
         .bind(column_id)
         .bind(&column.name)
-        .bind(user.id)
+        .bind(user_id)
         .bind(&user.name)
         .bind(serde_json::to_string(&pipeline).map_err(ApiError::internal)?)
         .fetch_one(change.conn())
@@ -552,7 +593,8 @@ impl Automations {
 
     async fn start_step(&self, state: &AppState, run: &Run, step: &Step) -> Result<(), ApiError> {
         let node = run.node(step.node_id)?;
-        let (title, text) = self.brief(state, run, step, &node).await?;
+        let token = new_token()?;
+        let (title, text) = self.brief(state, run, step, &node, &token).await?;
         let model = node.config["model"].as_str().unwrap_or_default();
         let approvals = match node.config["approvals"].as_str() {
             Some("ask") => "normal",
@@ -568,7 +610,7 @@ impl Automations {
             Err(err) => ("failed", format!("couldn't start: {err}"), None),
         };
         sqlx::query(
-            "UPDATE run_steps SET status = ?, summary = ?, agent = ?, session_id = ?,
+            "UPDATE run_steps SET status = ?, summary = ?, agent = ?, session_id = ?, token = ?,
                  started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                  ended_at = CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
              WHERE id = ?",
@@ -577,6 +619,7 @@ impl Automations {
         .bind(&summary)
         .bind(&self.agent.package)
         .bind(session)
+        .bind(&token)
         .bind(session.is_none())
         .bind(step.id)
         .execute(change.conn())
@@ -596,13 +639,15 @@ impl Automations {
         Ok(())
     }
 
-    /// The session's title, and its first message: the step's prompt, then where it stands.
+    /// The session's title, and its first message: the step's prompt, then where it stands,
+    /// with the skill that says how to read the task and report.
     async fn brief(
         &self,
         state: &AppState,
         run: &Run,
         step: &Step,
         node: &Node,
+        token: &str,
     ) -> Result<(String, String), ApiError> {
         let mut conn = state.db.acquire().await?;
         let task = tasks::find(&mut conn, run.task_id).await?;
@@ -620,7 +665,6 @@ impl Automations {
             .chars()
             .take(MAX_TITLE)
             .collect();
-        let tool = |name: &str| format!("`{}_{name}`", self.package);
         let mut text = String::new();
         let prompt = node.config["prompt"].as_str().unwrap_or_default().trim();
         if !prompt.is_empty() {
@@ -629,92 +673,84 @@ impl Automations {
         }
         text += &format!(
             "You're the step “{}” of an automation on the kanban, for task #{} “{}”, in {} on \
-             the board “{}”.\n\n- Read the task with {}.\n- This is run {} of the automation: {} \
-             shows its steps so far, their sessions and what they reported, e.g. to see whether \
-             it goes round in a loop.\n",
+             the board “{}”. Read the skill `{}/{}` first: it says how to read the task and \
+             the run, and how to report.\n\n- Kanban package: `{}`\n- Task: {}\n- Run: \
+             {}\n- Step: {}\n- Step token: `{token}`\n",
             step.name,
             task.id,
             task.title,
             column.name,
             board.name,
-            tool("task"),
+            self.package,
+            skills::STEP_SKILL,
+            self.package,
+            task.id,
             run.id,
-            tool("run"),
+            step.id,
         );
         if !earlier.is_empty() {
             let list: Vec<String> = earlier
                 .iter()
                 .map(|(id, name, status)| format!("{id} (“{name}”, {status})"))
                 .collect();
-            text += &format!(
-                "- Sessions of the earlier steps of this run: {}. Read one with `sessions_read`.\n",
-                list.join(", ")
-            );
+            text += &format!("- Earlier steps' sessions: {}\n", list.join(", "));
         }
-        text += &format!(
-            "\nWhen you're done, report how it went with {}: success or failure, and a short \
-             summary. If you need the user's answer first, ask and stop; report once they've \
-             answered.",
-            tool("finish")
-        );
         Ok((title, text))
     }
 
-    /// The agent reports how the step of a session went; the run goes on along that output.
+    /// The agent reports how a step went, with its token; the run goes on along that output.
     pub async fn finish(
         &self,
         state: &AppState,
-        session: i64,
-        caller: &crate::ai_tools::Caller,
+        step_id: i64,
+        token: &str,
         success: bool,
         summary: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, ApiError> {
         let _lock = self.lock.lock().await;
         let result = self
-            .finish_step(state, session, caller, success, summary)
+            .finish_step(state, step_id, token, success, summary)
             .await;
         if let Err(err) = self.schedule(state).await {
             tracing::error!(?err, "automations couldn't start the queued steps");
         }
-        result.map_err(|err| match err {
-            ApiError::BadRequest(message) | ApiError::Conflict(message) => message,
-            err => {
-                tracing::error!(?err, "couldn't finish a step");
-                "the kanban couldn't take it; try again".into()
-            }
-        })
+        result
     }
 
     async fn finish_step(
         &self,
         state: &AppState,
-        session: i64,
-        caller: &crate::ai_tools::Caller,
+        step_id: i64,
+        token: &str,
         success: bool,
         summary: &str,
     ) -> Result<String, ApiError> {
-        let step: Option<Step> = sqlx::query_as(
-            "SELECT s.id, s.run_id, s.node_id, s.name, s.status, s.session_id
-             FROM run_steps s JOIN runs r ON r.id = s.run_id
-             WHERE s.session_id = ? AND s.agent = ? AND s.status IN ('running', 'waiting')
-                 AND r.status = 'running'
-             ORDER BY s.id DESC LIMIT 1",
+        let row: Option<Reporting> = sqlx::query_as(
+            "SELECT s.id, s.run_id, s.node_id, s.name, s.status, s.session_id, s.token,
+                 r.status AS run_status
+             FROM run_steps s JOIN runs r ON r.id = s.run_id WHERE s.id = ?",
         )
-        .bind(session)
-        .bind(&self.agent.package)
+        .bind(step_id)
         .fetch_optional(&state.db)
         .await?;
-        let Some(step) = step else {
-            return Err(ApiError::Conflict(
-                "this session isn't a step of an automation that's going on, so there's nothing \
-                 to report"
-                    .into(),
+        let Reporting {
+            step,
+            token: expected,
+            run_status,
+        } = row.ok_or(ApiError::NotFound)?;
+        if !same(token.as_bytes(), expected.unwrap_or_default().as_bytes()) {
+            return Err(ApiError::Forbidden(
+                "that isn't the step's token: it's in the session's first message".into(),
             ));
-        };
-        let run = load_run(&state.db, step.run_id).await?;
-        if !caller.may_act_for(&self.agent.package, run.user_id) {
-            return Err(ApiError::Conflict("this session isn't the caller's".into()));
         }
+        if run_status != "running" || !matches!(step.status.as_str(), "running" | "waiting") {
+            return Err(ApiError::Conflict(format!(
+                "step {} isn't going on (it's {}, its run {run_status}), so there's nothing to \
+                 report",
+                step.id, step.status
+            )));
+        }
+        let run = load_run(&state.db, step.run_id).await?;
         let status = if success { "succeeded" } else { "failed" };
         let summary: String = summary.trim().chars().take(MAX_SUMMARY).collect();
         let mut change = Change::begin(state, &run.user()).await?;
@@ -1037,7 +1073,9 @@ fn reachable_without(pipeline: &Pipeline, except: i64) -> HashSet<i64> {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tasks/{id}/runs", get(of_task))
+        .route("/runs/{id}", get(one))
         .route("/runs/{id}/stop", post(stop))
+        .route("/steps/{id}/finish", post(finish))
         .route("/tasks/{id}/flag", delete(clear_flag))
 }
 
@@ -1092,6 +1130,51 @@ async fn of_task(
 ) -> Result<Json<Vec<RunView>>, ApiError> {
     let mut conn = state.db.acquire().await?;
     Ok(Json(runs_of_task(&mut conn, id).await?))
+}
+
+async fn one(
+    _: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<RunView>, ApiError> {
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(run_view(&mut conn, id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Success,
+    Failure,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    token: String,
+    outcome: Outcome,
+    #[serde(default)]
+    summary: String,
+}
+
+#[derive(Serialize)]
+struct Reported {
+    message: String,
+}
+
+/// An agent session reports how its step went. The step's token, which only its session was
+/// told, is what lets it: the caller is the package the call came from (a VM's, the sandbox).
+async fn finish(
+    _: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(report): Json<Report>,
+) -> Result<Json<Reported>, ApiError> {
+    let success = matches!(report.outcome, Outcome::Success);
+    let message = state
+        .automations
+        .finish(&state, id, &report.token, success, &report.summary)
+        .await?;
+    Ok(Json(Reported { message }))
 }
 
 async fn stop(

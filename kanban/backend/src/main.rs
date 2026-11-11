@@ -1,5 +1,4 @@
 mod agent;
-mod ai_tools;
 mod api;
 mod attachments;
 mod automations;
@@ -12,6 +11,7 @@ mod folders;
 mod patch;
 mod pipelines;
 mod settings;
+mod skills;
 mod system;
 mod tasks;
 mod types;
@@ -37,10 +37,10 @@ pub struct AppState {
 }
 
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
-    // The agent's tools are at the app's root, beside `/api` (see `brxsys-tool-api`).
+    // The agent's skills are at the app's root, beside `/api` (see `brxsys-tool-api`).
     let router = Router::new()
         .nest("/api", api::router(state.clone()))
-        .merge(ai_tools::router().with_state(state));
+        .merge(skills::router().with_state(state));
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {

@@ -1,6 +1,7 @@
 //! The agent package, which runs the automations' steps as sessions of the user's (see its
 //! `automations.rs`). It's called through the system's proxy with the kanban's token; AGENT_PACKAGE
-//! names it (`agent` unless set, e.g. `dev_agent` in dev).
+//! names it (`agent` unless set, e.g. `dev_agent` in dev). In dev, AGENT_SYSTEM_URL and
+//! AGENT_SYSTEM_TOKEN call it on another system than the one in BRXSYS_URL.
 
 use std::{env, time::Duration};
 
@@ -43,8 +44,11 @@ impl Agent {
                 .filter(|value: &String| !value.is_empty())
         };
         let package = var("AGENT_PACKAGE").unwrap_or_else(|| "agent".into());
-        let target = var("BRXSYS_URL")
-            .zip(var("BRXSYS_TOKEN"))
+        // In dev, AGENT_SYSTEM_URL and AGENT_SYSTEM_TOKEN can name another system whose agent
+        // runs the steps, e.g. the remote one the kanban is tunnelled into.
+        let system = var("AGENT_SYSTEM_URL").zip(var("AGENT_SYSTEM_TOKEN"));
+        let target = system
+            .or_else(|| var("BRXSYS_URL").zip(var("BRXSYS_TOKEN")))
             .map(|(url, token)| {
                 let url = format!("{}/pkg/{package}", url.trim_end_matches('/'));
                 (url, Some(token))

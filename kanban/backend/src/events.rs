@@ -95,12 +95,12 @@ pub struct NewEvent<'a> {
     pub data: Value,
 }
 
-/// A change by a user: a transaction, and the events it records.
+/// A change by a user (or a package): a transaction, and the events it records.
 pub struct Change {
     tx: Transaction<'static, Sqlite>,
     events: Vec<Event>,
     pub actor: String,
-    actor_id: i64,
+    actor_id: Option<i64>,
 }
 
 impl Change {

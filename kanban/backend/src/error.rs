@@ -9,8 +9,10 @@ use serde::Serialize;
 /// Internal errors are logged and hidden from the client.
 #[derive(Debug)]
 pub enum ApiError {
-    /// The call carries no user: the page was opened outside the system, or by a package's backend.
+    /// The call carries no user and no package: it didn't come through the system's proxy.
     Unauthorized,
+    /// The caller may not do it, e.g. report a step without its token.
+    Forbidden(String),
     NotFound,
     BadRequest(String),
     /// The request is fine, but the state of things doesn't allow it, e.g. deleting a column that
@@ -47,8 +49,9 @@ impl IntoResponse for ApiError {
         let (status, error) = match self {
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
-                "a signed-in user is required".into(),
+                "a signed-in user or a package is required".into(),
             ),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
