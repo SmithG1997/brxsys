@@ -1816,6 +1816,12 @@ body,
   gap: 16px;
 }
 
+/* The page is a column of fixed height that scrolls: its parts keep their size. Shrunk, the tabs
+   (a scroll container, which may shrink to nothing) were cut down to a sliver. */
+.automations > * {
+  flex-shrink: 0;
+}
+
 .automations-head h1 {
   margin: 4px 0 6px;
   font-size: var(--bx-text-h1);
@@ -1878,18 +1884,6 @@ body,
 .pipe-tab-count {
   color: var(--bx-text-2);
   font-size: 12.5px;
-}
-
-.pipe-tab-status {
-  overflow: hidden;
-  color: var(--bx-text-3);
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.pipe-tab-status--paused {
-  color: var(--bx-peach);
 }
 
 /* The node editor */
@@ -2140,38 +2134,6 @@ body,
   font-weight: 700;
 }
 
-.pipe-kind-hint {
-  margin: -6px 0 0;
-  color: var(--bx-text-2);
-  font-size: 12.5px;
-}
-
-.pipe-kinds {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 10px 20px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.pipe-kinds li {
-  display: flex;
-  gap: 10px;
-  font-size: 12.5px;
-}
-
-.pipe-kinds li div {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pipe-kinds li span:not(.flow-node-icon) {
-  color: var(--bx-text-2);
-  line-height: 1.4;
-}
-
 .pipe-agent {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(280px, 1fr);
@@ -2275,28 +2237,6 @@ body,
   align-items: center;
 }
 
-.pipe-outputs {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-size: 12.5px;
-}
-
-.pipe-outputs li {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-left: 10px;
-  border-left: 3px solid currentColor;
-}
-
-.pipe-outputs span {
-  color: var(--bx-text-2);
-}
-
 /* A join: a small circle where links meet. */
 .flow-join {
   position: relative;
@@ -2327,10 +2267,6 @@ body,
   height: 11px;
   border: 2px solid var(--bx-surface);
   background: var(--bx-blue);
-}
-
-.flow-port--neutral {
-  color: var(--bx-text-3);
 }
 
 .pipe-join {

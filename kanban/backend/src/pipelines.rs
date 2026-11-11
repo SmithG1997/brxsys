@@ -82,11 +82,10 @@ pub struct Edge {
     pub to: i64,
 }
 
-/// A column's pipeline. A column that never had one has an empty, enabled pipeline.
+/// A column's pipeline. A column that never had one has an empty pipeline, which does nothing.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub column_id: i64,
-    pub enabled: bool,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     /// When it was last saved; `None` if never.
@@ -115,8 +114,8 @@ pub fn router() -> Router<AppState> {
 
 /// A column's pipeline as it's saved.
 pub async fn of_column(conn: &mut SqliteConnection, column_id: i64) -> Result<Pipeline, ApiError> {
-    let row: Option<(bool, String)> =
-        sqlx::query_as("SELECT enabled, updated_at FROM pipelines WHERE column_id = ?")
+    let updated_at: Option<String> =
+        sqlx::query_scalar("SELECT updated_at FROM pipelines WHERE column_id = ?")
             .bind(column_id)
             .fetch_optional(&mut *conn)
             .await?;
@@ -137,7 +136,6 @@ pub async fn of_column(conn: &mut SqliteConnection, column_id: i64) -> Result<Pi
     .await?;
     Ok(Pipeline {
         column_id,
-        enabled: row.as_ref().is_none_or(|(enabled, _)| *enabled),
         nodes: nodes
             .into_iter()
             .map(|row| Node {
@@ -151,7 +149,7 @@ pub async fn of_column(conn: &mut SqliteConnection, column_id: i64) -> Result<Pi
             })
             .collect(),
         edges,
-        updated_at: row.map(|(_, updated_at)| updated_at),
+        updated_at,
     })
 }
 
@@ -207,16 +205,10 @@ struct EdgeInput {
 
 #[derive(Deserialize)]
 struct PipelineInput {
-    #[serde(default = "enabled_by_default")]
-    enabled: bool,
     #[serde(default)]
     nodes: Vec<NodeInput>,
     #[serde(default)]
     edges: Vec<EdgeInput>,
-}
-
-fn enabled_by_default() -> bool {
-    true
 }
 
 fn bad(message: String) -> ApiError {
@@ -452,14 +444,10 @@ async fn save(
 
     // Write it: the pipeline's row, then nodes (kept ones updated, others deleted, new ones
     // added in the order sent, so their ids follow it), then the links afresh.
-    sqlx::query(
-        "INSERT INTO pipelines (column_id, enabled) VALUES (?1, ?2)
-         ON CONFLICT (column_id) DO UPDATE SET enabled = ?2",
-    )
-    .bind(column_id)
-    .bind(body.enabled)
-    .execute(change.conn())
-    .await?;
+    sqlx::query("INSERT INTO pipelines (column_id) VALUES (?) ON CONFLICT (column_id) DO NOTHING")
+        .bind(column_id)
+        .execute(change.conn())
+        .await?;
     let kept: HashSet<i64> = nodes.iter().map(|n| n.id).filter(|&id| id != 0).collect();
     for gone in saved.difference(&kept) {
         sqlx::query("DELETE FROM pipeline_nodes WHERE id = ?")
@@ -533,7 +521,7 @@ async fn save(
                 column.name,
                 if steps == 1 { "" } else { "s" }
             ),
-            data: json!({ "column_id": column_id, "steps": steps, "enabled": after.enabled }),
+            data: json!({ "column_id": column_id, "steps": steps }),
         })
         .await?;
     change.commit(&state).await?;
@@ -542,9 +530,8 @@ async fn save(
 
 /// Whether two pipelines are configured alike, whenever they were saved.
 fn same_config(a: &Pipeline, b: &Pipeline) -> bool {
-    a.enabled == b.enabled
-        && a.nodes == b.nodes
+    a.nodes == b.nodes
         && a.edges == b.edges
-        // A pipeline never saved and one saved empty and enabled are alike, but saving makes it.
+        // A pipeline never saved and one saved empty are alike, but saving makes it.
         && a.updated_at.is_some() == b.updated_at.is_some()
 }

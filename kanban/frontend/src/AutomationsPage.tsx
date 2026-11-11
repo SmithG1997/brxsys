@@ -1,4 +1,4 @@
-import { Button, cx, EmptyState, Field, IconButton, Input, Modal, Pill, Select, Textarea, Toggle, useToast } from '@brxsys/ui-kit'
+import { Button, cx, EmptyState, Field, IconButton, Input, Modal, Pill, Select, Textarea, useToast } from '@brxsys/ui-kit'
 import { ArrowLeft, Bot, Check, Copy, Trash2, TriangleAlert, Unlink, Workflow } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, type BoardView, type Column, type NodeConfig } from './api'
@@ -10,7 +10,6 @@ import {
   edgeId,
   KINDS,
   nodeTitle,
-  outputs,
   portLabel,
   removeEdge,
   removeNode,
@@ -167,23 +166,12 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
 
       <header className="automations-head">
         <h1>Automations</h1>
-        <p>
-          Each column has a pipeline. When a task enters the column, a run starts at “Task enters” and follows the links: agent steps, and the ends that
-          move the task on or flag it. Link an output to several nodes to run them at once, also back to an earlier step for feedback. Several links
-          into one node meet in a join, which goes on when all of them have finished, or one. Pipelines are
-          only set up here for now: nothing runs them yet.
-        </p>
       </header>
 
       <div className="pipe-tabs" role="tablist" aria-label="Columns">
         {board.columns.map((c) => {
           const d = draftOf(c.id)
           const steps = d?.nodes.filter((n) => n.kind === 'agent').length ?? 0
-          const moves = (d?.nodes ?? [])
-            .filter((n) => n.kind === 'move')
-            .map((n) => board.columns.find((x) => x.id === n.target_column_id)?.name)
-            .filter(Boolean)
-          const status = !d ? '' : !d.enabled ? 'Paused' : !steps ? 'Tasks wait for you' : moves.length ? `Then to ${[...new Set(moves)].join(', ')}` : 'Runs its steps'
           return (
             <button
               key={c.id}
@@ -201,7 +189,6 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
                 {drafts.has(c.id) && <span className="pipe-tab-dirty" title="Unsaved changes" aria-label="Unsaved changes" />}
               </span>
               <span className="pipe-tab-count">{steps ? `${steps} ${steps === 1 ? 'step' : 'steps'}` : 'No steps'}</span>
-              <span className={cx('pipe-tab-status', d && !d.enabled && 'pipe-tab-status--paused')}>{status}</span>
             </button>
           )
         })}
@@ -214,7 +201,6 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
           <PipelineFlow
             key={column.id}
             draft={current}
-            column={column}
             columns={board.columns}
             selected={selected}
             onSelect={setSelected}
@@ -276,15 +262,15 @@ function Configurator({ selected, ...props }: ConfigProps & { selected: Selectio
     if (edge) return <LinkSettings {...props} id={selected.id} />
   }
   const node = selected?.type === 'node' ? draft.nodes.find((n) => n.key === selected.key) : undefined
-  if (!node) return <PipelineSettings {...props} />
+  // The start has nothing to set; with nothing selected, there's no panel.
+  if (!node || node.kind === 'start') return null
   return <NodeSettings key={node.key} {...props} node={node} />
 }
 
-function Section({ title, hint, children }: { title: string; hint?: ReactNode; children: ReactNode }) {
+function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="pipe-section" aria-label={title}>
       <h3>{title}</h3>
-      {hint && <p>{hint}</p>}
       {children}
     </section>
   )
@@ -295,48 +281,6 @@ function Head({ icon, tone, children }: { icon: ReactNode; tone: string; childre
     <div className="pipe-panel-head">
       <span className={`pipe-panel-icon bx-tone-${tone}`}>{icon}</span>
       {children}
-    </div>
-  )
-}
-
-function RunsToggle({ draft, column, onChange }: Pick<ConfigProps, 'draft' | 'column' | 'onChange'>) {
-  return (
-    <Toggle
-      label={`Runs when a task enters ${column.name}`}
-      description="Off keeps the pipeline, but tasks entering the column don't start it."
-      checked={draft.enabled}
-      onChange={(event) => {
-        const enabled = event.target.checked
-        onChange((d) => ({ ...d, enabled }))
-      }}
-    />
-  )
-}
-
-/** Nothing selected: the pipeline as a whole, and what each kind of node does. */
-function PipelineSettings({ draft, column, onChange }: ConfigProps) {
-  return (
-    <div className="pipe-panel">
-      <Head icon={<Workflow aria-hidden />} tone="accent">
-        <div>
-          <h2>Pipeline of {column.name}</h2>
-          <p>Select a node or a link to set it up. Add nodes from the bar on the canvas.</p>
-        </div>
-      </Head>
-      <RunsToggle draft={draft} column={column} onChange={onChange} />
-      <ul className="pipe-kinds">
-        {Object.entries(KINDS).map(([kind, { label, icon: Icon, tone, hint }]) => (
-          <li key={kind}>
-            <span className={`flow-node-icon bx-tone-${tone}`}>
-              <Icon aria-hidden />
-            </span>
-            <div>
-              <strong>{label}</strong>
-              <span>{hint}</span>
-            </div>
-          </li>
-        ))}
-      </ul>
     </div>
   )
 }
@@ -371,13 +315,13 @@ function LinkSettings({ draft, columns, onChange, onSelect, id }: ConfigProps & 
 }
 
 /** A whole number field, kept while typing and set when it's in range. */
-function NumberField({ label, hint, value, min, max, onSet }: { label: string; hint: string; value: number; min: number; max: number; onSet: (n: number) => void }) {
+function NumberField({ label, value, min, max, onSet }: { label: string; value: number; min: number; max: number; onSet: (n: number) => void }) {
   const [text, setText] = useState(String(value))
   useEffect(() => setText(String(value)), [value])
   const n = Number(text)
   const valid = Number.isInteger(n) && n >= min && n <= max
   return (
-    <Field label={label} hint={hint} error={valid ? undefined : `A whole number from ${min} to ${max}.`}>
+    <Field label={label} error={valid ? undefined : `A whole number from ${min} to ${max}.`}>
       <Input
         type="number"
         aria-label={label}
@@ -412,12 +356,6 @@ function Segmented<T extends string>({ label, value, options, onSet }: { label: 
   )
 }
 
-const OUTPUT_HINTS: Record<string, string> = {
-  success: 'With no links, this branch of the run is done.',
-  question: 'With no links, the agent asks on the task and waits for the answer.',
-  failure: 'Link it to a step that fixes things for feedback. With no links, the task is flagged.',
-}
-
 function NodeSettings({ draft, column, columns, onChange, onSelect, node }: ConfigProps & { node: DraftNode }) {
   const kind = KINDS[node.kind]
   const key = node.key
@@ -443,7 +381,6 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
             onChange={(event) => update({ name: event.target.value })}
           />
         )}
-        <Pill tone="neutral">{kind.label}</Pill>
         <span className="spacer" />
         {node.kind !== 'start' && (
           <>
@@ -471,13 +408,10 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
           </>
         )}
       </Head>
-      <p className="pipe-kind-hint">{kind.hint}</p>
-
-      {node.kind === 'start' && <RunsToggle draft={draft} column={column} onChange={onChange} />}
 
       {node.kind === 'agent' && (
         <div className="pipe-agent">
-          <Section title="Prompt" hint="What this step’s agent should do. Its first message is a link to the task, then this.">
+          <Section title="Prompt">
             <Textarea
               aria-label="Prompt"
               className="pipe-prompt"
@@ -536,7 +470,6 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
                 />
                 <NumberField
                   label="Rounds"
-                  hint="How often it may run in one run, e.g. round a feedback loop. One more flags the task."
                   value={config.max_rounds ?? 3}
                   min={1}
                   max={20}
@@ -544,21 +477,11 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
                 />
               </div>
             </Section>
-            <Section title="Outputs" hint="Link them on the canvas.">
-              <ul className="pipe-outputs">
-                {outputs(node).map((port) => (
-                  <li key={port} className={`flow-port--${port === 'success' ? 'green' : port === 'question' ? 'peach' : 'rose'}`}>
-                    <strong>{portLabel(port)}</strong>
-                    <span>{OUTPUT_HINTS[port]}</span>
-                  </li>
-                ))}
-              </ul>
-            </Section>
           </div>
         </div>
       )}
 
-      {node.kind === 'join' && <JoinSettings draft={draft} columns={columns} node={node} onSet={(mode) => set({ mode })} />}
+      {node.kind === 'join' && <JoinSettings node={node} onSet={(mode) => set({ mode })} />}
 
       {node.kind === 'move' && (
         <div className="pipe-fields pipe-fields--narrow">
@@ -593,14 +516,8 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
   )
 }
 
-/** A join: which links meet in it, and whether it waits for all of them or goes on at the first. */
-function JoinSettings({ draft, columns, node, onSet }: { draft: Draft; columns: Column[]; node: DraftNode; onSet: (mode: 'all' | 'any') => void }) {
-  const title = (key: string) => {
-    const other = draft.nodes.find((n) => n.key === key)
-    return other ? nodeTitle(other, columns) : '?'
-  }
-  const incoming = draft.edges.filter((e) => e.to === node.key)
-  const out = draft.edges.filter((e) => e.from === node.key)
+/** A join: whether it waits for all the links coming in, or goes on at the first. */
+function JoinSettings({ node, onSet }: { node: DraftNode; onSet: (mode: 'all' | 'any') => void }) {
   return (
     <div className="pipe-join">
       <Segmented
@@ -612,19 +529,6 @@ function JoinSettings({ draft, columns, node, onSet }: { draft: Draft; columns: 
         ]}
         onSet={onSet}
       />
-      <Section title="Links coming in" hint="Draw another link into the same node, or onto this circle, to add one. Removing all but one takes the join away.">
-        <ul className="pipe-outputs">
-          {incoming.map((e) => (
-            <li key={edgeId(e)} className="flow-port--neutral">
-              <strong>{title(e.from)}</strong>
-              <span>{portLabel(e.port)}</span>
-            </li>
-          ))}
-        </ul>
-      </Section>
-      <Section title="Then">
-        <p className="pipe-kind-hint">{out.length ? out.map((e) => title(e.to)).join(', ') : 'Nothing yet: link its output to a node.'}</p>
-      </Section>
     </div>
   )
 }

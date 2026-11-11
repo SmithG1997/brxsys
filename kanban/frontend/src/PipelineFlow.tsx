@@ -92,27 +92,26 @@ const NodeView = memo(function NodeView({ data, selected }: NodeProps<StepNode>)
 
 const nodeTypes = { step: NodeView }
 
-function describe(node: DraftNode, column: Column): Pick<Data, 'sub' | 'warning'> {
+function describe(node: DraftNode): Pick<Data, 'sub' | 'warning'> {
   switch (node.kind) {
     case 'start':
-      return { sub: `When a task enters ${column.name}`, warning: null }
+      return { sub: null, warning: null }
     case 'agent':
       return { sub: promptLine(node.config.prompt), warning: null }
     case 'join':
       return { sub: null, warning: null }
     case 'move':
       return {
-        sub: node.config.outcome === 'failure' ? 'Ends the run as failed' : 'Ends the run as succeeded',
+        sub: node.config.outcome === 'failure' ? 'Failed' : 'Succeeded',
         warning: node.target_column_id === null ? 'Pick a column' : null,
       }
     case 'fail':
-      return { sub: 'Ends the run as failed', warning: null }
+      return { sub: null, warning: null }
   }
 }
 
 type Props = {
   draft: Draft
-  column: Column
   columns: Column[]
   selected: Selection
   onSelect: (selection: Selection) => void
@@ -128,7 +127,7 @@ type Props = {
  * Pan by dragging the background, zoom with the wheel or the controls. Delete or Backspace
  * removes what's selected.
  */
-export function PipelineFlow({ draft, column, columns, selected, onSelect, onChange, onAdd, onTidy, onProblem }: Props) {
+export function PipelineFlow({ draft, columns, selected, onSelect, onChange, onAdd, onTidy, onProblem }: Props) {
   const box = useRef<HTMLDivElement>(null)
   // The draft is what's kept, so the sizes React Flow measures are kept here, by node key.
   const sizes = useRef(new Map<string, { width: number; height: number }>())
@@ -141,7 +140,7 @@ export function PipelineFlow({ draft, column, columns, selected, onSelect, onCha
     id: node.key,
     type: 'step',
     position: { x: node.x, y: node.y },
-    data: { node, title: nodeTitle(node, columns), ...describe(node, column) },
+    data: { node, title: nodeTitle(node, columns), ...describe(node) },
     selected: selected?.type === 'node' && selected.key === node.key,
     deletable: node.kind !== 'start',
     measured: sizes.current.get(node.key),

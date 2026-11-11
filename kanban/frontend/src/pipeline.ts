@@ -39,37 +39,32 @@ export const STEP_ICONS: Record<string, LucideIcon> = {
   deploy: Rocket,
 }
 
-/** Each kind of node: how it's called and drawn, and what it does. */
-export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: Tone; hint: string }> = {
+/** Each kind of node: how it's called and drawn. */
+export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: Tone }> = {
   start: {
     label: 'Task enters',
     icon: Play,
     tone: 'accent',
-    hint: 'Where a run starts, when a task enters the column. Link it to several nodes to start them together.',
   },
   agent: {
     label: 'Agent step',
     icon: Bot,
     tone: 'accent',
-    hint: 'An agent session with a prompt. It ends as succeeded, needing an answer, or failed, and each goes on along its own links. Link an output to several nodes to run them at once.',
   },
   join: {
     label: 'Join',
     icon: Merge,
     tone: 'blue',
-    hint: 'Where several links come into one node. It goes on when all of them have finished, or when one has. Drawing a second link into a node puts one in.',
   },
   move: {
     label: 'Move to column',
     icon: ArrowRightToLine,
     tone: 'green',
-    hint: 'An end: moves the task to a column, e.g. Review or Clarification needed. The run ends as succeeded or failed.',
   },
   fail: {
     label: 'Flag the task',
     icon: Flag,
     tone: 'rose',
-    hint: 'An end: the run fails, and the task is flagged where it is.',
   },
 }
 
@@ -123,7 +118,6 @@ const START: DraftNode = { id: null, key: 'start', kind: 'start', name: '', x: 4
 export function toDraft(pipeline: Pipeline): Draft {
   const nodes = pipeline.nodes.map((node) => ({ ...node, key: String(node.id) }) as DraftNode)
   return {
-    enabled: pipeline.enabled,
     nodes: nodes.some((n) => n.kind === 'start') ? nodes : [START, ...nodes],
     edges: pipeline.edges.map(({ from, port, to }) => ({ from: String(from), port, to: String(to) })),
   }

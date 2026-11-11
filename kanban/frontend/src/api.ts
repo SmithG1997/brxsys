@@ -140,7 +140,6 @@ export type PipelineEdge = { from: number; port: string; to: number }
 /** A column's pipeline; one never saved is empty and enabled. */
 export type Pipeline = {
   column_id: number
-  enabled: boolean
   nodes: PipelineNode[]
   edges: PipelineEdge[]
   updated_at: string | null
@@ -150,7 +149,6 @@ export type Pipeline = {
 export type NodeInput = Omit<PipelineNode, 'id'> & { id: number | null; key: string }
 
 export type PipelineInput = {
-  enabled: boolean
   nodes: NodeInput[]
   edges: { from: string; port: string; to: string }[]
 }

@@ -724,7 +724,6 @@ mod tests {
             .ok(Method::GET, &format!("/boards/{b}/pipelines"), Value::Null)
             .await;
         assert_eq!(empty.as_array().unwrap().len(), 3);
-        assert_eq!(empty[1]["enabled"], true);
         assert!(empty[1]["nodes"].as_array().unwrap().is_empty());
 
         let agent = |key: &str, name: &str| {
@@ -828,13 +827,11 @@ mod tests {
                 Method::PUT,
                 &path,
                 json!({
-                    "enabled": false,
                     "nodes": [again[0], again[1]],
                     "edges": [link(&id(0).to_string(), "next", &id(1).to_string())],
                 }),
             )
             .await;
-        assert_eq!(kept["enabled"], false);
         assert_eq!(kept["nodes"][1]["id"], id(1));
         assert_eq!(
             kept["edges"],
