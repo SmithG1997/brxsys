@@ -102,6 +102,59 @@ export type TaskDetail = TypeLook & {
 export type Tree = { folders: Folder[]; boards: Board[] }
 export type BoardView = { board: Board; columns: Column[]; types: TaskType[]; tasks: TaskCard[] }
 
+/** What a pipeline's node is: where a run starts, an agent step, branches, a wait, or an end. */
+export type NodeKind = 'start' | 'agent' | 'parallel' | 'join' | 'move' | 'fail'
+
+/** What a node has set for its kind; the backend fills in every field of the kind. */
+export type NodeConfig = {
+  /** Agent steps: what the agent should do; it gets a link to the task first. */
+  prompt?: string
+  color?: Tone
+  icon?: string
+  /** One of the agent's models by name; empty is its default. */
+  model?: string
+  approvals?: 'ask' | 'relaxed'
+  /** How many times the step may run in one run, e.g. round a feedback loop. */
+  max_rounds?: number
+  /** Parallel: how many branches. */
+  branches?: number
+  /** Move: whether the run ends as succeeded or failed. */
+  outcome?: 'success' | 'failure'
+}
+
+export type PipelineNode = {
+  id: number
+  kind: NodeKind
+  name: string
+  /** Where it is on the editor's canvas. */
+  x: number
+  y: number
+  config: NodeConfig
+  /** Move nodes: the column the task goes to. */
+  target_column_id: number | null
+}
+
+/** A link from one of a node's outputs (`port`) into another node. */
+export type PipelineEdge = { from: number; port: string; to: number }
+
+/** A column's pipeline; one never saved is empty and enabled. */
+export type Pipeline = {
+  column_id: number
+  enabled: boolean
+  nodes: PipelineNode[]
+  edges: PipelineEdge[]
+  updated_at: string | null
+}
+
+/** A node as saved: `key` names it in the links (a saved node's id, as text, or a new key). */
+export type NodeInput = Omit<PipelineNode, 'id'> & { id: number | null; key: string }
+
+export type PipelineInput = {
+  enabled: boolean
+  nodes: NodeInput[]
+  edges: { from: string; port: string; to: string }[]
+}
+
 /** The kanban's own settings, for every board. A limit of `null` is no limit. */
 export type Settings = {
   /** Agent sessions automations may run at once, in total. */
@@ -196,6 +249,10 @@ export const api = {
       body: file,
     }),
   deleteAttachment: (id: number) => del(`attachments/${id}`),
+
+  pipelines: (boardId: number) => request<Pipeline[]>(`boards/${boardId}/pipelines`),
+  savePipeline: (columnId: number, pipeline: PipelineInput) =>
+    request<Pipeline>(`columns/${columnId}/pipeline`, { method: 'PUT', json: pipeline }),
 
   settings: () => request<Settings>('settings'),
   updateSettings: (changes: Partial<AgentLimits>) => patch<Settings>('settings', changes),

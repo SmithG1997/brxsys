@@ -3,7 +3,9 @@
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
-use crate::{AppState, attachments, boards, comments, events, folders, settings, tasks, types};
+use crate::{
+    AppState, attachments, boards, comments, events, folders, pipelines, settings, tasks, types,
+};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -16,6 +18,7 @@ pub fn router(state: AppState) -> Router {
         .merge(types::router())
         .merge(events::router())
         .merge(settings::router())
+        .merge(pipelines::router())
         .with_state(state)
 }
 
@@ -698,5 +701,192 @@ mod tests {
             again.as_array().unwrap().len(),
             events.as_array().unwrap().len()
         );
+    }
+
+    async fn event_count(api: &Api, board: i64) -> usize {
+        let path = format!("/events?board_id={board}");
+        api.ok(Method::GET, &path, Value::Null)
+            .await
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn pipelines_are_graphs_saved_whole() {
+        let api = Api::new().await;
+        let (b, cols) = board(&api, "Dev", None).await;
+        let (todo, doing, done) = (cols[0], cols[1], cols[2]);
+        let (_, others) = board(&api, "Other", None).await;
+        let path = format!("/columns/{doing}/pipeline");
+
+        let empty = api
+            .ok(Method::GET, &format!("/boards/{b}/pipelines"), Value::Null)
+            .await;
+        assert_eq!(empty.as_array().unwrap().len(), 3);
+        assert_eq!(empty[1]["enabled"], true);
+        assert!(empty[1]["nodes"].as_array().unwrap().is_empty());
+
+        let agent = |key: &str, name: &str| {
+            json!({ "key": key, "kind": "agent", "name": name,
+                    "config": { "prompt": format!("Do {name}") } })
+        };
+        let link =
+            |from: &str, port: &str, to: &str| json!({ "from": from, "port": port, "to": to });
+        // Parallel branches joined, a feedback loop between a check and a fixer, and two ends.
+        let saved = api
+            .ok(
+                Method::PUT,
+                &path,
+                json!({
+                    "nodes": [
+                        { "key": "s", "kind": "start", "x": 0, "y": 100 },
+                        agent("impl", "Implement"),
+                        agent("check", "Run the checks"),
+                        agent("fix", "Fix it"),
+                        { "key": "p", "kind": "parallel", "config": { "branches": 3 } },
+                        { "key": "j", "kind": "join" },
+                        { "key": "review", "kind": "move", "target_column_id": done },
+                        { "key": "back", "kind": "move", "target_column_id": todo,
+                          "config": { "outcome": "failure" } },
+                        { "key": "flag", "kind": "fail", "name": "Give up" },
+                    ],
+                    "edges": [
+                        link("s", "next", "p"),
+                        link("p", "branch-1", "impl"),
+                        link("p", "branch-3", "j"),
+                        link("impl", "success", "j"),
+                        link("j", "next", "check"),
+                        link("check", "success", "review"),
+                        link("check", "failure", "fix"),
+                        link("fix", "success", "check"),
+                        link("fix", "failure", "back"),
+                        link("impl", "failure", "flag"),
+                        link("impl", "failure", "flag"),
+                    ],
+                }),
+            )
+            .await;
+        let nodes = saved["nodes"].as_array().unwrap();
+        let id = |i: usize| nodes[i]["id"].as_i64().unwrap();
+        assert_eq!(nodes.len(), 9);
+        assert_eq!(
+            saved["edges"].as_array().unwrap().len(),
+            10,
+            "a repeated link is kept once"
+        );
+        assert_eq!(
+            nodes[1]["config"],
+            json!({ "prompt": "Do Implement", "color": "accent", "icon": "bot", "model": "",
+                    "approvals": "relaxed", "max_rounds": 3 })
+        );
+        assert_eq!(nodes[4]["config"], json!({ "branches": 3 }));
+        assert_eq!(nodes[6]["config"], json!({ "outcome": "success" }));
+        assert_eq!(nodes[6]["target_column_id"], done);
+        assert!(nodes[1]["target_column_id"].is_null());
+        assert!(
+            saved["edges"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "from": id(3), "port": "success", "to": id(2) }))
+        );
+
+        // Saving it back as it is changes nothing and records nothing.
+        let count = event_count(&api, b).await;
+        let again: Vec<Value> = nodes
+            .iter()
+            .map(|n| {
+                let mut n = n.clone();
+                n["key"] = json!(n["id"].to_string());
+                n
+            })
+            .collect();
+        let edges: Vec<Value> = saved["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| json!({ "from": e["from"].to_string(), "port": e["port"], "to": e["to"].to_string() }))
+            .collect();
+        let same = api
+            .ok(
+                Method::PUT,
+                &path,
+                json!({ "nodes": again, "edges": edges }),
+            )
+            .await;
+        assert_eq!(same, saved);
+        assert_eq!(event_count(&api, b).await, count);
+
+        // Dropping nodes drops their links; the others keep their ids.
+        let kept = api
+            .ok(
+                Method::PUT,
+                &path,
+                json!({
+                    "enabled": false,
+                    "nodes": [again[0], again[1]],
+                    "edges": [link(&id(0).to_string(), "next", &id(1).to_string())],
+                }),
+            )
+            .await;
+        assert_eq!(kept["enabled"], false);
+        assert_eq!(kept["nodes"][1]["id"], id(1));
+        assert_eq!(
+            kept["edges"],
+            json!([{ "from": id(0), "port": "next", "to": id(1) }])
+        );
+        assert_eq!(event_count(&api, b).await, count + 1);
+
+        let start = json!({ "key": "s", "kind": "start" });
+        let a = agent("a", "A");
+        for bad in [
+            json!({ "nodes": [a] }),
+            json!({ "nodes": [start, { "key": "t", "kind": "start" }] }),
+            json!({ "nodes": [start, { "key": "s", "kind": "join" }] }),
+            json!({ "nodes": [start, { "key": "p", "kind": "parallel" }, { "key": "j", "kind": "join" }],
+                    "edges": [link("p", "branch-1", "j"), link("j", "next", "p")] }),
+            json!({ "nodes": [start, a], "edges": [link("a", "success", "a")] }),
+            json!({ "nodes": [start, a], "edges": [link("s", "branch-1", "a")] }),
+            json!({ "nodes": [start, a], "edges": [link("a", "success", "s")] }),
+            json!({ "nodes": [start, a], "edges": [link("s", "next", "z")] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": " " }] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "robot" }] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "approvals": "never" } }] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "max_rounds": 0 } }] }),
+            json!({ "nodes": [start, { "key": "p", "kind": "parallel", "config": { "branches": 9 } }] }),
+            json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": doing }] }),
+            json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": others[0] }] }),
+            json!({ "nodes": [start, { "key": "m", "kind": "move", "config": { "outcome": "maybe" } }] }),
+            json!({ "nodes": [{ "id": 9999, "key": "s", "kind": "start" }] }),
+        ] {
+            let (status, body) = api.call(Method::PUT, &path, bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+        }
+        // Another column's node can't be taken over.
+        let (status, _) = api
+            .call(
+                Method::PUT,
+                &format!("/columns/{todo}/pipeline"),
+                json!({ "nodes": [{ "id": id(0), "key": "s", "kind": "start" }] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A deleted column takes its pipeline along, and moves to it lose their column.
+        api.ok(
+            Method::PUT,
+            &format!("/columns/{todo}/pipeline"),
+            json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": done }],
+                    "edges": [link("s", "next", "m")] }),
+        )
+        .await;
+        api.ok(Method::DELETE, &format!("/columns/{done}"), Value::Null)
+            .await;
+        let left = api
+            .ok(Method::GET, &format!("/boards/{b}/pipelines"), Value::Null)
+            .await;
+        assert_eq!(left.as_array().unwrap().len(), 2);
+        assert_eq!(left[0]["nodes"][1]["kind"], "move");
+        assert!(left[0]["nodes"][1]["target_column_id"].is_null());
     }
 }

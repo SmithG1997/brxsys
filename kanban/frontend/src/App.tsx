@@ -1,7 +1,8 @@
 import { Banner, Button, EmptyState, IconButton, Modal, Pill, useToast } from '@brxsys/ui-kit'
-import { Activity, FolderPlus, LockKeyhole, Plus, Settings, SquareKanban, Trash2 } from '@brxsys/ui-kit/icons'
+import { Activity, FolderPlus, LockKeyhole, Plus, Settings, SquareKanban, Trash2, Workflow } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ActivityPanel } from './ActivityPanel'
+import { AutomationsPage } from './AutomationsPage'
 import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type Tree } from './api'
 import { BoardSettings, type Section } from './BoardSettings'
 import { BoardView } from './BoardView'
@@ -10,12 +11,27 @@ import { session } from './session'
 import { Sidebar, type Item } from './Sidebar'
 import { TaskPage } from './TaskPage'
 
-/** Where the page is: `#/board/<id>` or `#/board/<id>/task/<id>`. The shell keeps it in its URL. */
-type Route = { board: number | null; task: number | null }
+/**
+ * Where the page is: `#/board/<id>`, `#/board/<id>/task/<id>`, or a board's automations,
+ * `#/board/<id>/automations[/<column id>]`. The shell keeps it in its URL.
+ */
+type Route = { board: number | null; task: number | null; automations?: boolean; column?: number | null }
 
 const parseRoute = (): Route => {
-  const match = /^#\/board\/(\d+)(?:\/task\/(\d+))?/.exec(window.location.hash)
-  return { board: match ? Number(match[1]) : null, task: match?.[2] ? Number(match[2]) : null }
+  const match = /^#\/board\/(\d+)(?:\/task\/(\d+)|\/(automations)(?:\/(\d+))?)?/.exec(window.location.hash)
+  return {
+    board: match ? Number(match[1]) : null,
+    task: match?.[2] ? Number(match[2]) : null,
+    automations: Boolean(match?.[3]),
+    column: match?.[4] ? Number(match[4]) : null,
+  }
+}
+
+const routeHash = (route: Route) => {
+  if (route.board === null) return ''
+  const board = `#/board/${route.board}`
+  if (route.automations) return `${board}/automations${route.column ? `/${route.column}` : ''}`
+  return route.task === null ? board : `${board}/task/${route.task}`
 }
 
 function useRoute() {
@@ -27,7 +43,7 @@ function useRoute() {
   }, [])
   /** Goes to a board or task; `replace` doesn't add a history entry. */
   const navigate = useCallback((next: Route, replace = false) => {
-    const hash = next.board === null ? '' : `#/board/${next.board}${next.task === null ? '' : `/task/${next.task}`}`
+    const hash = routeHash(next)
     if (hash !== window.location.hash) {
       const url = hash || window.location.pathname + window.location.search
       if (replace) history.replaceState(null, '', url)
@@ -57,6 +73,7 @@ export default function App() {
   const [taskVersion, setTaskVersion] = useState(0)
   const [kanbanSettingsOpen, setKanbanSettingsOpen] = useState(false)
   const [settingsVersion, setSettingsVersion] = useState(0)
+  const [pipelineVersion, setPipelineVersion] = useState(0)
   const [deleting, setDeleting] = useState<{ id: number; name: string } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<number>>(() => {
     try {
@@ -132,6 +149,7 @@ export default function App() {
           void loadBoard()
           setTaskVersion((v) => v + 1)
           setSettingsVersion((v) => v + 1)
+          setPipelineVersion((v) => v + 1)
           return
         }
         const { kind, board_id } = message.event
@@ -143,6 +161,8 @@ export default function App() {
         }
         if (/^(task|comment|attachment|column|type)\./.test(kind)) setTaskVersion((v) => v + 1)
         if (kind.startsWith('settings.')) setSettingsVersion((v) => v + 1)
+        // Columns come and go with their pipelines.
+        if (/^(pipeline|column)\./.test(kind) && board_id === boardRef.current) setPipelineVersion((v) => v + 1)
       },
       setLive,
       abort.signal,
@@ -239,7 +259,15 @@ export default function App() {
             {error}
           </Banner>
         )}
-        {route.task !== null ? (
+        {route.automations && board ? (
+          <AutomationsPage
+            board={board}
+            columnId={route.column ?? null}
+            version={pipelineVersion}
+            onColumn={(column) => navigate({ board: board.board.id, task: null, automations: true, column }, true)}
+            onBack={() => navigate({ board: board.board.id, task: null })}
+          />
+        ) : route.task !== null ? (
           <TaskPage
             taskId={route.task}
             boards={tree?.boards ?? []}
@@ -272,6 +300,9 @@ export default function App() {
                   onClick={() => setShowActivity((shown) => !shown)}
                 >
                   Activity
+                </Button>
+                <Button icon={<Workflow />} onClick={() => navigate({ board: board.board.id, task: null, automations: true })}>
+                  Automations
                 </Button>
                 <IconButton
                   label="Board settings"

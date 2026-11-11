@@ -7,6 +7,7 @@ mod error;
 mod events;
 mod folders;
 mod patch;
+mod pipelines;
 mod settings;
 mod system;
 mod tasks;

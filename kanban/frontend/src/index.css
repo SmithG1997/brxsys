@@ -1806,3 +1806,495 @@ body,
 .system-settings .limit-fields {
   margin-top: 16px;
 }
+
+/* Automations: each column's pipeline. Column tabs, a freeform node editor (React Flow), then
+   the settings of what's selected on it. */
+
+.automations {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.automations-head h1 {
+  margin: 4px 0 6px;
+  font-size: var(--bx-text-h1);
+}
+
+.automations-head p {
+  max-width: 820px;
+  margin: 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  line-height: 1.45;
+}
+
+.pipe-tabs {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px;
+}
+
+.pipe-tab {
+  display: flex;
+  flex: 1 0 150px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--bx-line);
+  border-radius: 14px;
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pipe-tab:hover {
+  border-color: var(--bx-text-3);
+}
+
+.pipe-tab--on {
+  border-color: var(--bx-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bx-accent) 15%, transparent);
+}
+
+.pipe-tab-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.pipe-tab-dirty {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bx-peach);
+}
+
+.pipe-tab-count {
+  color: var(--bx-text-2);
+  font-size: 12.5px;
+}
+
+.pipe-tab-status {
+  overflow: hidden;
+  color: var(--bx-text-3);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.pipe-tab-status--paused {
+  color: var(--bx-peach);
+}
+
+/* The node editor */
+
+.pipe-flow {
+  flex: none;
+  height: 520px;
+  overflow: hidden;
+  border: 1px solid var(--bx-line);
+  border-radius: 18px;
+  background: var(--bx-surface-2);
+}
+
+.pipe-flow .react-flow {
+  --xy-background-color: var(--bx-surface-2);
+  --xy-background-pattern-dots-color-default: color-mix(in srgb, var(--bx-text-3) 55%, transparent);
+  --xy-edge-stroke-width-default: 2;
+  --xy-controls-button-background-color-default: var(--bx-surface);
+  --xy-controls-button-border-color-default: var(--bx-line);
+  font-family: inherit;
+}
+
+.pipe-flow .react-flow__edge.selected .react-flow__edge-path,
+.pipe-flow .react-flow__edge:hover .react-flow__edge-path {
+  stroke-width: 3.5;
+}
+
+.pipe-flow .react-flow__controls {
+  overflow: hidden;
+  border-radius: 12px;
+  box-shadow: var(--bx-shadow);
+}
+
+.pipe-palette {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+}
+
+.pipe-palette-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 4px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--bx-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pipe-palette-item:hover {
+  background: var(--bx-surface-2);
+}
+
+.flow-node {
+  position: relative;
+  width: 220px;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--bx-line);
+  border-radius: 14px;
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow);
+  font-size: 13px;
+}
+
+.flow-node--start,
+.flow-node--parallel,
+.flow-node--join,
+.flow-node--move,
+.flow-node--fail {
+  width: 196px;
+}
+
+.flow-node--move,
+.flow-node--fail {
+  border-style: dashed;
+  border-width: 1.5px;
+}
+
+.flow-node--on {
+  border-color: var(--bx-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--bx-accent) 18%, transparent), var(--bx-shadow);
+}
+
+.flow-node-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.flow-node-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--bx-tone-soft);
+  color: var(--bx-tone);
+}
+
+.flow-node-icon .lucide {
+  width: 13px;
+  height: 13px;
+}
+
+.flow-node-head strong {
+  overflow: hidden;
+  font-size: 13.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.flow-node-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  margin: 5px 0 0;
+  color: var(--bx-text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.flow-node-sub--warn {
+  color: var(--bx-rose);
+  font-weight: 600;
+}
+
+.flow-node-sub .lucide {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.flow-ports {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 8px -12px 0;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--bx-line);
+  list-style: none;
+}
+
+.flow-port {
+  position: relative;
+  padding: 2px 16px;
+  color: var(--bx-text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: right;
+}
+
+.flow-port--green {
+  color: var(--bx-green);
+}
+
+.flow-port--peach {
+  color: var(--bx-peach);
+}
+
+.flow-port--rose {
+  color: var(--bx-rose);
+}
+
+.flow-node .react-flow__handle {
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--bx-surface);
+  background: var(--bx-text-3);
+}
+
+.flow-port .react-flow__handle {
+  background: currentColor;
+  cursor: crosshair;
+}
+
+.flow-node .react-flow__handle:hover {
+  transform: translate(50%, -50%) scale(1.25);
+}
+
+.flow-node .flow-handle--in:hover {
+  transform: translate(-50%, -50%) scale(1.25);
+}
+
+/* The settings of what's selected */
+
+.pipe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 22px 24px 24px;
+  border: 1px solid var(--bx-line);
+  border-radius: 18px;
+  background: var(--bx-surface);
+}
+
+.pipe-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pipe-panel-head h2 {
+  margin: 0;
+  font-size: var(--bx-text-h3);
+}
+
+.pipe-panel-head p {
+  margin: 2px 0 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.pipe-panel-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--bx-tone-soft);
+  color: var(--bx-tone);
+}
+
+.pipe-panel-icon .lucide {
+  width: 17px;
+  height: 17px;
+}
+
+.pipe-name {
+  width: 280px;
+}
+
+.pipe-name input {
+  font-weight: 700;
+}
+
+.pipe-kind-hint {
+  margin: -6px 0 0;
+  color: var(--bx-text-2);
+  font-size: 12.5px;
+}
+
+.pipe-kinds {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pipe-kinds li {
+  display: flex;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.pipe-kinds li div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pipe-kinds li span:not(.flow-node-icon) {
+  color: var(--bx-text-2);
+  line-height: 1.4;
+}
+
+.pipe-agent {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(280px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.pipe-agent-side {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.pipe-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pipe-section h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.pipe-section > p {
+  margin: 0;
+  color: var(--bx-text-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.pipe-prompt {
+  min-height: 240px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.pipe-look {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pipe-icons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pipe-icon-pick {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  color: var(--bx-text-2);
+  cursor: pointer;
+}
+
+.pipe-icon-pick:hover {
+  background: var(--bx-surface-2);
+}
+
+.pipe-icon-pick--on {
+  border-color: var(--bx-accent);
+  background: var(--bx-accent-soft);
+  color: var(--bx-accent-text);
+}
+
+.pipe-icon-pick .lucide {
+  width: 15px;
+  height: 15px;
+}
+
+.pipe-fields {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 14px 12px;
+  align-items: start;
+}
+
+.pipe-fields > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+.pipe-fields--narrow {
+  max-width: 560px;
+}
+
+.segmented button[aria-checked='true'] {
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow);
+}
+
+.pipe-fields .segmented {
+  height: 38px;
+  box-sizing: border-box;
+  align-items: center;
+}
+
+.pipe-outputs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+
+.pipe-outputs li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+  border-left: 3px solid currentColor;
+}
+
+.pipe-outputs span {
+  color: var(--bx-text-2);
+}

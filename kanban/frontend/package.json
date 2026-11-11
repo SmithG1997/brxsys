@@ -12,6 +12,7 @@
   "dependencies": {
     "@brxsys/client": "workspace:*",
     "@brxsys/ui-kit": "workspace:*",
+    "@xyflow/react": "^12.12.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
