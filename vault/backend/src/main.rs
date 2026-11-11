@@ -4,6 +4,7 @@ mod error;
 mod store;
 mod system;
 mod user;
+mod v1;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -37,7 +38,8 @@ async fn health() -> Json<Health> {
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
-        .merge(entries::router());
+        .merge(entries::router())
+        .merge(v1::router());
     let router = Router::new().nest("/api", api).with_state(state);
 
     // In dev, Vite serves the frontend and proxies /api here.

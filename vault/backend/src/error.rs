@@ -11,7 +11,11 @@ use serde::Serialize;
 pub enum ApiError {
     /// The call carries no user: the page was opened outside the system, or by a package's backend.
     Unauthorized,
+    /// The call carries neither a user nor a package: it has no key, or one the system doesn't know.
+    NoCaller,
     NotFound,
+    /// Not found, saying what.
+    Missing(String),
     BadRequest(String),
     Conflict(String),
     /// The store couldn't be opened, e.g. its key is missing.
@@ -43,7 +47,12 @@ impl IntoResponse for ApiError {
                 StatusCode::UNAUTHORIZED,
                 "a signed-in user is required".into(),
             ),
+            Self::NoCaller => (
+                StatusCode::UNAUTHORIZED,
+                "call with a key: Authorization: Bearer <key>".into(),
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
+            Self::Missing(message) => (StatusCode::NOT_FOUND, message),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),

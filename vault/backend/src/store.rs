@@ -142,15 +142,30 @@ impl Store {
         Ok(store)
     }
 
-    /// The entries `user` sees: the shared ones and their own, by name, their own first.
-    pub async fn list(&self, user: User) -> Result<Vec<Entry>, ApiError> {
+    /// The entries `user` sees, by name, their own first: the shared ones and their own. Without a
+    /// user, the shared ones.
+    pub async fn list(&self, user: Option<User>) -> Result<Vec<Entry>, ApiError> {
+        // `owner = NULL` is never true, so without a user only the shared ones match.
         let rows: Vec<Row> = sqlx::query_as(select!(
             " WHERE owner IS NULL OR owner = ? ORDER BY name, owner IS NULL"
         ))
-        .bind(user.0)
+        .bind(user.map(|user| user.0))
         .fetch_all(&self.entries)
         .await?;
         rows.into_iter().map(|row| self.entry(row)).collect()
+    }
+
+    /// The entry a name means for `user`: their own if they have one, else the shared one. Without
+    /// a user, the shared one.
+    pub async fn find(&self, user: Option<User>, name: &str) -> Result<Entry, ApiError> {
+        let row: Option<Row> = sqlx::query_as(select!(
+            " WHERE name = ? AND (owner IS NULL OR owner = ?) ORDER BY owner IS NULL LIMIT 1"
+        ))
+        .bind(name)
+        .bind(user.map(|user| user.0))
+        .fetch_optional(&self.entries)
+        .await?;
+        self.entry(row.ok_or(ApiError::NotFound)?)
     }
 
     /// An entry `user` sees.
@@ -550,7 +565,18 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.list(User(1)).await.unwrap().len(), 2);
+        assert_eq!(store.list(Some(User(1))).await.unwrap().len(), 2);
+        assert_eq!(store.list(None).await.unwrap().len(), 1);
+
+        // A name means the caller's own entry, else the shared one; without a user, the shared one.
+        let found = |user| store.find(user, "github");
+        assert_eq!(found(Some(User(1))).await.unwrap().id, mine.id);
+        assert!(found(Some(User(3))).await.unwrap().owner.is_none());
+        assert!(found(None).await.unwrap().owner.is_none());
+        assert!(matches!(
+            store.find(None, "gitlab").await,
+            Err(ApiError::NotFound)
+        ));
         assert!(matches!(
             store.get(User(2), &mine.id).await,
             Err(ApiError::NotFound)

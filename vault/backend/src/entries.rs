@@ -106,7 +106,7 @@ fn view(entry: Entry, overridden: bool) -> EntryView {
     }
 }
 
-fn store(state: &AppState) -> Result<&Arc<Store>, ApiError> {
+pub fn store(state: &AppState) -> Result<&Arc<Store>, ApiError> {
     state
         .store
         .as_ref()
@@ -114,7 +114,7 @@ fn store(state: &AppState) -> Result<&Arc<Store>, ApiError> {
 }
 
 async fn list(State(state): State<AppState>, user: User) -> Result<Json<Vec<EntryView>>, ApiError> {
-    let entries = store(&state)?.list(user).await?;
+    let entries = store(&state)?.list(Some(user)).await?;
     let personal: HashSet<String> = entries
         .iter()
         .filter(|entry| entry.owner.is_some())
@@ -199,7 +199,7 @@ async fn field(
 }
 
 /// A file name that fits in a quoted header value.
-fn header_safe(name: &str) -> String {
+pub fn header_safe(name: &str) -> String {
     name.chars()
         .map(|c| {
             let plain = (c.is_ascii_graphic() || c == ' ') && !matches!(c, '"' | '\\');
