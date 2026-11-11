@@ -175,10 +175,10 @@ pub async fn answer(
             let claude_session = resume
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let input = match resume {
+            let input = not_a_command(match resume {
                 Some(_) => last.text(),
                 None => render(earlier, last),
-            };
+            });
             tracing::debug!(
                 session = request.session.as_deref(),
                 resume = resume.is_some(),
@@ -622,6 +622,17 @@ impl Parser {
 }
 
 /// A conversation Claude Code hasn't seen, as one prompt: the earlier messages, then the last.
+/// The prompt, so `claude -p` doesn't take it for one of its own commands: it runs a prompt that
+/// starts with a built-in's name (e.g. `/compact`) as that command, `--disable-slash-commands`
+/// notwithstanding, and the model never sees it. A space in front keeps it a prompt.
+fn not_a_command(prompt: String) -> String {
+    if prompt.starts_with('/') {
+        format!(" {prompt}")
+    } else {
+        prompt
+    }
+}
+
 fn render(earlier: &[Message], last: &Message) -> String {
     if earlier.is_empty() && last.tool_results().next().is_none() {
         return last.text();
@@ -860,5 +871,12 @@ mod tests {
         assert!(!answers(&message(Role::User, json!([result("t1")])), &calls));
         let with_text = json!([result("t1"), result("t2"), {"type": "text", "text": "and"}]);
         assert!(!answers(&message(Role::User, with_text), &calls));
+    }
+
+    #[test]
+    fn keeps_prompts_from_being_commands() {
+        assert_eq!(not_a_command("/compact".into()), " /compact");
+        assert_eq!(not_a_command("/etc/hosts is wrong".into()), " /etc/hosts is wrong");
+        assert_eq!(not_a_command("fix /etc/hosts".into()), "fix /etc/hosts");
     }
 }
