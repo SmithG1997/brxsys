@@ -51,6 +51,8 @@ export type TaskRef = TypeLook & {
   board_name: string
   column_name: string
   done: boolean
+  /** Tasks it depends on that aren't done. */
+  waiting_on: number
 }
 
 export type Comment = {
@@ -183,6 +185,34 @@ export const api = {
   deleteAttachment: (id: number) => del(`attachments/${id}`),
 
   events: (boardId: number) => request<BoardEvent[]>(`events?board_id=${boardId}&limit=50`),
+  taskEvents: (taskId: number) => request<BoardEvent[]>(`events?task_id=${taskId}&limit=200`),
+}
+
+/** Uploads a file to a task like `api.upload`, telling how far it got (0 to 1) as it goes. */
+export async function uploadWithProgress(taskId: number, file: File, onProgress: (done: number) => void): Promise<Attachment> {
+  const token = await session.token()
+  return new Promise((resolve, reject) => {
+    // fetch can't tell upload progress; XMLHttpRequest can.
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `api/tasks/${taskId}/attachments?filename=${encodeURIComponent(file.name || 'pasted')}`)
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    xhr.setRequestHeader('content-type', file.type || 'application/octet-stream')
+    xhr.upload.onprogress = (event) => event.lengthComputable && onProgress(event.loaded / event.total)
+    const body = () => {
+      try {
+        return JSON.parse(xhr.responseText) as Attachment & { error?: string }
+      } catch {
+        return null
+      }
+    }
+    xhr.onload = () => {
+      const parsed = body()
+      if (xhr.status >= 200 && xhr.status < 300 && parsed) resolve(parsed)
+      else reject(new Error(parsed?.error ?? `upload failed (${xhr.status})`))
+    }
+    xhr.onerror = () => reject(new Error('the upload failed'))
+    xhr.send(file)
+  })
 }
 
 /** How Markdown links to an attachment, and how to tell such a link. */

@@ -37,6 +37,89 @@ mod tests {
 
     use super::*;
 
+    /// Ids that were reused before are never handed out again, and a reused id's older history no
+    /// longer points at the task that has it now.
+    #[tokio::test]
+    async fn ids_stop_being_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let mut conn = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let migrations: Vec<_> = MIGRATOR.iter().take(2).collect();
+        for migration in &migrations {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        // Task 2 was deleted, and a new task reused its id; the history has both.
+        sqlx::raw_sql(
+            "INSERT INTO boards (id, name) VALUES (1, 'One');
+             INSERT INTO columns (id, board_id, name, position) VALUES (1, 1, 'To do', 0);
+             INSERT INTO task_types (id, board_id, name, color, icon, position) VALUES (1, 1, 'Task', 'green', 'check', 0);
+             INSERT INTO events (board_id, task_id, kind, summary, actor, at) VALUES
+                 (1, 2, 'task.created', 'added #2 “old”', 'me', '2026-01-01T00:00:00.000Z'),
+                 (1, 2, 'task.deleted', 'deleted #2 “old”', 'me', '2026-01-02T00:00:00.000Z'),
+                 (1, 7, 'task.deleted', 'deleted #7 “gone”', 'me', '2026-01-02T00:00:00.000Z'),
+                 (1, 2, 'task.created', 'added #2 “new”', 'me', '2026-01-03T00:00:00.000Z');
+             INSERT INTO tasks (id, board_id, column_id, type_id, position, title, created_by, created_at)
+                 VALUES (2, 1, 1, 1, 0, 'new', 'me', '2026-01-03T00:00:00.000Z');",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        record_applied(&mut conn, &migrations).await;
+        conn.close().await.unwrap();
+
+        let pool = open(&path).await.unwrap();
+        let summaries: Vec<String> =
+            sqlx::query_scalar("SELECT summary FROM events WHERE task_id = 2 ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(summaries, ["added #2 “new”"]);
+        // Past every id the history mentions, the deleted #7's too.
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO tasks (board_id, column_id, type_id, position, title, created_by)
+             VALUES (1, 1, 1, 1, 'next', 'me') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(id, 8);
+        let problems: Vec<(String,)> = sqlx::query_as("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(problems.is_empty());
+    }
+
+    /// Records migrations as applied, as a real run would have.
+    async fn record_applied(conn: &mut SqliteConnection, migrations: &[&sqlx::migrate::Migration]) {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY,
+                 description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                 success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        for migration in migrations {
+            sqlx::query("INSERT INTO _sqlx_migrations VALUES (?, ?, CURRENT_TIMESTAMP, 1, ?, 0)")
+                .bind(migration.version)
+                .bind(&*migration.description)
+                .bind(&*migration.checksum)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+    }
+
     /// Shared task types become each board's own, and tasks keep their kind of type.
     #[tokio::test]
     async fn task_types_move_to_their_boards() {
@@ -62,22 +145,7 @@ mod tests {
         .execute(&mut conn)
         .await
         .unwrap();
-        // Recorded as applied, as the real run would have.
-        sqlx::query(
-            "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL,
-                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL,
-                 checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO _sqlx_migrations VALUES (?, ?, CURRENT_TIMESTAMP, 1, ?, 0)")
-            .bind(first.version)
-            .bind(&*first.description)
-            .bind(&*first.checksum)
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        record_applied(&mut conn, &[first]).await;
         conn.close().await.unwrap();
 
         let pool = open(&path).await.unwrap();

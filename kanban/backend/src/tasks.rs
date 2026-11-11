@@ -81,6 +81,8 @@ pub struct TaskRef {
     pub board_name: String,
     pub column_name: String,
     pub done: bool,
+    /// Tasks it depends on that aren't done yet.
+    pub waiting_on: i64,
 }
 
 /// A query for [`TaskRef`]s, ending in the given SQL (`t` is the task, `c` its column).
@@ -89,7 +91,10 @@ macro_rules! refs {
         concat!(
             "SELECT t.id, t.title, t.type_id, ty.name AS type_name, ty.color AS type_color,
                  ty.icon AS type_icon, t.board_id, b.name AS board_name, c.name AS column_name,
-                 c.done
+                 c.done,
+                 (SELECT COUNT(*) FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
+                     JOIN columns oc ON oc.id = o.column_id
+                     WHERE d.task_id = t.id AND NOT oc.done) AS waiting_on
              FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
                  JOIN task_types ty ON ty.id = t.type_id ",
             $tail

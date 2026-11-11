@@ -7,7 +7,7 @@ import { BoardSettings, type Section } from './BoardSettings'
 import { BoardView } from './BoardView'
 import { session } from './session'
 import { Sidebar, type Item } from './Sidebar'
-import { TaskDialog } from './TaskDialog'
+import { TaskPage } from './TaskPage'
 
 /** Where the page is: `#/board/<id>` or `#/board/<id>/task/<id>`. The shell keeps it in its URL. */
 type Route = { board: number | null; task: number | null }
@@ -233,7 +233,19 @@ export default function App() {
             {error}
           </Banner>
         )}
-        {board ? (
+        {route.task !== null ? (
+          <TaskPage
+            taskId={route.task}
+            boards={tree?.boards ?? []}
+            me={me}
+            live={live}
+            version={taskVersion}
+            onBack={(boardId) => navigate({ board: boardId, task: null })}
+            onOpen={(task) => navigate({ board: route.board, task })}
+            onBoard={(boardId, task) => boardId !== route.board && navigate({ board: boardId, task }, true)}
+            onDeleted={(boardId) => navigate({ board: boardId, task: null })}
+          />
+        ) : board ? (
           <>
             <header className="board-header">
               <span className={`board-tile board-tile--large bx-tone-${board.board.color}`}>
@@ -312,13 +324,6 @@ export default function App() {
         )}
       </main>
 
-      <TaskDialog
-        taskId={route.task}
-        me={me}
-        version={taskVersion}
-        onClose={() => navigate({ board: route.board, task: null })}
-        onOpen={(task) => navigate({ board: route.board, task })}
-      />
       <Modal
         open={deleting !== null}
         onClose={() => setDeleting(null)}

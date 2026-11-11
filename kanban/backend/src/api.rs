@@ -351,6 +351,26 @@ mod tests {
             .ok(Method::GET, &format!("/tasks/{e}"), Value::Null)
             .await;
         assert_eq!(detail["subtasks"].as_array().unwrap().len(), 3);
+        // s3 still waits on s2, which isn't done.
+        let s3_ref = detail["subtasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == s3)
+            .unwrap()
+            .clone();
+        assert_eq!(s3_ref["waiting_on"], 1);
+        // A task's history.
+        let history = api
+            .ok(Method::GET, &format!("/events?task_id={s2}"), Value::Null)
+            .await;
+        let kinds: Vec<_> = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["task.dependency_added", "task.created"]);
 
         // Deleting the epic keeps its subtasks.
         api.ok(Method::DELETE, &format!("/tasks/{e}"), Value::Null)
@@ -577,6 +597,27 @@ mod tests {
             .unwrap()["id"]
             .as_i64()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ids_are_never_reused() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let first = task(&api, b, "first", json!({})).await;
+        api.ok(Method::DELETE, &format!("/tasks/{first}"), Value::Null)
+            .await;
+        // The newest task was deleted; the next one still gets a new number, and its history is
+        // its own, not the deleted one's.
+        let second = task(&api, b, "second", json!({})).await;
+        assert!(second > first, "{second} reused {first}");
+        let history = api
+            .ok(
+                Method::GET,
+                &format!("/events?task_id={second}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(history.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -143,19 +143,22 @@ pub fn router() -> Router<AppState> {
 #[derive(Deserialize)]
 struct ListQuery {
     board_id: Option<i64>,
+    task_id: Option<i64>,
     limit: Option<i64>,
 }
 
-/// The latest events, newest first; a board's, or all of them.
+/// The latest events, newest first; a board's, a task's, or all of them.
 async fn list(
     _: User,
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<Event>>, ApiError> {
     let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT * FROM events WHERE ?1 IS NULL OR board_id = ?1 ORDER BY id DESC LIMIT ?2",
+        "SELECT * FROM events WHERE (?1 IS NULL OR board_id = ?1) AND (?2 IS NULL OR task_id = ?2)
+         ORDER BY id DESC LIMIT ?3",
     )
     .bind(query.board_id)
+    .bind(query.task_id)
     .bind(query.limit.unwrap_or(50).clamp(1, 500))
     .fetch_all(&state.db)
     .await?;
