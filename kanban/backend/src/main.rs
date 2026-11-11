@@ -7,6 +7,7 @@ mod error;
 mod events;
 mod folders;
 mod patch;
+mod settings;
 mod system;
 mod tasks;
 mod types;

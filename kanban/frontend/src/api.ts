@@ -102,6 +102,19 @@ export type TaskDetail = TypeLook & {
 export type Tree = { folders: Folder[]; boards: Board[] }
 export type BoardView = { board: Board; columns: Column[]; types: TaskType[]; tasks: TaskCard[] }
 
+/** The kanban's own settings, for every board. A limit of `null` is no limit. */
+export type Settings = {
+  /** Agent sessions automations may run at once, in total. */
+  max_agents: number | null
+  /** …for the tasks of any one board. */
+  max_agents_per_board: number | null
+  /** …for any one task. */
+  max_agents_per_task: number | null
+  updated_at: string
+}
+
+export type AgentLimits = Pick<Settings, 'max_agents' | 'max_agents_per_board' | 'max_agents_per_task'>
+
 export type BoardEvent = {
   id: number
   board_id: number | null
@@ -183,6 +196,9 @@ export const api = {
       body: file,
     }),
   deleteAttachment: (id: number) => del(`attachments/${id}`),
+
+  settings: () => request<Settings>('settings'),
+  updateSettings: (changes: Partial<AgentLimits>) => patch<Settings>('settings', changes),
 
   events: (boardId: number) => request<BoardEvent[]>(`events?board_id=${boardId}&limit=50`),
   taskEvents: (taskId: number) => request<BoardEvent[]>(`events?task_id=${taskId}&limit=200`),

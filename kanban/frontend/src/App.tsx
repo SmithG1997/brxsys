@@ -5,6 +5,7 @@ import { ActivityPanel } from './ActivityPanel'
 import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type Tree } from './api'
 import { BoardSettings, type Section } from './BoardSettings'
 import { BoardView } from './BoardView'
+import { KanbanSettings } from './KanbanSettings'
 import { session } from './session'
 import { Sidebar, type Item } from './Sidebar'
 import { TaskPage } from './TaskPage'
@@ -54,6 +55,8 @@ export default function App() {
   const [settingsSection, setSettingsSection] = useState<Section>('general')
   const [adding, setAdding] = useState<number | null>(null)
   const [taskVersion, setTaskVersion] = useState(0)
+  const [kanbanSettingsOpen, setKanbanSettingsOpen] = useState(false)
+  const [settingsVersion, setSettingsVersion] = useState(0)
   const [deleting, setDeleting] = useState<{ id: number; name: string } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<number>>(() => {
     try {
@@ -128,6 +131,7 @@ export default function App() {
           void loadTree()
           void loadBoard()
           setTaskVersion((v) => v + 1)
+          setSettingsVersion((v) => v + 1)
           return
         }
         const { kind, board_id } = message.event
@@ -138,6 +142,7 @@ export default function App() {
           else void loadBoard()
         }
         if (/^(task|comment|attachment|column|type)\./.test(kind)) setTaskVersion((v) => v + 1)
+        if (kind.startsWith('settings.')) setSettingsVersion((v) => v + 1)
       },
       setLive,
       abort.signal,
@@ -218,6 +223,7 @@ export default function App() {
             item.kind === 'folder' ? api.updateFolder(item.id, { parent_id: folder }) : api.updateBoard(item.id, { folder_id: folder }),
           ).then(() => loadTree())
         }
+        onOpenSettings={() => setKanbanSettingsOpen(true)}
       />
 
       <main className="main">
@@ -323,6 +329,8 @@ export default function App() {
           )
         )}
       </main>
+
+      <KanbanSettings open={kanbanSettingsOpen} version={settingsVersion} onClose={() => setKanbanSettingsOpen(false)} />
 
       <Modal
         open={deleting !== null}

@@ -1787,3 +1787,22 @@ body,
 .type-list .bx-select {
   width: 120px;
 }
+
+/* The kanban's settings: limits are short numbers, so their fields stay narrow. */
+.limit-fields {
+  max-width: 360px;
+}
+
+.kb-sidebar-footer .kb-sidebar-link {
+  margin-top: 4px;
+}
+
+/* The settings page inside the system's settings column, which already sets the margins. A little
+   room is kept for the card's shadow, which the iframe would cut off at its edges. */
+.system-settings {
+  padding: 2px 2px 16px;
+}
+
+.system-settings .limit-fields {
+  margin-top: 16px;
+}

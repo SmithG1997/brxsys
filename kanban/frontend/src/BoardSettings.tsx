@@ -86,7 +86,7 @@ export function BoardSettings({ open, section, onSection, board, columns, types,
 
 type Run = (change: () => Promise<unknown>) => Promise<boolean>
 
-function Page({ title, description, children }: { title: string; description: string; children: ReactNode }) {
+export function Page({ title, description, children }: { title: string; description: string; children: ReactNode }) {
   return (
     <section className="settings-section" aria-label={title}>
       <header>

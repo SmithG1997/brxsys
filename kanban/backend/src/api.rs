@@ -3,7 +3,7 @@
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
-use crate::{AppState, attachments, boards, comments, events, folders, tasks, types};
+use crate::{AppState, attachments, boards, comments, events, folders, settings, tasks, types};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -15,6 +15,7 @@ pub fn router(state: AppState) -> Router {
         .merge(attachments::router())
         .merge(types::router())
         .merge(events::router())
+        .merge(settings::router())
         .with_state(state)
 }
 
@@ -647,6 +648,55 @@ mod tests {
                 format!("added #{t} “Ship it” to To do"),
                 "created the board “Dev”".to_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_limits_are_kept() {
+        let api = Api::new().await;
+        let defaults = api.ok(Method::GET, "/settings", Value::Null).await;
+        assert_eq!(
+            (
+                &defaults["max_agents"],
+                &defaults["max_agents_per_board"],
+                &defaults["max_agents_per_task"]
+            ),
+            (&json!(4), &json!(2), &json!(2))
+        );
+
+        // A field left out stays; null removes the limit.
+        let changed = api
+            .ok(
+                Method::PATCH,
+                "/settings",
+                json!({ "max_agents": 8, "max_agents_per_task": null }),
+            )
+            .await;
+        assert_eq!(changed["max_agents"], 8);
+        assert_eq!(changed["max_agents_per_board"], 2);
+        assert!(changed["max_agents_per_task"].is_null());
+        assert_eq!(api.ok(Method::GET, "/settings", Value::Null).await, changed);
+
+        for bad in [
+            json!({ "max_agents": 0 }),
+            json!({ "max_agents_per_board": 101 }),
+        ] {
+            let (status, _) = api.call(Method::PATCH, "/settings", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        let events = api.ok(Method::GET, "/events", Value::Null).await;
+        assert_eq!(
+            events[0]["summary"],
+            "set the agent limits to 8 in total, 2 per board and no limit per task"
+        );
+        // Saving the same values again records nothing.
+        api.ok(Method::PATCH, "/settings", json!({ "max_agents": 8 }))
+            .await;
+        let again = api.ok(Method::GET, "/events", Value::Null).await;
+        assert_eq!(
+            again.as_array().unwrap().len(),
+            events.as_array().unwrap().len()
         );
     }
 }

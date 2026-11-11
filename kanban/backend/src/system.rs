@@ -19,7 +19,10 @@ struct Page<'a> {
 }
 
 /// The pages this app shows in the system: kind, name (settings pages only), path and title.
-const PAGES: &[(&str, Option<&str>, &str, &str)] = &[("page", None, "/", "Kanban")];
+const PAGES: &[(&str, Option<&str>, &str, &str)] = &[
+    ("page", None, "/", "Kanban"),
+    ("settings", Some("agents"), "/settings", "Agents"),
+];
 
 /// Registers the app's pages with the system, and in dev also with a remote one (see
 /// [`targets`]), retrying until each takes them: it may not be up yet, or the dev tunnel may still

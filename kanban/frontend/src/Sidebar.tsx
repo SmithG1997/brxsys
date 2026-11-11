@@ -7,6 +7,7 @@ import {
   FolderPlus,
   Pencil,
   Plus,
+  Settings,
   SquareKanban,
   Trash2,
 } from '@brxsys/ui-kit/icons'
@@ -29,6 +30,8 @@ type Props = {
   onDelete: (item: Item) => void
   /** Moves an item into a folder, or to the top of the tree (`null`). */
   onMove: (item: Item, folder: number | null) => void
+  /** Opens the settings for every board. */
+  onOpenSettings: () => void
 }
 
 /** Pixels per level of nesting. */
@@ -212,6 +215,10 @@ export function Sidebar(props: Props) {
 
       <div className="kb-sidebar-footer">
         <p className="kb-sidebar-hint">Drag boards and folders onto folders.</p>
+        <button type="button" className="kb-sidebar-link" onClick={props.onOpenSettings}>
+          <Settings aria-hidden />
+          Kanban settings
+        </button>
       </div>
     </aside>
   )
