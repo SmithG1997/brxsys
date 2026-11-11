@@ -4,7 +4,8 @@ use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
 use crate::{
-    AppState, attachments, boards, comments, events, folders, pipelines, settings, tasks, types,
+    AppState, attachments, automations, boards, comments, events, folders, pipelines, settings,
+    tasks, types,
 };
 
 pub fn router(state: AppState) -> Router {
@@ -19,6 +20,7 @@ pub fn router(state: AppState) -> Router {
         .merge(events::router())
         .merge(settings::router())
         .merge(pipelines::router())
+        .merge(automations::router())
         .with_state(state)
 }
 
@@ -44,7 +46,9 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use crate::{AppState, events::Events};
+    use std::sync::Arc;
+
+    use crate::{AppState, agent::Agent, automations::Automations, events::Events};
 
     struct Api {
         app: axum::Router,
@@ -59,6 +63,11 @@ mod tests {
                 db,
                 events: Events::new(),
                 files: dir.path().to_path_buf().into(),
+                // Nothing answers there: no test here gets as far as an agent.
+                automations: Arc::new(Automations::new(
+                    Agent::at("http://127.0.0.1:9"),
+                    "kanban".into(),
+                )),
             };
             Self {
                 app: super::router(state),

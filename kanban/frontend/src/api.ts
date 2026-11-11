@@ -40,6 +40,10 @@ export type TaskCard = TypeLook & {
   attachments: number
   /** Tasks it depends on that aren't done. */
   waiting_on: number
+  /** Why it's flagged (an automation failed), if it is. */
+  flag: string | null
+  /** An automation runs for it. */
+  automated: boolean
 }
 
 /** Another task, as a task links to it. */
@@ -97,6 +101,45 @@ export type TaskDetail = TypeLook & {
   attachments: Attachment[]
   /** The kinds of task its board has. */
   types: TaskType[]
+  /** Why it's flagged (an automation failed), if it is. */
+  flag: string | null
+}
+
+export type RunStatus = 'running' | 'succeeded' | 'failed' | 'stopped'
+/** queued: waits for a free agent; waiting: its agent stopped without reporting (e.g. asks). */
+export type StepStatus = 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'stopped'
+
+/** An agent step of a run: one round of a pipeline node, with its session in the agent. */
+export type RunStep = {
+  id: number
+  run_id: number
+  node_id: number
+  name: string
+  round: number
+  status: StepStatus
+  /** The agent package, once started. */
+  agent: string | null
+  session_id: number | null
+  /** The session was deleted from the agent (the task was closed). */
+  session_removed: boolean
+  summary: string
+  created_at: string
+  started_at: string | null
+  ended_at: string | null
+}
+
+/** A run of a column's pipeline for a task. */
+export type Run = {
+  id: number
+  task_id: number
+  column_id: number
+  column_name: string
+  username: string
+  status: RunStatus
+  reason: string
+  started_at: string
+  ended_at: string | null
+  steps: RunStep[]
 }
 
 export type Tree = { folders: Folder[]; boards: Board[] }
@@ -247,6 +290,10 @@ export const api = {
       body: file,
     }),
   deleteAttachment: (id: number) => del(`attachments/${id}`),
+
+  runs: (taskId: number) => request<Run[]>(`tasks/${taskId}/runs`),
+  stopRun: (id: number) => post<void>(`runs/${id}/stop`),
+  clearFlag: (taskId: number) => del(`tasks/${taskId}/flag`),
 
   pipelines: (boardId: number) => request<Pipeline[]>(`boards/${boardId}/pipelines`),
   savePipeline: (columnId: number, pipeline: PipelineInput) =>

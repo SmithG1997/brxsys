@@ -5,9 +5,11 @@ use axum::{extract::FromRequestParts, http::request::Parts};
 
 use crate::error::ApiError;
 
-/// The signed-in user. The board is shared, so the user is only needed to say who did what.
-#[derive(Clone)]
+/// The signed-in user. The board is shared, so the user is only needed to say who did what, and
+/// whose agent sessions the automations they set off run in.
+#[derive(Clone, Debug)]
 pub struct User {
+    pub id: i64,
     pub name: String,
 }
 
@@ -27,6 +29,6 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
         let name = header("x-brxsys-username")
             .filter(|name| !name.is_empty())
             .map_or_else(|| format!("user {id}"), str::to_owned);
-        Ok(Self { name })
+        Ok(Self { id, name })
     }
 }

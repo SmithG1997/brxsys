@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
+brxsys-tool-api = { path = "../../agent/tool-api" }
 futures-util = "0.3.34"
 # TLS for a remote system in dev (see system.rs), with ring as the dev client has it: aws-lc,
 # reqwest's default, would add a C build to the cross-compiled release image.

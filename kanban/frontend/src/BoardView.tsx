@@ -1,5 +1,5 @@
 import { Button, cx, Textarea } from '@brxsys/ui-kit'
-import { Diamond, ListTree, Lock, MessageSquare, Paperclip, Plus } from '@brxsys/ui-kit/icons'
+import { Bot, Diamond, Flag, ListTree, Lock, MessageSquare, Paperclip, Plus } from '@brxsys/ui-kit/icons'
 import { useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { Column, TaskCard } from './api'
 import { lookOf, TypeIcon } from './taskTypes'
@@ -107,6 +107,17 @@ export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, se
                     </span>
                     <span className="card-meta">
                       <span>#{task.id}</span>
+                      {task.flag && (
+                        <span className="card-badge card-badge--flag" title={task.flag}>
+                          <Flag aria-hidden />
+                          flagged
+                        </span>
+                      )}
+                      {task.automated && (
+                        <span className="card-badge card-badge--automated" title="An automation runs for it">
+                          <Bot aria-hidden />
+                        </span>
+                      )}
                       {task.waiting_on > 0 && !column.done && (
                         <span className="card-badge card-badge--waiting" title={`Waiting on ${task.waiting_on} unfinished task(s)`}>
                           <Lock aria-hidden />

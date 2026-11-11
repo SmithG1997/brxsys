@@ -1,5 +1,8 @@
+mod agent;
+mod ai_tools;
 mod api;
 mod attachments;
+mod automations;
 mod boards;
 mod comments;
 mod db;
@@ -30,10 +33,14 @@ pub struct AppState {
     pub events: events::Events,
     /// The data dir, where attachments' files are kept.
     pub files: Arc<PathBuf>,
+    pub automations: Arc<automations::Automations>,
 }
 
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
-    let router = Router::new().nest("/api", api::router(state));
+    // The agent's tools are at the app's root, beside `/api` (see `brxsys-tool-api`).
+    let router = Router::new()
+        .nest("/api", api::router(state.clone()))
+        .merge(ai_tools::router().with_state(state));
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
@@ -82,6 +89,10 @@ async fn main() {
         db,
         events: events::Events::new(),
         files: Arc::new(data_dir.clone()),
+        automations: Arc::new(automations::Automations::new(
+            agent::Agent::from_env(),
+            env::var("BRXSYS_PKG_NAME").unwrap_or_else(|_| "kanban".into()),
+        )),
     };
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -89,6 +100,7 @@ async fn main() {
         .expect("failed to bind listener");
     tracing::info!(%addr, ?static_dir, ?data_dir, "listening");
     tokio::spawn(system::register_pages());
+    tokio::spawn(automations::Automations::follow(state.clone()));
 
     axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())

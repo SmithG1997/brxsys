@@ -32,6 +32,7 @@ RUN case "${TARGETARCH}" in \
     esac \
  && echo "${arch}-unknown-linux-musl" > /rust-target \
  && rustup target add "$(cat /rust-target)"
+COPY agent/tool-api/ /src/agent/tool-api/
 COPY kanban/backend/ /src/kanban/backend/
 WORKDIR /src/kanban/backend
 # The caches are per arch, as both platforms may build at once. Cargo's own lock is outside the

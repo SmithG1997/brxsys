@@ -13,8 +13,8 @@
 //! - `move` and `fail`: the ends. Move the task to a column (the run succeeded or failed), or flag
 //!   it where it is.
 //!
-//! Only the configuration lives here; nothing runs it yet. The editor saves a column's pipeline
-//! whole. The agent package is the only thing a pipeline knows of: a model is one of its names.
+//! Only the configuration lives here; `automations.rs` runs it. The editor saves a column's
+//! pipeline whole. The agent package is the only thing a pipeline knows of: a model is one of its names.
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,7 +45,7 @@ const MAX_ROUNDS: i64 = 20;
 
 const KINDS: &[&str] = &["start", "agent", "join", "move", "fail"];
 
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: i64,
     /// One of [`KINDS`].
@@ -72,7 +72,7 @@ struct NodeRow {
 }
 
 /// A link from one of a node's outputs into another node.
-#[derive(Serialize, FromRow, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, FromRow, Debug, Clone, PartialEq)]
 pub struct Edge {
     #[sqlx(rename = "from_node_id")]
     pub from: i64,
@@ -84,7 +84,7 @@ pub struct Edge {
 }
 
 /// A column's pipeline. A column that never had one has an empty pipeline, which does nothing.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub column_id: i64,
     pub nodes: Vec<Node>,

@@ -1,0 +1,1176 @@
+//! Running the pipelines (see `pipelines.rs`). A task entering a column with a pipeline starts a
+//! run, which keeps a copy of the pipeline and follows it: each agent step it reaches is a step of
+//! the run, done by a session in the agent package (see `agent.rs`), started for the user whose
+//! move set the run off, in their `.automations` folder. The agent reports how a step went with
+//! the kanban's `finish` tool (see `ai_tools.rs`), and the run goes on along that output.
+//!
+//! Runs and steps are kept however they end, a step that ran again in a loop as a step of its
+//! own; only the sessions go, when their task is closed (moved to a done column) or deleted.
+//!
+//! - A step waits in the queue while the agent limits (see `settings.rs`) are reached.
+//! - A step that runs more rounds in one run than its node allows isn't started: the run fails
+//!   there, a hard cutoff the agent never hears of.
+//! - An agent that stops without reporting (e.g. to ask the user something) leaves its step
+//!   waiting; it goes on once the agent reports, whenever that is.
+//! - A failure output that leads nowhere flags the task; a success output that leads nowhere just
+//!   ends that branch. A run whose branches have all ended succeeds.
+//! - A move node ends the run and moves the task, which starts the next column's pipeline; a fail
+//!   node ends it and flags the task. Either stops the run's other branches.
+//! - The task leaving the column some other way stops the run, keeping its sessions.
+//!
+//! Joins: a link into a join is either one that can arrive before the join ever went on (its
+//! source is reachable from the start without passing the join), or one that comes round a loop
+//! through the join itself, such as a fixer's going back to the check. A loop's link makes the
+//! join go on whenever it arrives. Of the others, an "all" join waits for each to arrive, and an
+//! "any" join goes on at the first and lets the rest arrive without going on again; either then
+//! starts afresh, for a loop around the whole join.
+//!
+//! The automations read the events (see `events.rs`), from where they left off, so a move made
+//! while they were busy, or before a restart, is still seen. Everything they do runs one at a
+//! time, under one lock.
+
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{delete, get, post},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::{FromRow, SqliteConnection};
+use tokio::sync::{Mutex, broadcast::error::RecvError};
+
+use crate::{
+    AppState,
+    agent::Agent,
+    boards,
+    error::ApiError,
+    events::{Change, Event, NewEvent},
+    pipelines::{self, Node, Pipeline},
+    settings, tasks,
+    user::User,
+};
+
+/// How often the agents' sessions are checked on.
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+/// A session's title is cut to this.
+const MAX_TITLE: usize = 200;
+/// What the agent's summary is cut to.
+pub const MAX_SUMMARY: usize = 5_000;
+
+/// The statuses of steps that hold an agent or are about to, as SQL; a macro, so queries stay
+/// `&'static str`.
+macro_rules! active {
+    () => {
+        "('queued', 'running', 'waiting')"
+    };
+}
+
+pub struct Automations {
+    pub agent: Agent,
+    /// The kanban's package name, as the agent's tools are named after it.
+    package: String,
+    lock: Mutex<()>,
+}
+
+#[derive(FromRow, Clone, Debug)]
+struct Run {
+    id: i64,
+    task_id: i64,
+    board_id: i64,
+    user_id: i64,
+    username: String,
+    pipeline: String,
+    state: String,
+    status: String,
+}
+
+#[derive(FromRow, Clone, Debug)]
+struct Step {
+    id: i64,
+    run_id: i64,
+    node_id: i64,
+    name: String,
+    status: String,
+    session_id: Option<i64>,
+}
+
+/// Where a run's joins are.
+#[derive(Serialize, Deserialize, Default)]
+struct RunState {
+    #[serde(default)]
+    joins: HashMap<i64, JoinState>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct JoinState {
+    /// The links (source node and output) that arrived since it started afresh.
+    arrived: Vec<(i64, String)>,
+    /// Whether it went on since it started afresh.
+    fired: bool,
+}
+
+/// A run as the task's page shows it.
+#[derive(Serialize, FromRow)]
+pub struct RunView {
+    id: i64,
+    task_id: i64,
+    column_id: i64,
+    column_name: String,
+    username: String,
+    status: String,
+    reason: String,
+    started_at: String,
+    ended_at: Option<String>,
+    #[sqlx(skip)]
+    steps: Vec<StepView>,
+}
+
+#[derive(Serialize, FromRow)]
+pub struct StepView {
+    id: i64,
+    run_id: i64,
+    node_id: i64,
+    name: String,
+    round: i64,
+    status: String,
+    agent: Option<String>,
+    session_id: Option<i64>,
+    session_removed: bool,
+    summary: String,
+    created_at: String,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+}
+
+impl Run {
+    fn user(&self) -> User {
+        User {
+            id: self.user_id,
+            name: self.username.clone(),
+        }
+    }
+
+    fn pipeline(&self) -> Result<Pipeline, ApiError> {
+        serde_json::from_str(&self.pipeline).map_err(ApiError::internal)
+    }
+
+    fn node(&self, id: i64) -> Result<Node, ApiError> {
+        self.pipeline()?
+            .nodes
+            .into_iter()
+            .find(|node| node.id == id)
+            .ok_or_else(|| ApiError::internal(format!("run {} has no node {id}", self.id)))
+    }
+}
+
+impl Automations {
+    pub fn new(agent: Agent, package: String) -> Self {
+        Self {
+            agent,
+            package,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Follows the events for as long as the app runs, and checks on the agents now and then.
+    pub async fn follow(state: AppState) {
+        let mut events = state.events.subscribe();
+        let mut check = tokio::time::interval(CHECK_EVERY);
+        loop {
+            tokio::select! {
+                received = events.recv() => {
+                    if let Err(RecvError::Closed) = received {
+                        return;
+                    }
+                }
+                _ = check.tick() => state.automations.check_agents(&state).await,
+            }
+            state.automations.catch_up(&state).await;
+        }
+    }
+
+    /// Acts on the events since the last one read, then starts what may start.
+    pub async fn catch_up(&self, state: &AppState) {
+        let _lock = self.lock.lock().await;
+        if let Err(err) = self.read_events(state).await {
+            tracing::error!(?err, "automations couldn't read the events");
+        }
+        if let Err(err) = self.schedule(state).await {
+            tracing::error!(?err, "automations couldn't start the queued steps");
+        }
+    }
+
+    async fn read_events(&self, state: &AppState) -> Result<(), ApiError> {
+        loop {
+            let mut conn = state.db.acquire().await?;
+            let last: i64 = sqlx::query_scalar("SELECT last_event FROM automations WHERE id = 1")
+                .fetch_one(&mut *conn)
+                .await?;
+            let events: Vec<Event> = crate::events::after(&mut conn, last, 100).await?;
+            drop(conn);
+            let Some(newest) = events.last().map(|event| event.id) else {
+                return Ok(());
+            };
+            for event in events {
+                if let Err(err) = self.on_event(state, &event).await {
+                    tracing::error!(
+                        event = event.id,
+                        kind = event.kind,
+                        ?err,
+                        "automation failed"
+                    );
+                }
+            }
+            sqlx::query("UPDATE automations SET last_event = ? WHERE id = 1")
+                .bind(newest)
+                .execute(&state.db)
+                .await?;
+        }
+    }
+
+    async fn on_event(&self, state: &AppState, event: &Event) -> Result<(), ApiError> {
+        let Some(task) = event.task_id else {
+            if event.kind == "board.deleted" {
+                self.forget_missing_tasks(state).await?;
+            }
+            return Ok(());
+        };
+        let column = |key: &str| event.data[key].as_i64();
+        match event.kind.as_str() {
+            "task.created" => {
+                if let Some(column) = column("column_id") {
+                    self.enter(state, event, task, column).await?;
+                }
+            }
+            // A move to another board is recorded for both; act on it once.
+            "task.moved" if event.board_id == column("to_board") => {
+                let (Some(from), Some(to)) = (column("from_column"), column("to_column")) else {
+                    return Ok(());
+                };
+                if from != to {
+                    self.leave(state, task, "the task left the column").await?;
+                    self.enter(state, event, task, to).await?;
+                }
+            }
+            "task.deleted" => {
+                self.leave(state, task, "the task was deleted").await?;
+                self.remove_sessions(state, task).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A task entered a column: a done column closes it, and a pipeline starts a run.
+    async fn enter(
+        &self,
+        state: &AppState,
+        event: &Event,
+        task_id: i64,
+        column_id: i64,
+    ) -> Result<(), ApiError> {
+        let mut conn = state.db.acquire().await?;
+        let Ok(task) = tasks::find(&mut conn, task_id).await else {
+            return Ok(());
+        };
+        // It may have moved on since.
+        if task.column_id != column_id {
+            return Ok(());
+        }
+        let column = boards::column(&mut conn, column_id).await?;
+        let pipeline = pipelines::of_column(&mut conn, column_id).await?;
+        drop(conn);
+        if column.done {
+            self.remove_sessions(state, task_id).await?;
+        }
+        let Some(start) = pipeline.nodes.iter().find(|node| node.kind == "start") else {
+            return Ok(());
+        };
+        if !pipeline.edges.iter().any(|edge| edge.from == start.id) {
+            return Ok(());
+        }
+        let Some(user_id) = event.actor_id else {
+            return Ok(());
+        };
+        let user = User {
+            id: user_id,
+            name: event.actor.clone(),
+        };
+
+        let mut change = Change::begin(state, &user).await?;
+        let run_id: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (task_id, board_id, column_id, column_name, user_id, username,
+                 pipeline)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(task_id)
+        .bind(column.board_id)
+        .bind(column_id)
+        .bind(&column.name)
+        .bind(user.id)
+        .bind(&user.name)
+        .bind(serde_json::to_string(&pipeline).map_err(ApiError::internal)?)
+        .fetch_one(change.conn())
+        .await?;
+        change
+            .record(NewEvent {
+                board_id: Some(column.board_id),
+                task_id: Some(task_id),
+                kind: "run.started",
+                summary: format!(
+                    "started the automation of {} for #{task_id} (run {run_id})",
+                    column.name
+                ),
+                data: json!({ "run_id": run_id, "column_id": column_id }),
+            })
+            .await?;
+        change.commit(state).await?;
+        let run = load_run(&state.db, run_id).await?;
+        self.go_on(state, &run, start.id, "next").await?;
+        self.settle(state, run_id).await
+    }
+
+    /// Stops the task's runs that are going on, e.g. as it left their column.
+    async fn leave(&self, state: &AppState, task_id: i64, reason: &str) -> Result<(), ApiError> {
+        let running: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM runs WHERE task_id = ? AND status = 'running'")
+                .bind(task_id)
+                .fetch_all(&state.db)
+                .await?;
+        for run in running {
+            self.end(state, run, "stopped", reason, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Goes on from a node's output: to each node it links to. An output that leads nowhere ends
+    /// its branch, flagging the task when it's a failure.
+    async fn go_on(
+        &self,
+        state: &AppState,
+        run: &Run,
+        from: i64,
+        port: &str,
+    ) -> Result<(), ApiError> {
+        let pipeline = run.pipeline()?;
+        let targets: Vec<i64> = pipeline
+            .edges
+            .iter()
+            .filter(|edge| edge.from == from && edge.port == port)
+            .map(|edge| edge.to)
+            .collect();
+        if targets.is_empty() && port == "failure" {
+            let name = name_of(&pipeline, from);
+            let reason = format!("“{name}” failed");
+            return self
+                .end(state, run.id, "failed", &reason, Some(&reason))
+                .await;
+        }
+        for target in targets {
+            // An earlier target may have ended the run.
+            if load_run(&state.db, run.id).await?.status != "running" {
+                break;
+            }
+            self.arrive(state, run, target, from, port).await?;
+        }
+        Ok(())
+    }
+
+    async fn arrive(
+        &self,
+        state: &AppState,
+        run: &Run,
+        node_id: i64,
+        from: i64,
+        port: &str,
+    ) -> Result<(), ApiError> {
+        let node = run.node(node_id)?;
+        match node.kind.as_str() {
+            "agent" => self.queue(state, run, &node).await,
+            "join" => {
+                if self.join(state, run, &node, from, port).await? {
+                    // Joins lead on to more nodes, maybe other joins: boxed, as it recurses.
+                    Box::pin(self.go_on(state, run, node.id, "next")).await?;
+                }
+                Ok(())
+            }
+            "move" => {
+                let success = node.config["outcome"].as_str() != Some("failure");
+                let mut conn = state.db.acquire().await?;
+                let target = match node.target_column_id {
+                    Some(id) => boards::column(&mut conn, id).await.ok(),
+                    None => None,
+                };
+                drop(conn);
+                let Some(target) = target else {
+                    let reason = "a move had no column to move to".to_owned();
+                    return self
+                        .end(state, run.id, "failed", &reason, Some(&reason))
+                        .await;
+                };
+                let status = if success { "succeeded" } else { "failed" };
+                let reason = format!("moved the task to {}", target.name);
+                self.end(state, run.id, status, &reason, None).await?;
+                let mut change = Change::begin(state, &run.user()).await?;
+                let task = tasks::find(change.conn(), run.task_id).await?;
+                // Moved on already by someone else: leave it there.
+                let started_in: i64 = sqlx::query_scalar("SELECT column_id FROM runs WHERE id = ?")
+                    .bind(run.id)
+                    .fetch_one(change.conn())
+                    .await?;
+                if task.column_id == started_in {
+                    let by = format!(" (automation, run {})", run.id);
+                    tasks::relocate(&mut change, run.task_id, target.id, None, &by).await?;
+                    change.commit(state).await?;
+                }
+                Ok(())
+            }
+            "fail" => {
+                let reason = if node.name.is_empty() || node.name == "Flag the task" {
+                    "the automation flagged it".to_owned()
+                } else {
+                    format!("the automation flagged it: {}", node.name)
+                };
+                self.end(state, run.id, "failed", &reason, Some(&reason))
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A link arrived at a join; whether the join goes on (see the module's docs).
+    async fn join(
+        &self,
+        state: &AppState,
+        run: &Run,
+        join: &Node,
+        from: i64,
+        port: &str,
+    ) -> Result<bool, ApiError> {
+        let pipeline = run.pipeline()?;
+        let before = reachable_without(&pipeline, join.id);
+        let first: HashSet<(i64, String)> = pipeline
+            .edges
+            .iter()
+            .filter(|edge| edge.to == join.id && before.contains(&edge.from))
+            .map(|edge| (edge.from, edge.port.clone()))
+            .collect();
+        let link = (from, port.to_owned());
+        if !first.contains(&link) {
+            return Ok(true);
+        }
+        let mut run_state: RunState =
+            serde_json::from_str(&load_run(&state.db, run.id).await?.state).unwrap_or_default();
+        let at = run_state.joins.entry(join.id).or_default();
+        if !at.arrived.contains(&link) {
+            at.arrived.push(link);
+        }
+        let all_in = first.iter().all(|link| at.arrived.contains(link));
+        let goes_on = if join.config["mode"].as_str() == Some("any") {
+            !std::mem::replace(&mut at.fired, true)
+        } else {
+            all_in
+        };
+        if all_in {
+            *at = JoinState::default();
+        }
+        sqlx::query("UPDATE runs SET state = ? WHERE id = ?")
+            .bind(serde_json::to_string(&run_state).map_err(ApiError::internal)?)
+            .bind(run.id)
+            .execute(&state.db)
+            .await?;
+        Ok(goes_on)
+    }
+
+    /// Puts an agent step in the queue, unless the node has run all its rounds: then the run
+    /// fails.
+    async fn queue(&self, state: &AppState, run: &Run, node: &Node) -> Result<(), ApiError> {
+        let rounds: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM run_steps WHERE run_id = ? AND node_id = ?")
+                .bind(run.id)
+                .bind(node.id)
+                .fetch_one(&state.db)
+                .await?;
+        let max = node.config["max_rounds"].as_i64().unwrap_or(3);
+        if rounds >= max {
+            let reason = format!(
+                "“{}” reached its limit of {max} round{}",
+                node.name,
+                if max == 1 { "" } else { "s" }
+            );
+            return self
+                .end(state, run.id, "failed", &reason, Some(&reason))
+                .await;
+        }
+        sqlx::query("INSERT INTO run_steps (run_id, node_id, name, round) VALUES (?, ?, ?, ?)")
+            .bind(run.id)
+            .bind(node.id)
+            .bind(&node.name)
+            .bind(rounds + 1)
+            .execute(&state.db)
+            .await?;
+        Ok(())
+    }
+
+    /// Starts the queued steps, oldest first, as far as the agent limits allow.
+    async fn schedule(&self, state: &AppState) -> Result<(), ApiError> {
+        let queued: Vec<Step> = sqlx::query_as(
+            "SELECT id, run_id, node_id, name, status, session_id FROM run_steps
+             WHERE status = 'queued' ORDER BY id",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        for step in queued {
+            let run = load_run(&state.db, step.run_id).await?;
+            if run.status != "running" {
+                continue;
+            }
+            let mut conn = state.db.acquire().await?;
+            let limits = settings::load(&mut conn).await?;
+            let (total, on_board, on_task): (i64, i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*), COALESCE(SUM(r.board_id = ?), 0), COALESCE(SUM(r.task_id = ?), 0)
+                 FROM run_steps s JOIN runs r ON r.id = s.run_id
+                 WHERE s.status IN ('running', 'waiting')",
+            )
+            .bind(run.board_id)
+            .bind(run.task_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            drop(conn);
+            if limits.allows_another(total, on_board, on_task) {
+                self.start_step(state, &run, &step).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_step(&self, state: &AppState, run: &Run, step: &Step) -> Result<(), ApiError> {
+        let node = run.node(step.node_id)?;
+        let (title, text) = self.brief(state, run, step, &node).await?;
+        let model = node.config["model"].as_str().unwrap_or_default();
+        let approvals = match node.config["approvals"].as_str() {
+            Some("ask") => "normal",
+            _ => "relaxed",
+        };
+        let started = self
+            .agent
+            .start(run.user_id, &title, &text, model, approvals)
+            .await;
+        let mut change = Change::begin(state, &run.user()).await?;
+        let (status, summary, session) = match &started {
+            Ok(started) => ("running", String::new(), Some(started.id)),
+            Err(err) => ("failed", format!("couldn't start: {err}"), None),
+        };
+        sqlx::query(
+            "UPDATE run_steps SET status = ?, summary = ?, agent = ?, session_id = ?,
+                 started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 ended_at = CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(&summary)
+        .bind(&self.agent.package)
+        .bind(session)
+        .bind(session.is_none())
+        .bind(step.id)
+        .execute(change.conn())
+        .await?;
+        let said = match &started {
+            Ok(started) => format!("started “{}” (session {})", step.name, started.id),
+            Err(_) => format!("couldn't start “{}”", step.name),
+        };
+        record_step(&mut change, run, step, &said).await?;
+        change.commit(state).await?;
+        if let Err(err) = started {
+            // The agent can't be reached, or has no model: no use going on.
+            let reason = format!("couldn't start “{}”: {err}", step.name);
+            self.end(state, run.id, "failed", &reason, Some(&reason))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The session's title, and its first message: the step's prompt, then where it stands.
+    async fn brief(
+        &self,
+        state: &AppState,
+        run: &Run,
+        step: &Step,
+        node: &Node,
+    ) -> Result<(String, String), ApiError> {
+        let mut conn = state.db.acquire().await?;
+        let task = tasks::find(&mut conn, run.task_id).await?;
+        let column = boards::column(&mut conn, task.column_id).await?;
+        let board = boards::find(&mut conn, task.board_id).await?;
+        let earlier: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT session_id, name, status FROM run_steps
+             WHERE run_id = ? AND id < ? AND session_id IS NOT NULL ORDER BY id",
+        )
+        .bind(run.id)
+        .bind(step.id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let title: String = format!("#{} {} · {}", task.id, task.title, step.name)
+            .chars()
+            .take(MAX_TITLE)
+            .collect();
+        let tool = |name: &str| format!("`{}_{name}`", self.package);
+        let mut text = String::new();
+        let prompt = node.config["prompt"].as_str().unwrap_or_default().trim();
+        if !prompt.is_empty() {
+            text += prompt;
+            text += "\n\n---\n\n";
+        }
+        text += &format!(
+            "You're the step “{}” of an automation on the kanban, for task #{} “{}”, in {} on \
+             the board “{}”.\n\n- Read the task with {}.\n- This is run {} of the automation: {} \
+             shows its steps so far, their sessions and what they reported, e.g. to see whether \
+             it goes round in a loop.\n",
+            step.name,
+            task.id,
+            task.title,
+            column.name,
+            board.name,
+            tool("task"),
+            run.id,
+            tool("run"),
+        );
+        if !earlier.is_empty() {
+            let list: Vec<String> = earlier
+                .iter()
+                .map(|(id, name, status)| format!("{id} (“{name}”, {status})"))
+                .collect();
+            text += &format!(
+                "- Sessions of the earlier steps of this run: {}. Read one with `sessions_read`.\n",
+                list.join(", ")
+            );
+        }
+        text += &format!(
+            "\nWhen you're done, report how it went with {}: success or failure, and a short \
+             summary. If you need the user's answer first, ask and stop; report once they've \
+             answered.",
+            tool("finish")
+        );
+        Ok((title, text))
+    }
+
+    /// The agent reports how the step of a session went; the run goes on along that output.
+    pub async fn finish(
+        &self,
+        state: &AppState,
+        session: i64,
+        caller: &crate::ai_tools::Caller,
+        success: bool,
+        summary: &str,
+    ) -> Result<String, String> {
+        let _lock = self.lock.lock().await;
+        let result = self
+            .finish_step(state, session, caller, success, summary)
+            .await;
+        if let Err(err) = self.schedule(state).await {
+            tracing::error!(?err, "automations couldn't start the queued steps");
+        }
+        result.map_err(|err| match err {
+            ApiError::BadRequest(message) | ApiError::Conflict(message) => message,
+            err => {
+                tracing::error!(?err, "couldn't finish a step");
+                "the kanban couldn't take it; try again".into()
+            }
+        })
+    }
+
+    async fn finish_step(
+        &self,
+        state: &AppState,
+        session: i64,
+        caller: &crate::ai_tools::Caller,
+        success: bool,
+        summary: &str,
+    ) -> Result<String, ApiError> {
+        let step: Option<Step> = sqlx::query_as(
+            "SELECT s.id, s.run_id, s.node_id, s.name, s.status, s.session_id
+             FROM run_steps s JOIN runs r ON r.id = s.run_id
+             WHERE s.session_id = ? AND s.agent = ? AND s.status IN ('running', 'waiting')
+                 AND r.status = 'running'
+             ORDER BY s.id DESC LIMIT 1",
+        )
+        .bind(session)
+        .bind(&self.agent.package)
+        .fetch_optional(&state.db)
+        .await?;
+        let Some(step) = step else {
+            return Err(ApiError::Conflict(
+                "this session isn't a step of an automation that's going on, so there's nothing \
+                 to report"
+                    .into(),
+            ));
+        };
+        let run = load_run(&state.db, step.run_id).await?;
+        if !caller.may_act_for(&self.agent.package, run.user_id) {
+            return Err(ApiError::Conflict("this session isn't the caller's".into()));
+        }
+        let status = if success { "succeeded" } else { "failed" };
+        let summary: String = summary.trim().chars().take(MAX_SUMMARY).collect();
+        let mut change = Change::begin(state, &run.user()).await?;
+        sqlx::query(
+            "UPDATE run_steps SET status = ?, summary = ?,
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(&summary)
+        .bind(step.id)
+        .execute(change.conn())
+        .await?;
+        let said = format!("“{}” {}", step.name, status);
+        record_step(&mut change, &run, &step, &said).await?;
+        change.commit(state).await?;
+        let port = if success { "success" } else { "failure" };
+        self.go_on(state, &run, step.node_id, port).await?;
+        self.settle(state, run.id).await?;
+        Ok(format!(
+            "Reported: {status}. The automation goes on from here; you're done."
+        ))
+    }
+
+    /// Ends a run once nothing of it is going on any more: all its branches have ended.
+    async fn settle(&self, state: &AppState, run_id: i64) -> Result<(), ApiError> {
+        let run = load_run(&state.db, run_id).await?;
+        if run.status != "running" {
+            return Ok(());
+        }
+        let active: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(*) FROM run_steps WHERE run_id = ? AND status IN ",
+            active!()
+        ))
+        .bind(run_id)
+        .fetch_one(&state.db)
+        .await?;
+        if active == 0 {
+            self.end(state, run_id, "succeeded", "all its steps are done", None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Ends a run that's going on: stops its steps (keeping their sessions), and flags the task
+    /// with `flag` if given. A closed task's sessions go too.
+    async fn end(
+        &self,
+        state: &AppState,
+        run_id: i64,
+        status: &str,
+        reason: &str,
+        flag: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let run = load_run(&state.db, run_id).await?;
+        if run.status != "running" {
+            return Ok(());
+        }
+        let active: Vec<Step> = sqlx::query_as(concat!(
+            "SELECT id, run_id, node_id, name, status, session_id FROM run_steps
+             WHERE run_id = ? AND status IN ",
+            active!()
+        ))
+        .bind(run_id)
+        .fetch_all(&state.db)
+        .await?;
+        for step in &active {
+            if let Some(session) = step.session_id
+                && let Err(err) = self.agent.stop(run.user_id, session).await
+            {
+                tracing::warn!(session, %err, "couldn't stop an agent");
+            }
+        }
+
+        let mut change = Change::begin(state, &run.user()).await?;
+        sqlx::query(concat!(
+            "UPDATE run_steps SET status = 'stopped',
+                 summary = CASE WHEN summary = '' THEN 'the run ended' ELSE summary END,
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE run_id = ? AND status IN ",
+            active!()
+        ))
+        .bind(run_id)
+        .execute(change.conn())
+        .await?;
+        sqlx::query(
+            "UPDATE runs SET status = ?, reason = ?,
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(reason)
+        .bind(run_id)
+        .execute(change.conn())
+        .await?;
+        let task = tasks::find(change.conn(), run.task_id).await.ok();
+        change
+            .record(NewEvent {
+                board_id: Some(task.as_ref().map_or(run.board_id, |task| task.board_id)),
+                task_id: Some(run.task_id),
+                kind: "run.ended",
+                summary: format!("run {run_id} of #{} {status}: {reason}", run.task_id),
+                data: json!({ "run_id": run_id, "status": status }),
+            })
+            .await?;
+        if let (Some(flag), Some(task)) = (flag, &task) {
+            sqlx::query("UPDATE tasks SET flag = ? WHERE id = ?")
+                .bind(flag)
+                .bind(task.id)
+                .execute(change.conn())
+                .await?;
+            change
+                .record(NewEvent {
+                    board_id: Some(task.board_id),
+                    task_id: Some(task.id),
+                    kind: "task.flagged",
+                    summary: format!("flagged #{} “{}”: {flag}", task.id, task.title),
+                    data: json!({ "run_id": run_id, "flag": flag }),
+                })
+                .await?;
+        }
+        change.commit(state).await?;
+
+        let closed = match &task {
+            None => true,
+            Some(task) => {
+                let mut conn = state.db.acquire().await?;
+                boards::column(&mut conn, task.column_id).await?.done
+            }
+        };
+        if closed {
+            self.remove_sessions(state, run.task_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the sessions of the task's runs from the agent. The steps keep their ids.
+    async fn remove_sessions(&self, state: &AppState, task_id: i64) -> Result<(), ApiError> {
+        let sessions: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT s.id, s.session_id, r.user_id FROM run_steps s JOIN runs r ON r.id = s.run_id
+             WHERE r.task_id = ? AND s.session_id IS NOT NULL AND NOT s.session_removed",
+        )
+        .bind(task_id)
+        .fetch_all(&state.db)
+        .await?;
+        for (step, session, user) in sessions {
+            match self.agent.delete(user, session).await {
+                Ok(()) => {
+                    sqlx::query("UPDATE run_steps SET session_removed = 1 WHERE id = ?")
+                        .bind(step)
+                        .execute(&state.db)
+                        .await?;
+                }
+                Err(err) => tracing::warn!(session, %err, "couldn't delete an agent's session"),
+            }
+        }
+        Ok(())
+    }
+
+    /// After a board is deleted with its tasks: stops their runs and removes their sessions.
+    async fn forget_missing_tasks(&self, state: &AppState) -> Result<(), ApiError> {
+        let gone: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT r.task_id FROM runs r JOIN run_steps s ON s.run_id = r.id
+             WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = r.task_id)
+                 AND (r.status = 'running' OR (s.session_id IS NOT NULL AND NOT s.session_removed))",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        for task in gone {
+            self.leave(state, task, "the task was deleted").await?;
+            self.remove_sessions(state, task).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks the agent about the sessions of steps that run or wait: one that stopped without
+    /// reporting waits (it's likely asking the user), one that's going again runs, and one
+    /// that's gone stops its step.
+    async fn check_agents(&self, state: &AppState) {
+        let _lock = self.lock.lock().await;
+        if let Err(err) = self.check(state).await {
+            tracing::error!(?err, "automations couldn't check on the agents");
+        }
+    }
+
+    async fn check(&self, state: &AppState) -> Result<(), ApiError> {
+        let steps: Vec<Step> = sqlx::query_as(
+            "SELECT id, run_id, node_id, name, status, session_id FROM run_steps
+             WHERE status IN ('running', 'waiting') AND session_id IS NOT NULL",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        for step in steps {
+            let run = load_run(&state.db, step.run_id).await?;
+            let Some(session) = step.session_id else {
+                continue;
+            };
+            let status = match self.agent.status(run.user_id, session).await {
+                Ok(status) => status,
+                Err(err) => {
+                    tracing::debug!(session, %err, "couldn't ask the agent");
+                    continue;
+                }
+            };
+            let (now, said) = match status {
+                None => {
+                    let reason = format!("the session of “{}” was deleted", step.name);
+                    self.end(state, run.id, "stopped", &reason, None).await?;
+                    continue;
+                }
+                Some(status) if status.running && step.status == "waiting" => {
+                    ("running", format!("“{}” is working again", step.name))
+                }
+                Some(status) if !status.running && step.status == "running" => (
+                    "waiting",
+                    format!(
+                        "“{}” stopped without reporting; it may wait for an answer",
+                        step.name
+                    ),
+                ),
+                Some(_) => continue,
+            };
+            let mut change = Change::begin(state, &run.user()).await?;
+            sqlx::query(
+                "UPDATE run_steps SET status = ? WHERE id = ? AND status IN ('running', 'waiting')",
+            )
+            .bind(now)
+            .bind(step.id)
+            .execute(change.conn())
+            .await?;
+            record_step(&mut change, &run, &step, &said).await?;
+            change.commit(state).await?;
+        }
+        self.schedule(state).await
+    }
+
+    /// Stops a run by hand; its sessions stay.
+    async fn stop_run(&self, state: &AppState, run_id: i64, user: &User) -> Result<(), ApiError> {
+        let _lock = self.lock.lock().await;
+        let run = load_run(&state.db, run_id).await?;
+        if run.status != "running" {
+            return Err(ApiError::Conflict("the run has ended already".into()));
+        }
+        self.end(
+            state,
+            run_id,
+            "stopped",
+            &format!("stopped by {}", user.name),
+            None,
+        )
+        .await?;
+        self.schedule(state).await
+    }
+}
+
+async fn load_run(db: &sqlx::SqlitePool, id: i64) -> Result<Run, ApiError> {
+    sqlx::query_as(
+        "SELECT id, task_id, board_id, user_id, username, pipeline, state, status
+         FROM runs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+async fn record_step(
+    change: &mut Change,
+    run: &Run,
+    step: &Step,
+    said: &str,
+) -> Result<(), ApiError> {
+    let board: Option<i64> = sqlx::query_scalar("SELECT board_id FROM tasks WHERE id = ?")
+        .bind(run.task_id)
+        .fetch_optional(change.conn())
+        .await?;
+    change
+        .record(NewEvent {
+            board_id: Some(board.unwrap_or(run.board_id)),
+            task_id: Some(run.task_id),
+            kind: "run.step",
+            summary: format!("#{}: {said}", run.task_id),
+            data: json!({ "run_id": run.id, "step_id": step.id }),
+        })
+        .await
+}
+
+fn name_of(pipeline: &Pipeline, id: i64) -> String {
+    pipeline
+        .nodes
+        .iter()
+        .find(|node| node.id == id)
+        .map_or_else(|| format!("node {id}"), |node| node.name.clone())
+}
+
+/// The nodes reachable from the start without passing `except`.
+fn reachable_without(pipeline: &Pipeline, except: i64) -> HashSet<i64> {
+    let mut seen = HashSet::new();
+    let mut next: Vec<i64> = pipeline
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "start")
+        .map(|node| node.id)
+        .collect();
+    while let Some(node) = next.pop() {
+        if node == except || !seen.insert(node) {
+            continue;
+        }
+        next.extend(
+            pipeline
+                .edges
+                .iter()
+                .filter(|e| e.from == node)
+                .map(|e| e.to),
+        );
+    }
+    seen
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/tasks/{id}/runs", get(of_task))
+        .route("/runs/{id}/stop", post(stop))
+        .route("/tasks/{id}/flag", delete(clear_flag))
+}
+
+/// The task's runs, newest first, with their steps.
+pub async fn runs_of_task(
+    conn: &mut SqliteConnection,
+    task_id: i64,
+) -> Result<Vec<RunView>, ApiError> {
+    let mut runs: Vec<RunView> = sqlx::query_as(
+        "SELECT id, task_id, column_id, column_name, username, status, reason, started_at,
+             ended_at
+         FROM runs WHERE task_id = ? ORDER BY id DESC",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let steps: Vec<StepView> = sqlx::query_as(
+        "SELECT s.id, s.run_id, s.node_id, s.name, s.round, s.status, s.agent, s.session_id,
+             s.session_removed, s.summary, s.created_at, s.started_at, s.ended_at
+         FROM run_steps s JOIN runs r ON r.id = s.run_id
+         WHERE r.task_id = ? ORDER BY s.id",
+    )
+    .bind(task_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for step in steps {
+        if let Some(run) = runs.iter_mut().find(|run| run.id == step.run_id) {
+            run.steps.push(step);
+        }
+    }
+    Ok(runs)
+}
+
+/// One run, by id.
+pub async fn run_view(conn: &mut SqliteConnection, id: i64) -> Result<RunView, ApiError> {
+    let task: i64 = sqlx::query_scalar("SELECT task_id FROM runs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    runs_of_task(conn, task)
+        .await?
+        .into_iter()
+        .find(|run| run.id == id)
+        .ok_or(ApiError::NotFound)
+}
+
+async fn of_task(
+    _: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<RunView>>, ApiError> {
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(runs_of_task(&mut conn, id).await?))
+}
+
+async fn stop(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    state.automations.stop_run(&state, id, &user).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_flag(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let mut change = Change::begin(&state, &user).await?;
+    let task = tasks::find(change.conn(), id).await?;
+    if task.flag.is_none() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    sqlx::query("UPDATE tasks SET flag = NULL WHERE id = ?")
+        .bind(id)
+        .execute(change.conn())
+        .await?;
+    change
+        .record(NewEvent {
+            board_id: Some(task.board_id),
+            task_id: Some(id),
+            kind: "task.unflagged",
+            summary: format!("cleared the flag of #{id} “{}”", task.title),
+            data: json!({}),
+        })
+        .await?;
+    change.commit(&state).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipelines::Edge;
+
+    fn node(id: i64, kind: &str) -> Node {
+        Node {
+            id,
+            kind: kind.into(),
+            name: format!("n{id}"),
+            x: 0.0,
+            y: 0.0,
+            config: json!({}),
+            target_column_id: None,
+        }
+    }
+
+    fn edge(from: i64, to: i64) -> Edge {
+        Edge {
+            from,
+            port: "next".into(),
+            to,
+        }
+    }
+
+    #[test]
+    fn a_join_tells_first_links_from_loops() {
+        // start 1 → impl 2 → join 3 → check 4 → fixer 5 → join 3.
+        let pipeline = Pipeline {
+            column_id: 1,
+            nodes: vec![
+                node(1, "start"),
+                node(2, "agent"),
+                node(3, "join"),
+                node(4, "agent"),
+                node(5, "agent"),
+            ],
+            edges: vec![edge(1, 2), edge(2, 3), edge(3, 4), edge(4, 5), edge(5, 3)],
+            updated_at: None,
+        };
+        let before = reachable_without(&pipeline, 3);
+        assert_eq!(before, HashSet::from([1, 2]));
+    }
+}

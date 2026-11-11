@@ -51,6 +51,10 @@ pub struct TaskCard {
     pub attachments: i64,
     /// Tasks it depends on that aren't done yet.
     pub waiting_on: i64,
+    /// Why it's flagged, if it is.
+    pub flag: Option<String>,
+    /// Whether an automation runs for it.
+    pub automated: bool,
 }
 
 #[derive(Serialize, FromRow, Debug, Clone)]
@@ -66,6 +70,8 @@ pub struct Task {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    /// Why it's flagged (a run of its pipeline failed); `None` when it isn't.
+    pub flag: Option<String>,
 }
 
 /// Another task, as a task's page links to it.
@@ -150,7 +156,10 @@ pub async fn cards(conn: &mut SqliteConnection, board_id: i64) -> Result<Vec<Tas
              (SELECT COUNT(*) FROM attachments a WHERE a.task_id = t.id) AS attachments,
              (SELECT COUNT(*) FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
                  JOIN columns oc ON oc.id = o.column_id
-                 WHERE d.task_id = t.id AND NOT oc.done) AS waiting_on
+                 WHERE d.task_id = t.id AND NOT oc.done) AS waiting_on,
+             t.flag,
+             EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status = 'running')
+                 AS automated
          FROM tasks t JOIN columns c ON c.id = t.column_id
              JOIN task_types ty ON ty.id = t.type_id
              LEFT JOIN tasks p ON p.id = t.parent_id LEFT JOIN task_types pty ON pty.id = p.type_id
@@ -461,14 +470,28 @@ async fn move_task(
     Json(body): Json<Move>,
 ) -> Result<Json<Task>, ApiError> {
     let mut change = Change::begin(&state, &user).await?;
+    let task = relocate(&mut change, id, body.column_id, Some(body.index), "").await?;
+    change.commit(&state).await?;
+    Ok(Json(task))
+}
+
+/// Moves a task to a column of any board, at `index` (the bottom when `None`), and records it;
+/// `by` is added to the event's summary. Leaving its column clears its flag.
+pub async fn relocate(
+    change: &mut Change,
+    id: i64,
+    column_id: i64,
+    index: Option<usize>,
+    by: &str,
+) -> Result<Task, ApiError> {
     let before = find(change.conn(), id).await?;
-    let column = boards::column(change.conn(), body.column_id)
+    let column = boards::column(change.conn(), column_id)
         .await
-        .map_err(|_| ApiError::BadRequest(format!("there's no column {}", body.column_id)))?;
+        .map_err(|_| ApiError::BadRequest(format!("there's no column {column_id}")))?;
     let mut order = column_order(change.conn(), column.id, Some(id)).await?;
-    let index = body.index.min(order.len());
+    let index = index.unwrap_or(usize::MAX).min(order.len());
     if column.id == before.column_id && before.position == index as i64 {
-        return Ok(Json(before));
+        return Ok(before);
     }
     order.insert(index, id);
     // On another board, it takes that board's type of the same name, else its default.
@@ -479,6 +502,7 @@ async fn move_task(
     };
     sqlx::query(
         "UPDATE tasks SET column_id = ?2, board_id = ?3, type_id = ?4,
+             flag = CASE WHEN column_id = ?2 THEN flag END,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1",
     )
@@ -503,6 +527,7 @@ async fn move_task(
         let board = boards::find(change.conn(), column.board_id).await?;
         summary += &format!(" on “{}”", board.name);
     }
+    summary += by;
     let data = json!({
         "from_board": before.board_id, "to_board": column.board_id,
         "from_column": before.column_id, "to_column": column.id, "index": index,
@@ -528,9 +553,7 @@ async fn move_task(
             })
             .await?;
     }
-    let task = find(change.conn(), id).await?;
-    change.commit(&state).await?;
-    Ok(Json(task))
+    find(change.conn(), id).await
 }
 
 /// Deletes a task with its comments and files. Its subtasks stay, as tasks of their own.
@@ -652,6 +675,67 @@ async fn remove_dependency(
         .await?;
     change.commit(&state).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where a task is and what it's tied to, as lines of Markdown, for the agent.
+pub async fn describe(conn: &mut SqliteConnection, task: &Task) -> Result<String, ApiError> {
+    let this = reference(conn, task.id).await?;
+    let mut text = format!(
+        "{} in {} on the board “{}”{}.\n",
+        this.type_name,
+        this.column_name,
+        this.board_name,
+        if this.done { " (done)" } else { "" }
+    );
+    let line = |task: &TaskRef| {
+        format!(
+            "- #{} {} ({}, {}{})\n",
+            task.id,
+            task.title,
+            task.type_name,
+            task.column_name,
+            if task.done { ", done" } else { "" }
+        )
+    };
+    if let Some(parent) = task.parent_id {
+        text += &format!("Subtask of:\n{}", line(&reference(conn, parent).await?));
+    }
+    let lists: [(&str, Vec<TaskRef>); 3] = [
+        (
+            "Subtasks",
+            sqlx::query_as(refs!("WHERE t.parent_id = ? ORDER BY c.done, t.id"))
+                .bind(task.id)
+                .fetch_all(&mut *conn)
+                .await?,
+        ),
+        (
+            "Waits on",
+            sqlx::query_as(refs!(
+                "JOIN task_dependencies d ON d.depends_on = t.id WHERE d.task_id = ? ORDER BY t.id"
+            ))
+            .bind(task.id)
+            .fetch_all(&mut *conn)
+            .await?,
+        ),
+        (
+            "Blocks",
+            sqlx::query_as(refs!(
+                "JOIN task_dependencies d ON d.task_id = t.id WHERE d.depends_on = ? ORDER BY t.id"
+            ))
+            .bind(task.id)
+            .fetch_all(&mut *conn)
+            .await?,
+        ),
+    ];
+    for (title, tasks) in lists {
+        if !tasks.is_empty() {
+            text += &format!("{title}:\n");
+            for task in &tasks {
+                text += &line(task);
+            }
+        }
+    }
+    Ok(text)
 }
 
 pub async fn find(conn: &mut SqliteConnection, id: i64) -> Result<Task, ApiError> {

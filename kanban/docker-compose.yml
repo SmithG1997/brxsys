@@ -32,6 +32,8 @@ services:
       BRXSYS_PUBLIC_PATH: /pkg/dev_kanban/
       BRXSYS_URL: http://brxsys-system:8080
       BRXSYS_TOKEN: ${BRXSYS_API_TOKEN:-}
+      # The agent package that runs the automations' steps: the tunnelled one in dev.
+      AGENT_PACKAGE: ${AGENT_PACKAGE:-dev_agent}
       # The remote system it's also tunnelled into, if any: its pages are registered there too.
       BRXSYS_DEV_REMOTE_URL: ${BRXSYS_REMOTE_URL:-}
       BRXSYS_DEV_REMOTE_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}

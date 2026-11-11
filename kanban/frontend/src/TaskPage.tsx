@@ -7,10 +7,12 @@ import {
   Diamond,
   Ellipsis,
   FileText,
+  Flag,
   Link2,
   Lock,
   Pencil,
   Plus,
+  SquareArrowOutUpRight,
   Trash2,
   X,
 } from '@brxsys/ui-kit/icons'
@@ -23,6 +25,8 @@ import {
   type BoardEvent,
   type Column,
   type Comment,
+  type Run,
+  type RunStep,
   type TaskDetail,
   type TaskRef,
 } from './api'
@@ -60,6 +64,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
   const [task, setTask] = useState<TaskDetail | null>(null)
   const [columns, setColumns] = useState<Column[]>([])
   const [events, setEvents] = useState<BoardEvent[]>([])
+  const [runs, setRuns] = useState<Run[]>([])
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState<string | null>(null)
   const [picking, setPicking] = useState<Picking>(null)
@@ -87,9 +92,10 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
   }, [taskId])
 
   const load = async () => {
-    const [loaded, history] = await Promise.all([api.task(taskId), api.taskEvents(taskId)])
+    const [loaded, history, taskRuns] = await Promise.all([api.task(taskId), api.taskEvents(taskId), api.runs(taskId)])
     setTask(loaded)
     setEvents(history)
+    setRuns(taskRuns)
     if (!titleFocused.current) setTitle(loaded.title)
     return loaded
   }
@@ -232,6 +238,15 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
 
       <div className="task-columns">
         <div className="task-main">
+          {task.flag && (
+            <div className="flagged" role="status">
+              <Flag aria-hidden />
+              <p>{task.flag}</p>
+              <Button size="sm" variant="ghost" onClick={() => void act(() => api.clearFlag(task.id))}>
+                Clear
+              </Button>
+            </div>
+          )}
           {waiting.length > 0 && (
             <div className="waiting" role="status">
               <Lock aria-hidden />
@@ -354,6 +369,18 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
               </li>
             </ul>
           </Section>
+
+          {runs.length > 0 && (
+            <Section title="Automation runs" count={`${runs.length}`}>
+              <ul className="runs">
+                {runs.map((run) => (
+                  <li key={run.id}>
+                    <RunItem run={run} onStop={() => void act(() => api.stopRun(run.id))} />
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          )}
 
           <Section
             title="Activity"
@@ -599,6 +626,65 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
           </>
         }
       />
+    </div>
+  )
+}
+
+const runTone = { running: 'blue', succeeded: 'green', failed: 'rose', stopped: 'neutral' } as const
+const stepTone = { ...runTone, queued: 'neutral', waiting: 'peach' } as const
+
+/** A run: how it went, and its steps with their sessions. */
+function RunItem({ run, onStop }: { run: Run; onStop: () => void }) {
+  return (
+    <div className={cx('run', `run--${run.status}`)} aria-label={`Run ${run.id}`}>
+      <div className="run-head">
+        <Pill tone={runTone[run.status]}>{run.status}</Pill>
+        <span className="run-title">
+          Run {run.id} · {run.column_name}
+        </span>
+        <span className="run-when">
+          {run.username} · {formatTimeAgo(run.started_at)}
+        </span>
+        {run.status === 'running' && (
+          <Button size="sm" variant="ghost" onClick={onStop}>
+            Stop
+          </Button>
+        )}
+      </div>
+      {run.reason && run.status !== 'running' && <p className="run-reason">{run.reason}</p>}
+      {run.steps.length > 0 && (
+        <ol className="run-steps">
+          {run.steps.map((step) => (
+            <li key={step.id}>
+              <StepRow step={step} />
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  )
+}
+
+function StepRow({ step }: { step: RunStep }) {
+  const session =
+    step.session_id !== null && step.agent && !step.session_removed ? `/pages/${step.agent}/#${step.session_id}` : null
+  return (
+    <div className="run-step">
+      <span className={cx('step-dot', `bx-tone-${stepTone[step.status]}`)} aria-hidden />
+      <span className="step-name">
+        {step.name}
+        {step.round > 1 && <span className="step-round"> · round {step.round}</span>}
+      </span>
+      <span className="step-status">{step.status}</span>
+      {session ? (
+        <a className="step-session" href={session} target="_top" title={`Open session ${step.session_id}`}>
+          <SquareArrowOutUpRight aria-hidden />
+          {step.session_id}
+        </a>
+      ) : (
+        step.session_id !== null && <span className="step-session step-session--gone">{step.session_id}</span>
+      )}
+      {step.summary && <p className="step-summary">{step.summary}</p>}
     </div>
   )
 }

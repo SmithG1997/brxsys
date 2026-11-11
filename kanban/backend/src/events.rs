@@ -29,6 +29,9 @@ pub struct Event {
     pub summary: String,
     pub data: Value,
     pub actor: String,
+    /// The system's id of the user, when known.
+    #[serde(skip)]
+    pub actor_id: Option<i64>,
     pub at: String,
 }
 
@@ -41,6 +44,7 @@ struct EventRow {
     summary: String,
     data: String,
     actor: String,
+    actor_id: Option<i64>,
     at: String,
 }
 
@@ -54,6 +58,7 @@ impl From<EventRow> for Event {
             summary: row.summary,
             data: serde_json::from_str(&row.data).unwrap_or(Value::Null),
             actor: row.actor,
+            actor_id: row.actor_id,
             at: row.at,
         }
     }
@@ -95,6 +100,7 @@ pub struct Change {
     tx: Transaction<'static, Sqlite>,
     events: Vec<Event>,
     pub actor: String,
+    actor_id: i64,
 }
 
 impl Change {
@@ -103,6 +109,7 @@ impl Change {
             tx: state.db.begin().await?,
             events: Vec::new(),
             actor: user.name.clone(),
+            actor_id: user.id,
         })
     }
 
@@ -112,8 +119,8 @@ impl Change {
 
     pub async fn record(&mut self, event: NewEvent<'_>) -> Result<(), ApiError> {
         let row: EventRow = sqlx::query_as(
-            "INSERT INTO events (board_id, task_id, kind, summary, data, actor)
-             VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
+            "INSERT INTO events (board_id, task_id, kind, summary, data, actor, actor_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *",
         )
         .bind(event.board_id)
         .bind(event.task_id)
@@ -121,6 +128,7 @@ impl Change {
         .bind(&event.summary)
         .bind(event.data.to_string())
         .bind(&self.actor)
+        .bind(self.actor_id)
         .fetch_one(&mut *self.tx)
         .await?;
         self.events.push(row.into());
@@ -132,6 +140,21 @@ impl Change {
         state.events.publish(self.events);
         Ok(())
     }
+}
+
+/// The events after `id`, oldest first, at most `limit`.
+pub async fn after(
+    conn: &mut SqliteConnection,
+    id: i64,
+    limit: i64,
+) -> Result<Vec<Event>, ApiError> {
+    let rows: Vec<EventRow> =
+        sqlx::query_as("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?")
+            .bind(id)
+            .bind(limit)
+            .fetch_all(conn)
+            .await?;
+    Ok(rows.into_iter().map(Event::from).collect())
 }
 
 pub fn router() -> Router<AppState> {

@@ -2275,3 +2275,135 @@ body,
   gap: 16px;
   max-width: 560px;
 }
+
+/* A task an automation flagged: like waiting, in rose. */
+.flagged {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 14px;
+  background: var(--bx-rose-soft);
+}
+
+.flagged > .lucide {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--bx-rose);
+}
+
+.flagged p {
+  flex: 1;
+  margin: 0;
+  font-size: var(--bx-text-small);
+  line-height: 1.45;
+}
+
+.card-badge--flag {
+  color: var(--bx-rose);
+  font-weight: 600;
+}
+
+.card-badge--automated {
+  color: var(--bx-blue);
+}
+
+/* Automation runs on the task's page, newest first. */
+.runs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--bx-line);
+  border-radius: 14px;
+}
+
+.run-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+}
+
+.run-title {
+  font-weight: 600;
+}
+
+.run-when {
+  flex: 1;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.run-reason {
+  margin: 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.run-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.run-step {
+  display: grid;
+  grid-template-columns: 8px 1fr auto auto;
+  align-items: center;
+  column-gap: 10px;
+  padding: 5px 0;
+  font-size: var(--bx-text-small);
+}
+
+.step-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bx-tone);
+}
+
+.step-round,
+.step-status {
+  color: var(--bx-text-2);
+}
+
+.step-session {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--bx-accent);
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+}
+
+.step-session .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.step-session--gone {
+  color: var(--bx-text-3);
+  text-decoration: line-through;
+}
+
+.step-summary {
+  grid-column: 2 / -1;
+  margin: 2px 0 0;
+  color: var(--bx-text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
