@@ -1,5 +1,6 @@
 import { createFrameHost, type Grant } from '@brxsys/client'
 import { useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useAuth } from '../auth/AuthContext'
 
 /** The frame's URL: its path, query and fragment. Null while it shows nothing yet, or a page of
@@ -36,8 +37,10 @@ function watchHistory(win: Window, onChange: () => void) {
  * navigates by itself, `onNavigate` gets where it went (path, query and fragment), so the shell's
  * URL can follow, and its `src` changing to that doesn't load it again.
  *
- * It stays hidden until its first page has loaded: until then the browser paints the frame white,
- * which flashes in the dark theme. The shell's background shows through instead.
+ * It stays hidden until its page has loaded: until then the browser paints the frame white, which
+ * flashes in the dark theme. The shell's background shows through instead. That goes for its first
+ * page, and for every new document after it (when `src` moves it to another page, or the page
+ * navigates by itself): it hides again as the old document goes, and shows on the new one's load.
  */
 export function PackageFrame({
   pkg,
@@ -93,6 +96,11 @@ export function PackageFrame({
     }
     if (locationOf(win) === null) return
     watchHistory(win, report)
+    // The old document goes right before the new one is painted, so hide it now, not on React's
+    // next render. Not when the frame is being removed (its document goes then too).
+    win.addEventListener('pagehide', () => {
+      if (iframe.current?.isConnected) flushSync(() => setLoaded(false))
+    })
     report()
   }
 
