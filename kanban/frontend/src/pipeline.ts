@@ -78,7 +78,7 @@ export function outputs(node: Pick<DraftNode, 'kind'>): string[] {
     case 'join':
       return ['next']
     case 'agent':
-      return ['success', 'question', 'failure']
+      return ['success', 'failure']
     default:
       return []
   }
@@ -86,20 +86,18 @@ export function outputs(node: Pick<DraftNode, 'kind'>): string[] {
 
 export function portLabel(port: string): string {
   if (port === 'success') return 'Succeeded'
-  if (port === 'question') return 'Needs an answer'
   if (port === 'failure') return 'Failed'
   return 'Then'
 }
 
 export function portTone(port: string): Tone {
   if (port === 'success') return 'green'
-  if (port === 'question') return 'peach'
   if (port === 'failure') return 'rose'
   return 'neutral'
 }
 
 /** The arrows' colours, as SVG markers can't take CSS variables (the ui-kit's light tokens). */
-export const PORT_COLORS: Record<string, string> = { green: '#3c9467', peach: '#c9731f', rose: '#c94d63', neutral: '#a59dac' }
+export const PORT_COLORS: Record<string, string> = { green: '#3c9467', rose: '#c94d63', neutral: '#a59dac' }
 
 /** What a node is called on the canvas. */
 export function nodeTitle(node: DraftNode, columns: Column[]): string {

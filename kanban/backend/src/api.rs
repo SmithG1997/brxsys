@@ -852,6 +852,7 @@ mod tests {
             json!({ "nodes": [start, { "key": "j", "kind": "join", "config": { "mode": "some" } }] }),
             json!({ "nodes": [start, a], "edges": [link("a", "success", "a")] }),
             json!({ "nodes": [start, a], "edges": [link("s", "branch-1", "a")] }),
+            json!({ "nodes": [start, a, agent("b", "B")], "edges": [link("a", "question", "b")] }),
             json!({ "nodes": [start, a], "edges": [link("a", "success", "s")] }),
             json!({ "nodes": [start, a], "edges": [link("s", "next", "z")] }),
             json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": " " }] }),

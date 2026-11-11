@@ -1,9 +1,10 @@
 //! Each column's pipeline: a graph of nodes that the editor draws freely. A task entering the
 //! column starts at the start node and follows the links out of the nodes' outputs:
 //!
-//! - `agent`: an agent session with a prompt; its outputs are `success`, `question` (it needs an
-//!   answer) and `failure`. Links can lead back to an earlier step, for feedback: a failed check
-//!   to a fixer, the fixer back to the check. A round limit stops such a loop.
+//! - `agent`: an agent session with a prompt; its outputs are `success` and `failure`. An agent
+//!   that needs an answer isn't finished: it asks, and goes on along one of the two once it is.
+//!   Links can lead back to an earlier step, for feedback: a failed check to a fixer, the fixer
+//!   back to the check. A round limit stops such a loop.
 //! - `join`: where several links come into one node. It goes on when all of them have arrived,
 //!   or when any one has (e.g. a check reached first from the step it checks, later from a fixer).
 //!
@@ -96,7 +97,7 @@ pub struct Pipeline {
 pub fn outputs(kind: &str) -> Vec<String> {
     match kind {
         "start" | "join" => vec!["next".into()],
-        "agent" => ["success", "question", "failure"].map(String::from).into(),
+        "agent" => ["success", "failure"].map(String::from).into(),
         _ => Vec::new(),
     }
 }
