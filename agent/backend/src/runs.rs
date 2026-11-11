@@ -10,6 +10,13 @@
 //! not answering in time, gives it an error result and skips the reply's later calls, so the model
 //! hears about it before it goes on. The user may decline with a message, which is stored after the
 //! results as theirs.
+//!
+//! A run may compact the session instead of answering (see `compact.rs`): the model sees the
+//! conversation from the last summary on.
+
+mod compact;
+
+pub use compact::has_news;
 
 use std::{
     collections::HashMap,
@@ -115,6 +122,8 @@ struct Run {
 
 #[derive(Default)]
 struct Progress {
+    /// The run compacts the session rather than answering.
+    compacting: bool,
     /// The reply so far.
     reply: Vec<ContentBlock>,
     /// The call that waits for the user's approval, and why it needs it.
@@ -135,6 +144,9 @@ pub enum Decision {
 /// What a page following a run gets, as server-sent events.
 #[derive(Clone, Debug)]
 pub enum RunEvent {
+    /// The run compacts the session; the first event of such a run. It ends with the stored
+    /// summary, or an error.
+    Compacting,
     Text(String),
     Thinking(String),
     /// A complete tool call of the reply. It runs once the reply is stored.
@@ -158,6 +170,7 @@ pub enum RunEvent {
 impl RunEvent {
     fn sse(&self) -> SseEvent {
         let (name, data) = match self {
+            Self::Compacting => ("compacting", json!({})),
             Self::Text(text) => ("text", json!({ "text": text })),
             Self::Thinking(thinking) => ("thinking", json!({ "thinking": thinking })),
             Self::ToolUse { id, name, input } => (
@@ -188,8 +201,18 @@ pub struct Request {
     pub model: String,
     pub effort: Option<Effort>,
     pub approvals: Approvals,
-    /// The conversation, ending with the user's new message.
+    /// The conversation: for a reply, ending with the user's new message.
     pub messages: Vec<Message>,
+    pub kind: Kind,
+}
+
+/// What a run does.
+#[derive(Clone, Debug)]
+pub enum Kind {
+    /// Answers the user's new message.
+    Reply,
+    /// Compacts the session, optionally with the user's instructions for the summary.
+    Compact { instructions: Option<String> },
 }
 
 /// What a run needs from the app.
@@ -240,7 +263,11 @@ impl Runs {
         // Subscribed before the run starts, so the starting page sees all of it.
         let (events, receiver) = broadcast::channel(1024);
         let run = Arc::new(Run {
-            progress: Mutex::default(),
+            // Known from the start, so a page attaching at once sees it.
+            progress: Mutex::new(Progress {
+                compacting: matches!(request.kind, Kind::Compact { .. }),
+                ..Progress::default()
+            }),
             events,
             stopped: watch::Sender::new(false),
             answer: Mutex::default(),
@@ -268,19 +295,20 @@ impl Runs {
         let progress = run.progress.lock().unwrap();
         let receiver = run.events.subscribe();
         let mut catch_up: Vec<_> = progress
-            .reply
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(RunEvent::Text(text.clone())),
-                ContentBlock::Thinking { thinking } => Some(RunEvent::Thinking(thinking.clone())),
-                ContentBlock::ToolUse { id, name, input } => Some(RunEvent::ToolUse {
-                    id: id.clone(),
-                    name: name.clone(),
-                    input: input.clone(),
-                }),
-                _ => None,
-            })
+            .compacting
+            .then_some(RunEvent::Compacting)
+            .into_iter()
             .collect();
+        catch_up.extend(progress.reply.iter().filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(RunEvent::Text(text.clone())),
+            ContentBlock::Thinking { thinking } => Some(RunEvent::Thinking(thinking.clone())),
+            ContentBlock::ToolUse { id, name, input } => Some(RunEvent::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            }),
+            _ => None,
+        }));
         for (id, content, is_error) in &progress.results {
             catch_up.push(RunEvent::ToolResult {
                 id: id.clone(),
@@ -356,6 +384,7 @@ impl Run {
                 progress.running = None;
                 progress.results.clear();
             }
+            RunEvent::Compacting => progress.compacting = true,
             RunEvent::Message(_) | RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
@@ -368,7 +397,14 @@ impl Run {
     }
 
     async fn answer(&self, context: &Context, request: Request) {
-        if let Some(error) = self.answer_rounds(context, request).await {
+        let error = match request.kind.clone() {
+            Kind::Reply => self.answer_rounds(context, request).await,
+            Kind::Compact { instructions } => {
+                self.compact(context, &request, instructions.as_deref())
+                    .await
+            }
+        };
+        if let Some(error) = error {
             self.send(RunEvent::Error(error));
         }
     }
@@ -588,7 +624,19 @@ impl Run {
             Role::Assistant => "assistant",
         };
         let content = serde_json::to_value(&message.content).expect("blocks serialize");
-        match sessions::store_message(db, session, role, &content).await {
+        self.store_content(db, session, role, &content).await
+    }
+
+    /// Stores a message as it's given, e.g. with marks on its blocks that the provider API doesn't
+    /// have.
+    async fn store_content(
+        &self,
+        db: &SqlitePool,
+        session: i64,
+        role: &str,
+        content: &Value,
+    ) -> Result<(), String> {
+        match sessions::store_message(db, session, role, content).await {
             Ok(message) => {
                 self.send(RunEvent::Message(Arc::new(message)));
                 Ok(())
@@ -635,11 +683,12 @@ impl Run {
     }
 }
 
-/// The stored messages as the provider takes them. Messages of the same role in a row are joined,
-/// e.g. a new message after the results of a stopped run's tool calls.
+/// The stored messages as the provider takes them, from the last compaction's summary on. Messages
+/// of the same role in a row are joined, e.g. a new message after the results of a stopped run's
+/// tool calls, or after a summary.
 fn provider_messages(stored: &[Message]) -> Result<Vec<ProviderMessage>, serde_json::Error> {
     let mut messages: Vec<ProviderMessage> = Vec::new();
-    for message in stored {
+    for message in compact::since_compaction(stored) {
         let message: ProviderMessage = serde_json::from_value(
             json!({ "role": message.role, "content": message.content }),
         )?;
@@ -705,5 +754,19 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].content.len(), 2);
         assert_eq!(messages[2].text(), "b");
+    }
+
+    #[test]
+    fn starts_at_the_last_summary() {
+        let stored: Vec<Message> = serde_json::from_value(json!([
+            {"id": 1, "role": "user", "content": [{"type": "text", "text": "a"}], "created_at": ""},
+            {"id": 2, "role": "assistant", "content": [{"type": "text", "text": "b"}], "created_at": ""},
+            {"id": 3, "role": "user", "content": [{"type": "text", "text": "summary", "compaction": true}], "created_at": ""},
+            {"id": 4, "role": "user", "content": [{"type": "text", "text": "c"}], "created_at": ""},
+        ]))
+        .unwrap();
+        let messages = provider_messages(&stored).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text(), "summary\n\nc");
     }
 }

@@ -15,6 +15,7 @@ import {
   type Session,
   type ToolResultBlock,
 } from '../api'
+import { parseCommand } from './commands'
 import { Conversation, type Approval } from './Conversation'
 import { Dropdown } from './Dropdown'
 import { ModelPicker } from './ModelPicker'
@@ -162,7 +163,9 @@ export function ChatPage() {
       updateRun(session, () => ({ ...IDLE, running: true }))
       try {
         for await (const event of await start()) {
-          if (event.type === 'message') {
+          if (event.type === 'compacting') {
+            updateRun(session, (run) => ({ ...run, compacting: true }))
+          } else if (event.type === 'message') {
             append(session, event.message)
             if (event.message.role === 'assistant') {
               // The reply is stored: it shows as a message now.
@@ -200,7 +203,8 @@ export function ChatPage() {
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
-        updateRun(session, (run) => ({ ...IDLE, error: run.error }))
+        // What failed stays known, for how its error is shown.
+        updateRun(session, (run) => ({ ...IDLE, error: run.error, compacting: run.error !== null && run.compacting }))
         setPending((current) => (current?.session === session ? null : current))
         // Its activity time and running mark changed.
         api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
@@ -215,6 +219,40 @@ export function ChatPage() {
   useEffect(() => {
     if (active !== null && activeRunning) void follow(active, () => api.follow(active))
   }, [active, activeRunning, follow])
+
+  /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
+  const submit = (text: string): boolean => {
+    const parsed = parseCommand(text)
+    if (!parsed) {
+      void send(text)
+      return true
+    }
+    if ('unknown' in parsed) {
+      fail(`There's no command /${parsed.unknown}`)
+      return false
+    }
+    switch (parsed.command.name) {
+      case 'compact':
+        return compact(parsed.args)
+    }
+  }
+
+  /** Starts compacting the session, with what the summary should focus on. */
+  const compact = (instructions: string): boolean => {
+    if (!choice) return false
+    const said = (messages ?? []).filter((message) => !message.content.some(isCompaction))
+    if (active === null || messages === null || said.length === 0 || messages.at(-1)?.content.some(isCompaction)) {
+      fail('There’s nothing to compact yet')
+      return false
+    }
+    if (activeRun?.running) {
+      fail('Wait for the reply to finish, or stop it, before compacting')
+      return false
+    }
+    const id = active
+    void follow(id, () => api.compact(id, instructions, choice))
+    return true
+  }
 
   const send = async (text: string) => {
     if (!choice) return
@@ -378,10 +416,11 @@ export function ChatPage() {
             reply={activeRun?.running ? activeRun.reply : null}
             runError={activeRun?.error ?? null}
             running={activeRun?.running ?? false}
+            compacting={activeRun?.compacting ?? false}
             approval={activeRun?.running ? activeRun.approval : null}
             liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
             current={activeRun?.running ? activeRun.current : null}
-            onSend={(text) => void send(text)}
+            onSend={submit}
             onStop={stop}
             onAnswer={answer}
             settings={
@@ -424,6 +463,8 @@ type Loaded = { session: number; messages: Message[] | null; error: string | nul
 /** A run followed on this page. */
 type Live = {
   running: boolean
+  /** The run compacts the session rather than answering; kept after it when it failed. */
+  compacting: boolean
   /** The reply until it's stored; each reply of the run in turn. */
   reply: ContentBlock[]
   /** Why the last run failed. */
@@ -445,12 +486,15 @@ const APPROVALS = (['normal', 'relaxed'] as const).map((value) => ({
 
 const IDLE: Live = {
   running: false,
+  compacting: false,
   reply: [],
   error: null,
   approval: null,
   current: null,
   results: NO_RESULTS,
 }
+
+const isCompaction = (block: ContentBlock) => block.type === 'text' && block.compaction === true
 
 /** A new session's title: the start of its first message. */
 function titleFrom(text: string) {

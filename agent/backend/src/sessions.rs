@@ -104,6 +104,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions", get(list).post(create))
         .route("/sessions/{id}", patch(update).delete(delete))
         .route("/sessions/{id}/messages", get(messages).post(send))
+        .route("/sessions/{id}/compact", post(compact))
         .route("/sessions/{id}/events", get(events))
         .route("/sessions/{id}/stop", post(stop))
         .route("/sessions/{id}/approval", post(approval))
@@ -365,6 +366,7 @@ pub async fn start_turn(
         effort,
         approvals: runs::Approvals::parse(&approvals).unwrap_or_default(),
         messages,
+        kind: runs::Kind::Reply,
     };
     state
         .runs
@@ -396,6 +398,81 @@ pub async fn last_model(db: &sqlx::SqlitePool, user: User) -> Result<ModelChoice
     .fetch_optional(db)
     .await?
     .unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct Compact {
+    /// What the summary should keep or focus on, e.g. "the open bugs".
+    #[serde(default)]
+    instructions: Option<String>,
+    /// What writes the summary, as the page shows it; stored on the session.
+    #[serde(flatten)]
+    model: ModelChoice,
+}
+
+/// Starts a run that compacts the session: the model writes a summary of the conversation, and
+/// from then on gets that instead of the messages before it, which stay for the page. The response
+/// is the run's events: `compacting`, `message` (the stored summary) or `error`, then `done`.
+async fn compact(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Compact>,
+) -> Result<Response, ApiError> {
+    let instructions = body
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if instructions.is_some_and(|text| text.len() > MAX_MESSAGE_LEN) {
+        return Err(ApiError::BadRequest(format!(
+            "instructions must be at most {MAX_MESSAGE_LEN} bytes"
+        )));
+    }
+    let model = validate_model(body.model)?;
+    let (Some(provider), Some(model_id)) = (model.provider.clone(), model.model.clone()) else {
+        return Err(ApiError::BadRequest("choose a model to compact with".into()));
+    };
+    let effort = model.effort.as_deref().and_then(Effort::parse);
+
+    let mut tx = state.db.begin().await?;
+    ensure_owned(&mut *tx, user, id).await?;
+    if state.runs.is_running(id) {
+        return Err(already_running());
+    }
+    let messages = load_messages(&mut *tx, id).await?;
+    if !runs::has_news(&messages) {
+        return Err(ApiError::BadRequest(
+            "there's nothing to compact: nothing was said since the last summary".into(),
+        ));
+    }
+    sqlx::query("UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ?")
+        .bind(&model.provider)
+        .bind(&model.model)
+        .bind(&model.effort)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let request = runs::Request {
+        session: id,
+        user: user.0,
+        provider,
+        model: model_id,
+        effort,
+        // Only replies call tools.
+        approvals: runs::Approvals::default(),
+        messages,
+        kind: runs::Kind::Compact {
+            instructions: instructions.map(str::to_owned),
+        },
+    };
+    let events = state
+        .runs
+        .start(state.run_context(), request, RunEvent::Compacting)
+        .ok_or_else(already_running)?;
+    Ok(runs::sse(events).into_response())
 }
 
 /// The session's run from where it is, for a page opened while it goes on; just `done` when

@@ -1,6 +1,6 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
 import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   isToolResults,
   toolResults,
@@ -8,6 +8,7 @@ import {
   type Message,
   type ToolResultBlock,
 } from '../api'
+import { matchCommands } from './commands'
 import { Markdown } from './Markdown'
 import { APPROVALS_LABELS } from './models'
 import { ToolCall, type CallState } from './ToolCall'
@@ -20,17 +21,20 @@ export type ConversationProps = {
   pending: string | null
   /** The reply as it comes, until it's stored; null when there's no run. */
   reply: ContentBlock[] | null
-  /** Why the last reply failed. */
+  /** Why the last run failed. */
   runError: string | null
   /** Whether a reply is on the way: sending waits, and the composer offers Stop. */
   running: boolean
+  /** Whether the run compacts the session rather than answering (or, with `runError`, did). */
+  compacting: boolean
   /** The tool call that waits for the user's approval. Sending a message declines it. */
   approval: Approval | null
   /** Results of the run's calls that finished, by call id, until they're stored. */
   liveResults: Record<string, ToolResultBlock>
   /** The call that runs now; calls of the run without a result and not running wait their turn. */
   current: string | null
-  onSend: (text: string) => void
+  /** A message or a command; false keeps it in the composer (e.g. a command that can't run). */
+  onSend: (text: string) => boolean
   onStop: () => void
   onAnswer: (call: string, approve: boolean) => void
   /** The session's settings (the model picker), in a bar above the composer that its settings
@@ -47,6 +51,7 @@ export function Conversation({
   reply,
   runError,
   running,
+  compacting,
   approval,
   liveResults,
   current,
@@ -66,7 +71,7 @@ export function Conversation({
   useLayoutEffect(() => {
     const element = scroller.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending, reply, runError, approval, liveResults])
+  }, [messages, pending, reply, runError, approval, liveResults, compacting])
 
   const empty = messages?.length === 0 && pending === null && reply === null
   const results = useMemo(() => {
@@ -105,7 +110,13 @@ export function Conversation({
             ),
         )}
         {pending !== null && <Bubble role="user" text={pending} pending />}
-        {reply && (reply.length > 0 || !waiting) && (
+        {running && compacting && (
+          <p className="chat-note chat-compacting" role="status">
+            <span className="bx-spinner" aria-hidden />
+            Compacting the conversation…
+          </p>
+        )}
+        {reply && !compacting && (reply.length > 0 || !waiting) && (
           <Blocks
             role="assistant"
             blocks={reply}
@@ -118,7 +129,10 @@ export function Conversation({
           />
         )}
         {runError && (
-          <Banner className="chat-run-error" title="The reply failed">
+          <Banner
+            className="chat-run-error"
+            title={compacting ? "Couldn't compact the conversation" : 'The reply failed'}
+          >
             {runError}
           </Banner>
         )}
@@ -168,6 +182,9 @@ function Blocks({
     <>
       {shown.map((block, index) => {
         const last = writing && index === shown.length - 1
+        if (block.type === 'text' && block.compaction) {
+          return <Compaction key={index} text={block.text} />
+        }
         if (block.type === 'text' && block.approvals) {
           return (
             <p key={index} className="chat-note">
@@ -209,6 +226,24 @@ function Blocks({
         return null
       })}
     </>
+  )
+}
+
+/** Where the session was compacted: the model sees the conversation from here on, starting with
+ * the summary, which unfolds. */
+function Compaction({ text }: { text: string }) {
+  // The bracketed line before the summary tells the model what it is; the divider says it here.
+  const summary = text.replace(/^\[[^\]]*\]\s*/, '')
+  return (
+    <div className="chat-compaction">
+      <p className="chat-compaction-rule">Conversation compacted</p>
+      <details className="chat-thinking chat-compaction-summary">
+        <summary>Summary</summary>
+        <div className="chat-compaction-text">
+          <Markdown text={summary} />
+        </div>
+      </details>
+    </div>
   )
 }
 
@@ -258,7 +293,9 @@ function Bubble({
   )
 }
 
-/** Enter sends, Shift+Enter starts a new line; the box grows with the text. */
+/** Enter sends, Shift+Enter starts a new line; the box grows with the text. Typing `/` opens the
+ * commands that fit: arrows pick one, Tab or Enter fills it in, Enter on a whole name runs it, and
+ * Escape closes the menu. */
 function Composer({
   busy,
   running,
@@ -274,7 +311,8 @@ function Composer({
   running: boolean
   /** A call waits for approval: what's typed declines it, so the button sends it. */
   answering: boolean
-  onSend: (text: string) => void
+  /** False keeps the text. */
+  onSend: (text: string) => boolean
   onStop: () => void
   /** Whether the settings bar is open; no settings button when undefined. */
   settingsOpen?: boolean
@@ -282,6 +320,14 @@ function Composer({
 }) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
+  const menuId = useId()
+  /** The command picked in the menu, by its place among the ones that fit. */
+  const [picked, setPicked] = useState(0)
+  /** The text the menu was closed for with Escape; it opens again when the text changes. */
+  const [dismissed, setDismissed] = useState<string | null>(null)
+  // No commands while answering a call: what's typed then says what to do instead.
+  const commands = answering || dismissed === text ? [] : matchCommands(text)
+  const highlighted = commands.length > 0 ? commands[Math.min(picked, commands.length - 1)] : null
 
   useLayoutEffect(() => {
     const element = input.current
@@ -293,8 +339,14 @@ function Composer({
   const send = () => {
     const message = text.trim()
     if (!message || busy) return
-    onSend(message)
-    setText('')
+    if (onSend(message)) setText('')
+  }
+
+  /** Fills in the command, ready for what it takes. */
+  const complete = (name: string) => {
+    setText(`/${name} `)
+    setPicked(0)
+    input.current?.focus()
   }
 
   return (
@@ -306,18 +358,70 @@ function Composer({
       }}
       onClick={() => input.current?.focus()}
     >
+      {highlighted && (
+        <ul className="chat-commands" id={menuId} role="listbox" aria-label="Commands">
+          {commands.map((command) => (
+            <li
+              key={command.name}
+              id={`${menuId}-${command.name}`}
+              role="option"
+              aria-selected={command === highlighted}
+              className="chat-command"
+              // Picked without taking the focus from the text.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={(event) => {
+                event.stopPropagation()
+                complete(command.name)
+              }}
+            >
+              <span className="chat-command-name">/{command.name}</span>
+              {command.args && <span className="chat-command-args">{command.args}</span>}
+              <span className="chat-command-description">{command.description}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       <Sparkle className="chat-composer-icon" aria-hidden />
       <textarea
         ref={input}
         className="chat-composer-input"
         rows={1}
         autoFocus
-        placeholder={answering ? 'Or say what to do instead…' : 'Ask the agent to change something…'}
+        placeholder={
+          answering ? 'Or say what to do instead…' : 'Ask the agent to change something, or type / for commands…'
+        }
         aria-label="Message"
+        aria-autocomplete="list"
+        aria-controls={highlighted ? menuId : undefined}
+        aria-activedescendant={highlighted ? `${menuId}-${highlighted.name}` : undefined}
         value={text}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => {
+          setText(event.target.value)
+          setPicked(0)
+        }}
         onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+          if (event.nativeEvent.isComposing) return
+          if (highlighted) {
+            const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+            if (step) {
+              event.preventDefault()
+              const at = commands.indexOf(highlighted)
+              setPicked((at + step + commands.length) % commands.length)
+              return
+            }
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              setDismissed(text)
+              return
+            }
+            // Enter on a whole name runs the command; on part of one, fills it in.
+            if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && text !== `/${highlighted.name}`)) {
+              event.preventDefault()
+              complete(highlighted.name)
+              return
+            }
+          }
+          if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault()
             send()
           }

@@ -56,6 +56,9 @@ export type TextBlock = {
   text: string
   /** Set on the note, in a user message, that the session's approvals changed to this. */
   approvals?: Approvals
+  /** Set on the summary a compaction stored, as the user's message: the model sees the
+   * conversation from it on. */
+  compaction?: boolean
 }
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
 /** A call of one of the tools packages give the agent, in a reply. */
@@ -84,6 +87,8 @@ export type Message = {
 
 /** What a run sends while it answers (see `runs.rs`). */
 export type RunEvent =
+  /** The run compacts the session rather than answering: it ends with the stored summary. */
+  | { type: 'compacting' }
   | { type: 'message'; message: Message }
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string }
@@ -182,6 +187,15 @@ export const api = {
     runEvents(
       await call(`sessions/${sessionId}/messages`, { method: 'POST', json: { text, ...model } }),
     ),
+  /** Compacts the session with the model, optionally saying what the summary should focus on, and
+   * follows the run that does it. */
+  compact: async (sessionId: number, instructions: string, model: ModelChoice) =>
+    runEvents(
+      await call(`sessions/${sessionId}/compact`, {
+        method: 'POST',
+        json: { instructions: instructions || undefined, ...model },
+      }),
+    ),
   /** Follows the session's run from where it is; just `done` when there's none. */
   follow: async (sessionId: number) => runEvents(await call(`sessions/${sessionId}/events`)),
   stop: (sessionId: number) => request<void>(`sessions/${sessionId}/stop`, { method: 'POST' }),
@@ -196,7 +210,10 @@ export const api = {
 /** The text of a message's text blocks. */
 export function messageText(message: Pick<Message, 'content'>): string {
   return message.content
-    .filter((block): block is TextBlock => block.type === 'text' && !block.approvals)
+    .filter(
+      (block): block is TextBlock =>
+        block.type === 'text' && !block.approvals && !block.compaction,
+    )
     .map((block) => block.text)
     .join('\n\n')
 }
