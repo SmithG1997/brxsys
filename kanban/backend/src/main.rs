@@ -63,6 +63,8 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    // reqwest's TLS (for a remote system in dev) needs a crypto provider; it's ring.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     let addr: SocketAddr = env::var("LISTEN_ADDR")
         .unwrap_or_else(|_| "0.0.0.0:8080".into())

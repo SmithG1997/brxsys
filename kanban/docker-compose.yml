@@ -5,6 +5,12 @@
 # external brxsys network. Create it once with: docker network create brxsys
 # Put an API token (system settings → API tokens) in .env as BRXSYS_API_TOKEN=bxu_...
 # Open http://localhost:8080/pages/dev_kanban/ (or /pkg/dev_kanban/ on its own).
+#
+# To also tunnel it into a remote system (e.g. a real brxsys, to try it there and pin its page),
+# put that system's address and an API token of it in .env too, and turn on the remote profile:
+#   BRXSYS_REMOTE_URL=https://brxsys.example
+#   BRXSYS_REMOTE_TOKEN=bxu_...
+#   COMPOSE_PROFILES=remote
 name: brxsys-kanban
 
 services:
@@ -26,6 +32,9 @@ services:
       BRXSYS_PUBLIC_PATH: /pkg/dev_kanban/
       BRXSYS_URL: http://brxsys-system:8080
       BRXSYS_TOKEN: ${BRXSYS_API_TOKEN:-}
+      # The remote system it's also tunnelled into, if any: its pages are registered there too.
+      BRXSYS_DEV_REMOTE_URL: ${BRXSYS_REMOTE_URL:-}
+      BRXSYS_DEV_REMOTE_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
       interval: 30s
@@ -65,6 +74,23 @@ services:
     networks:
       - default
       - brxsys
+
+  # The same app tunnelled into the remote system, with the remote profile.
+  remote-dev-client:
+    image: brxsys/dev-client:latest
+    profiles: [remote]
+    init: true
+    restart: unless-stopped
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      BRXSYS_SERVER: ${BRXSYS_REMOTE_URL:-}
+      BRXSYS_API_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}
+      TARGET: http://kanban:8080
+      MANIFEST: /manifest.json
+      NAME_PREFIX: dev_
+    volumes:
+      - ./manifest.json:/manifest.json:ro
+      - ./icon.svg:/icon.svg:ro
 
 networks:
   brxsys:
