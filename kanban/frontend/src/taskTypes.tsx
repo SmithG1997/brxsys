@@ -12,7 +12,8 @@ import {
   Zap,
   type LucideIcon,
 } from '@brxsys/ui-kit/icons'
-import type { TaskType } from './api'
+import type { Tone } from '@brxsys/ui-kit'
+import type { TaskType, TypeLook } from './api'
 
 /** The icons a type can have; the backend accepts the same names. */
 export const TYPE_ICONS: Record<string, LucideIcon> = {
@@ -28,8 +29,13 @@ export const TYPE_ICONS: Record<string, LucideIcon> = {
   file: FileText,
 }
 
+/** What a type icon needs: a type, or a task's look of its type. */
+export type Look = { name: string; color: Tone; icon: string }
+
+export const lookOf = (task: TypeLook): Look => ({ name: task.type_name, color: task.type_color, icon: task.type_icon })
+
 /** A type's icon in its colour, with its name for screen readers (and as a tooltip). */
-export function TypeIcon({ type, className }: { type: TaskType | undefined; className?: string }) {
+export function TypeIcon({ type, className }: { type: Look | TaskType | undefined; className?: string }) {
   const Icon = TYPE_ICONS[type?.icon ?? 'check'] ?? SquareCheck
   return (
     <span
@@ -42,6 +48,3 @@ export function TypeIcon({ type, className }: { type: TaskType | undefined; clas
     </span>
   )
 }
-
-export const typeOf = (types: TaskType[], id: number | null | undefined) =>
-  types.find((type) => type.id === id)

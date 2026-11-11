@@ -14,16 +14,20 @@ export type Board = {
 
 export type Column = { id: number; board_id: number; name: string; position: number; done: boolean }
 
-export type TaskType = { id: number; name: string; color: Tone; icon: string; position: number }
+export type TaskType = { id: number; board_id: number; name: string; color: Tone; icon: string; position: number }
+
+/** How a task's type looks; tasks carry it, as they can be on any board. */
+export type TypeLook = { type_name: string; type_color: Tone; type_icon: string }
 
 /** A task as the board shows it. */
-export type TaskCard = {
+export type TaskCard = TypeLook & {
   id: number
   board_id: number
   column_id: number
   parent_id: number | null
   parent_title: string | null
-  parent_type_id: number | null
+  /** The colour of the parent's type, which may be another board's. */
+  parent_type_color: Tone | null
   type_id: number
   position: number
   title: string
@@ -39,7 +43,7 @@ export type TaskCard = {
 }
 
 /** Another task, as a task links to it. */
-export type TaskRef = {
+export type TaskRef = TypeLook & {
   id: number
   title: string
   type_id: number
@@ -68,7 +72,7 @@ export type Attachment = {
   created_at: string
 }
 
-export type TaskDetail = {
+export type TaskDetail = TypeLook & {
   id: number
   board_id: number
   column_id: number
@@ -89,10 +93,12 @@ export type TaskDetail = {
   blocks: TaskRef[]
   comments: Comment[]
   attachments: Attachment[]
+  /** The kinds of task its board has. */
+  types: TaskType[]
 }
 
 export type Tree = { folders: Folder[]; boards: Board[] }
-export type BoardView = { board: Board; columns: Column[]; tasks: TaskCard[] }
+export type BoardView = { board: Board; columns: Column[]; types: TaskType[]; tasks: TaskCard[] }
 
 export type BoardEvent = {
   id: number
@@ -143,8 +149,8 @@ export const api = {
   moveColumn: (id: number, index: number) => post<Column[]>(`columns/${id}/move`, { index }),
   deleteColumn: (id: number) => del(`columns/${id}`),
 
-  types: () => request<TaskType[]>('task-types'),
-  createType: (name: string, color: Tone, icon: string) => post<TaskType>('task-types', { name, color, icon }),
+  createType: (boardId: number, name: string, color: Tone, icon: string) =>
+    post<TaskType>(`boards/${boardId}/task-types`, { name, color, icon }),
   updateType: (id: number, changes: { name?: string; color?: Tone; icon?: string }) =>
     patch<TaskType>(`task-types/${id}`, changes),
   deleteType: (id: number) => del(`task-types/${id}`),

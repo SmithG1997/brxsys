@@ -281,15 +281,7 @@ mod tests {
     async fn subtasks_dependencies_and_their_cycles() {
         let api = Api::new().await;
         let (b, cols) = board(&api, "Dev", None).await;
-        let types = api.ok(Method::GET, "/task-types", Value::Null).await;
-        let epic = types
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "Epic")
-            .unwrap()["id"]
-            .as_i64()
-            .unwrap();
+        let epic = type_id(&api, b, "Epic").await;
         let e = task(&api, b, "Automations", json!({ "type_id": epic })).await;
         let s1 = task(&api, b, "Table", json!({ "parent_id": e })).await;
         let s2 = task(&api, b, "Runner", json!({ "parent_id": e })).await;
@@ -459,41 +451,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn types_in_use_stay() {
+    async fn each_board_has_its_own_types() {
         let api = Api::new().await;
-        let (b, _) = board(&api, "Dev", None).await;
+        let (b1, _) = board(&api, "Dev", None).await;
+        let (b2, c2) = board(&api, "Ops", None).await;
+        let names = |types: &Value| -> Vec<String> {
+            types
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let types = api
+            .ok(
+                Method::GET,
+                &format!("/boards/{b1}/task-types"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(names(&types), ["Epic", "Story", "Task", "Bug", "Chore"]);
+
+        // A type added to one board isn't on the other, and can't be used there.
         let spike = api
             .ok(
                 Method::POST,
-                "/task-types",
+                &format!("/boards/{b1}/task-types"),
                 json!({ "name": "Spike", "color": "peach", "icon": "zap" }),
             )
             .await["id"]
             .as_i64()
             .unwrap();
-        let t = task(&api, b, "t", json!({ "type_id": spike })).await;
+        let types = api
+            .ok(
+                Method::GET,
+                &format!("/boards/{b2}/task-types"),
+                Value::Null,
+            )
+            .await;
+        assert!(!names(&types).contains(&"Spike".to_owned()));
+        let (status, _) = api
+            .call(
+                Method::POST,
+                "/tasks",
+                json!({ "board_id": b2, "title": "x", "type_id": spike }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = api
+            .call(
+                Method::POST,
+                &format!("/boards/{b1}/task-types"),
+                json!({ "name": "spike", "color": "rose", "icon": "zap" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // In use, it stays.
+        let t = task(&api, b1, "t", json!({ "type_id": spike })).await;
         let (status, _) = api
             .call(Method::DELETE, &format!("/task-types/{spike}"), Value::Null)
             .await;
         assert_eq!(status, StatusCode::CONFLICT);
-        api.ok(Method::DELETE, &format!("/tasks/{t}"), Value::Null)
+
+        // Moved to a board without Spike, it becomes that board's default; a Bug stays a Bug.
+        let moved = api
+            .ok(
+                Method::POST,
+                &format!("/tasks/{t}/move"),
+                json!({ "column_id": c2[0], "index": 0 }),
+            )
             .await;
+        assert_eq!(moved["type_id"], type_id(&api, b2, "Task").await);
+        let bug = task(
+            &api,
+            b1,
+            "b",
+            json!({ "type_id": type_id(&api, b1, "Bug").await }),
+        )
+        .await;
+        let moved = api
+            .ok(
+                Method::POST,
+                &format!("/tasks/{bug}/move"),
+                json!({ "column_id": c2[0], "index": 0 }),
+            )
+            .await;
+        assert_eq!(moved["type_id"], type_id(&api, b2, "Bug").await);
+
         api.ok(Method::DELETE, &format!("/task-types/{spike}"), Value::Null)
             .await;
-        // New tasks are Tasks.
-        let t = task(&api, b, "t2", json!({})).await;
-        let detail = api
-            .ok(Method::GET, &format!("/tasks/{t}"), Value::Null)
+        // New tasks are Tasks, and cards and links carry their type's look.
+        let t = task(&api, b1, "t2", json!({})).await;
+        let view = api
+            .ok(Method::GET, &format!("/boards/{b1}"), Value::Null)
             .await;
-        let types = api.ok(Method::GET, "/task-types", Value::Null).await;
-        let task_type = types
+        let card = view["tasks"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|ty| ty["id"] == detail["type_id"])
+            .find(|c| c["id"] == t)
             .unwrap()
             .clone();
-        assert_eq!(task_type["name"], "Task");
+        assert_eq!(
+            (card["type_name"].as_str(), card["type_icon"].as_str()),
+            (Some("Task"), Some("check"))
+        );
+        assert_eq!(view["types"].as_array().unwrap().len(), 5);
+    }
+
+    /// The board's type of that name.
+    async fn type_id(api: &Api, board: i64, name: &str) -> i64 {
+        let types = api
+            .ok(
+                Method::GET,
+                &format!("/boards/{board}/task-types"),
+                Value::Null,
+            )
+            .await;
+        types
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
     }
 
     #[tokio::test]

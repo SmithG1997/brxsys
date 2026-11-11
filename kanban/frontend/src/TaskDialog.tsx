@@ -1,15 +1,14 @@
 import { Avatar, Button, cx, formatBytes, formatTimeAgo, IconButton, Modal, Select, useToast } from '@brxsys/ui-kit'
 import { Check, CornerLeftUp, Link2, Lock, Paperclip, Pencil, Plus, Trash2, X } from '@brxsys/ui-kit/icons'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, attachmentBlob, type Column, type Comment, type TaskDetail, type TaskRef, type TaskType } from './api'
+import { api, attachmentBlob, type Column, type Comment, type TaskDetail, type TaskRef } from './api'
 import { Markdown } from './Markdown'
 import { MarkdownEditor } from './MarkdownEditor'
 import { TaskPicker } from './TaskPicker'
-import { TypeIcon, typeOf } from './taskTypes'
+import { lookOf, TypeIcon } from './taskTypes'
 
 type Props = {
   taskId: number | null
-  types: TaskType[]
   /** The signed-in user's name, for their own comments. */
   me: string | null
   /** Bumped when something may have changed it, to reload. */
@@ -21,7 +20,7 @@ type Props = {
 type Picking = 'parent' | 'dependency' | 'subtask' | null
 
 /** A task: its details, description, subtasks, dependencies, files and comments. */
-export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Props) {
+export function TaskDialog({ taskId, me, version, onClose, onOpen }: Props) {
   const toast = useToast()
   const [task, setTask] = useState<TaskDetail | null>(null)
   const [columns, setColumns] = useState<Column[]>([])
@@ -100,8 +99,6 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
     else if (next !== task.title) void act(() => api.updateTask(task.id, { title: next }))
   }
 
-  const type = typeOf(types, task?.type_id)
-
   return (
     <Modal
       open={taskId !== null}
@@ -110,7 +107,7 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
       title={
         task ? (
           <span className="task-heading">
-            <TypeIcon type={type} />
+            <TypeIcon type={lookOf(task)} />
             <span className="task-number">#{task.id}</span>
             <input
               className="task-title-input"
@@ -243,7 +240,6 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
             >
               <RefList
                 tasks={task.subtasks}
-                types={types}
                 onOpen={onOpen}
                 empty={newSubtask === null && picking !== 'subtask' ? 'No subtasks. Split the work into tasks that can be done on their own.' : undefined}
                 onRemove={(sub) => void act(() => api.updateTask(sub.id, { parent_id: null }))}
@@ -252,7 +248,6 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
               {picking === 'subtask' && (
                 <TaskPicker
                   label="Find a task to make a subtask"
-                  types={types}
                   exclude={[task.id, ...task.subtasks.map((s) => s.id), ...(task.parent ? [task.parent.id] : [])]}
                   onCancel={() => setPicking(null)}
                   onPick={(picked) => {
@@ -344,7 +339,7 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
           <aside className="task-side" aria-label="Details">
             <Field label="Type">
               <Select value={task.type_id} aria-label="Type" onChange={(event) => void act(() => api.updateTask(task.id, { type_id: Number(event.target.value) }))}>
-                {types.map((t) => (
+                {task.types.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name}
                   </option>
@@ -368,11 +363,10 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
 
             <Field label="Subtask of">
               {task.parent ? (
-                <RefList tasks={[task.parent]} types={types} onOpen={onOpen} onRemove={() => void act(() => api.updateTask(task.id, { parent_id: null }))} removeLabel="Detach" />
+                <RefList tasks={[task.parent]} onOpen={onOpen} onRemove={() => void act(() => api.updateTask(task.id, { parent_id: null }))} removeLabel="Detach" />
               ) : picking === 'parent' ? (
                 <TaskPicker
                   label="Find the parent task"
-                  types={types}
                   exclude={[task.id, ...task.subtasks.map((s) => s.id)]}
                   onCancel={() => setPicking(null)}
                   onPick={(picked) => {
@@ -390,7 +384,6 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
             <Field label="Waits on" hint={task.depends_on.some((d) => !d.done) ? 'Not everything it waits on is done.' : undefined}>
               <RefList
                 tasks={task.depends_on}
-                types={types}
                 onOpen={onOpen}
                 onRemove={(dep) => void act(() => api.removeDependency(task.id, dep.id))}
                 removeLabel="Stop waiting on"
@@ -398,7 +391,6 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
               {picking === 'dependency' ? (
                 <TaskPicker
                   label="Find a task it waits on"
-                  types={types}
                   exclude={[task.id, ...task.depends_on.map((d) => d.id)]}
                   onCancel={() => setPicking(null)}
                   onPick={(picked) => {
@@ -415,7 +407,7 @@ export function TaskDialog({ taskId, types, me, version, onClose, onOpen }: Prop
 
             {task.blocks.length > 0 && (
               <Field label="Blocks">
-                <RefList tasks={task.blocks} types={types} onOpen={onOpen} />
+                <RefList tasks={task.blocks} onOpen={onOpen} />
               </Field>
             )}
 
@@ -485,14 +477,12 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 /** Linked tasks: type, number and title, and where they are; done ones ticked. */
 function RefList({
   tasks,
-  types,
   onOpen,
   onRemove,
   removeLabel,
   empty,
 }: {
   tasks: TaskRef[]
-  types: TaskType[]
   onOpen: (id: number) => void
   onRemove?: (task: TaskRef) => void
   removeLabel?: string
@@ -504,7 +494,7 @@ function RefList({
       {tasks.map((task) => (
         <li key={task.id} className={cx(task.done && 'ref--done')}>
           <button type="button" className="ref-open" onClick={() => onOpen(task.id)}>
-            <TypeIcon type={typeOf(types, task.type_id)} />
+            <TypeIcon type={lookOf(task)} />
             <span className="ref-title">
               <span className="ref-number">#{task.id}</span> {task.title}
             </span>

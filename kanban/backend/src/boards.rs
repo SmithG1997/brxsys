@@ -17,6 +17,7 @@ use crate::{
     folders,
     patch::Patch,
     tasks::{self, TaskCard},
+    types::{self, TaskType},
     user::User,
 };
 
@@ -49,6 +50,8 @@ pub struct Column {
 struct BoardView {
     board: Board,
     columns: Vec<Column>,
+    /// The kinds of task the board has.
+    types: Vec<TaskType>,
     /// Every task, by column and position.
     tasks: Vec<TaskCard>,
 }
@@ -131,6 +134,7 @@ async fn create(
             .execute(change.conn())
             .await?;
     }
+    types::seed(change.conn(), board.id).await?;
     change
         .record(NewEvent {
             board_id: Some(board.id),
@@ -152,10 +156,12 @@ async fn view(
     let mut conn = state.db.acquire().await?;
     let board = find(&mut conn, id).await?;
     let columns = columns(&mut conn, id).await?;
+    let types = types::of_board(&mut conn, id).await?;
     let tasks = tasks::cards(&mut conn, id).await?;
     Ok(Json(BoardView {
         board,
         columns,
+        types,
         tasks,
     }))
 }

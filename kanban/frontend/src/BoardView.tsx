@@ -1,13 +1,12 @@
 import { Button, cx, Textarea } from '@brxsys/ui-kit'
 import { Diamond, ListTree, Lock, MessageSquare, Paperclip, Plus } from '@brxsys/ui-kit/icons'
 import { useState, type DragEvent, type KeyboardEvent } from 'react'
-import type { Column, TaskCard, TaskType } from './api'
-import { TypeIcon, typeOf } from './taskTypes'
+import type { Column, TaskCard } from './api'
+import { lookOf, TypeIcon } from './taskTypes'
 
 type Props = {
   columns: Column[]
   tasks: TaskCard[]
-  types: TaskType[]
   onMove: (task: TaskCard, columnId: number, index: number) => void
   onOpen: (task: TaskCard) => void
   onCreate: (columnId: number, title: string) => Promise<void>
@@ -19,7 +18,7 @@ type Props = {
 /** Where a dragged task would land: a column, and the index among the column's other tasks. */
 type Drop = { columnId: number; index: number }
 
-export function BoardView({ columns, tasks, types, onMove, onOpen, onCreate, adding, setAdding }: Props) {
+export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, setAdding }: Props) {
   const [dragged, setDragged] = useState<TaskCard | null>(null)
   const [drop, setDrop] = useState<Drop | null>(null)
 
@@ -97,13 +96,13 @@ export function BoardView({ columns, tasks, types, onMove, onOpen, onCreate, add
                 >
                   <button type="button" className="card-open" onClick={() => onOpen(task)}>
                     {task.parent_id !== null && (
-                      <span className={cx('card-parent', `bx-tone-${typeOf(types, task.parent_type_id)?.color ?? 'neutral'}`)}>
+                      <span className={cx('card-parent', `bx-tone-${task.parent_type_color ?? 'neutral'}`)}>
                         <Diamond aria-hidden />
                         <span>{task.parent_title}</span>
                       </span>
                     )}
                     <span className="card-title">
-                      <TypeIcon type={typeOf(types, task.type_id)} />
+                      <TypeIcon type={lookOf(task)} />
                       <span>{task.title}</span>
                     </span>
                     <span className="card-meta">

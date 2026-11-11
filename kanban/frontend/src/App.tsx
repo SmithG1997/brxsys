@@ -2,13 +2,12 @@ import { Banner, Button, EmptyState, IconButton, Modal, Pill, useToast } from '@
 import { Activity, FolderPlus, LockKeyhole, Plus, Settings, SquareKanban, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ActivityPanel } from './ActivityPanel'
-import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type TaskType, type Tree } from './api'
-import { BoardSettings } from './BoardSettings'
+import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type Tree } from './api'
+import { BoardSettings, type Section } from './BoardSettings'
 import { BoardView } from './BoardView'
 import { session } from './session'
 import { Sidebar, type Item } from './Sidebar'
 import { TaskDialog } from './TaskDialog'
-import { TypesDialog } from './TypesDialog'
 
 /** Where the page is: `#/board/<id>` or `#/board/<id>/task/<id>`. The shell keeps it in its URL. */
 type Route = { board: number | null; task: number | null }
@@ -46,14 +45,13 @@ export default function App() {
   const toast = useToast()
   const [route, navigate] = useRoute()
   const [tree, setTree] = useState<Tree | null>(null)
-  const [types, setTypes] = useState<TaskType[]>([])
   const [view, setView] = useState<View | null>(null)
   const [events, setEvents] = useState<BoardEvent[]>([])
   const [error, setError] = useState<string | null>(null)
   const [live, setLive] = useState(false)
   const [showActivity, setShowActivity] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [typesOpen, setTypesOpen] = useState(false)
+  const [settingsSection, setSettingsSection] = useState<Section>('general')
   const [adding, setAdding] = useState<number | null>(null)
   const [taskVersion, setTaskVersion] = useState(0)
   const [deleting, setDeleting] = useState<{ id: number; name: string } | null>(null)
@@ -72,9 +70,7 @@ export default function App() {
 
   const loadTree = useCallback(async () => {
     try {
-      const [loaded, loadedTypes] = await Promise.all([api.tree(), api.types()])
-      setTree(loaded)
-      setTypes(loadedTypes)
+      setTree(await api.tree())
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -85,6 +81,9 @@ export default function App() {
   const loads = useRef(0)
   const boardRef = useRef(route.board)
   boardRef.current = route.board
+  // For loads to leave a board that's gone; navigate is stable, the ref just saves an argument.
+  const navigateRef = useRef(navigate)
+  navigateRef.current = navigate
   const loadBoard = useCallback(async () => {
     const board = boardRef.current
     const load = ++loads.current
@@ -101,7 +100,10 @@ export default function App() {
     } catch (err) {
       if (load !== loads.current) return
       setView(null)
-      setError(err instanceof Error ? err.message : String(err))
+      const message = err instanceof Error ? err.message : String(err)
+      // Deleted, here or elsewhere: go to another board rather than show an error.
+      if (message === 'not found') navigateRef.current({ board: null, task: null }, true)
+      else setError(message)
     }
   }, [])
 
@@ -129,8 +131,12 @@ export default function App() {
           return
         }
         const { kind, board_id } = message.event
-        if (/^(folder|board|type)\./.test(kind)) void loadTree()
-        if (board_id !== null && board_id === boardRef.current) void loadBoard()
+        if (/^(folder|board)\./.test(kind)) void loadTree()
+        if (board_id !== null && board_id === boardRef.current) {
+          // Gone: move on without asking for it.
+          if (kind === 'board.deleted') navigateRef.current({ board: null, task: null }, true)
+          else void loadBoard()
+        }
         if (/^(task|comment|attachment|column|type)\./.test(kind)) setTaskVersion((v) => v + 1)
       },
       setLive,
@@ -212,7 +218,6 @@ export default function App() {
             item.kind === 'folder' ? api.updateFolder(item.id, { parent_id: folder }) : api.updateBoard(item.id, { folder_id: folder }),
           ).then(() => loadTree())
         }
-        onTypes={() => setTypesOpen(true)}
       />
 
       <main className="main">
@@ -250,7 +255,14 @@ export default function App() {
                 >
                   Activity
                 </Button>
-                <IconButton label="Board settings" icon={<Settings />} onClick={() => setSettingsOpen(true)} />
+                <IconButton
+                  label="Board settings"
+                  icon={<Settings />}
+                  onClick={() => {
+                    setSettingsSection('general')
+                    setSettingsOpen(true)
+                  }}
+                />
                 <Button variant="primary" icon={<Plus />} onClick={() => setAdding(board.columns[0]?.id ?? null)}>
                   New task
                 </Button>
@@ -260,7 +272,6 @@ export default function App() {
               <BoardView
                 columns={board.columns}
                 tasks={board.tasks}
-                types={types}
                 onMove={move}
                 onOpen={(task) => navigate({ board: board.board.id, task: task.id })}
                 onCreate={(columnId, title) =>
@@ -273,8 +284,11 @@ export default function App() {
             </div>
             <BoardSettings
               open={settingsOpen}
+              section={settingsSection}
+              onSection={setSettingsSection}
               board={board.board}
               columns={board.columns}
+              types={board.types}
               folders={tree?.folders ?? []}
               onClose={() => setSettingsOpen(false)}
               onChanged={() => void Promise.all([loadTree(), loadBoard()])}
@@ -300,20 +314,18 @@ export default function App() {
 
       <TaskDialog
         taskId={route.task}
-        types={types}
         me={me}
         version={taskVersion}
         onClose={() => navigate({ board: route.board, task: null })}
         onOpen={(task) => navigate({ board: route.board, task })}
       />
-      <TypesDialog open={typesOpen} types={types} onClose={() => setTypesOpen(false)} onChanged={() => void Promise.all([loadTree(), loadBoard()])} />
       <Modal
         open={deleting !== null}
         onClose={() => setDeleting(null)}
         icon={<Trash2 />}
         tone="rose"
         title={`Delete “${deleting?.name}”?`}
-        description="Its columns, tasks, comments and files are deleted too. Subtasks on other boards stay."
+        description="Its columns, task types, tasks, comments and files are deleted too. Subtasks on other boards stay."
         actions={
           <>
             <Button variant="ghost" onClick={() => setDeleting(null)}>

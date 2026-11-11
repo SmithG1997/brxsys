@@ -898,11 +898,102 @@ body,
   background: var(--bx-surface-3);
 }
 
-/* Settings dialogs */
+/* Board settings: a menu of pages on the left, the page on the right. */
 
 .settings-modal {
-  width: min(620px, calc(100vw - 32px));
+  width: min(880px, calc(100vw - 32px));
   overflow-y: auto;
+}
+
+.settings-split {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 24px;
+  /* As tall as the tallest page, so the dialog doesn't jump when switching pages. */
+  min-height: 510px;
+  align-items: start;
+}
+
+.settings-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border-radius: 16px;
+  background: var(--bx-surface-2);
+}
+
+.settings-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--bx-text-2);
+  font: inherit;
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.settings-nav-item:hover {
+  color: var(--bx-text);
+}
+
+.settings-nav-item--on {
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow);
+}
+
+.settings-nav-item .lucide {
+  width: 15px;
+  height: 15px;
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.settings-section h3 {
+  margin: 0;
+  font-size: var(--bx-text-h3);
+}
+
+.settings-section header p {
+  margin: 4px 0 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.danger-zone {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--bx-rose-soft);
+  border-radius: 14px;
+}
+
+.danger-zone > div:first-child {
+  flex: 1;
+  font-size: var(--bx-text-small);
+}
+
+.danger-zone p {
+  margin: 2px 0 0;
+  color: var(--bx-text-2);
+}
+
+.danger-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .settings-form {

@@ -19,7 +19,7 @@ use crate::{
     error::{ApiError, line, text},
     events::{Change, NewEvent},
     patch::Patch,
-    types,
+    types::{self, TaskType},
     user::User,
 };
 
@@ -34,8 +34,12 @@ pub struct TaskCard {
     pub column_id: i64,
     pub parent_id: Option<i64>,
     pub parent_title: Option<String>,
-    pub parent_type_id: Option<i64>,
+    /// The colour of the parent's type, which may be another board's.
+    pub parent_type_color: Option<String>,
     pub type_id: i64,
+    pub type_name: String,
+    pub type_color: String,
+    pub type_icon: String,
     pub position: i64,
     pub title: String,
     pub created_by: String,
@@ -70,6 +74,9 @@ pub struct TaskRef {
     pub id: i64,
     pub title: String,
     pub type_id: i64,
+    pub type_name: String,
+    pub type_color: String,
+    pub type_icon: String,
     pub board_id: i64,
     pub board_name: String,
     pub column_name: String,
@@ -80,9 +87,11 @@ pub struct TaskRef {
 macro_rules! refs {
     ($tail:literal $(,)?) => {
         concat!(
-            "SELECT t.id, t.title, t.type_id, t.board_id, b.name AS board_name,
-                 c.name AS column_name, c.done
-             FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id ",
+            "SELECT t.id, t.title, t.type_id, ty.name AS type_name, ty.color AS type_color,
+                 ty.icon AS type_icon, t.board_id, b.name AS board_name, c.name AS column_name,
+                 c.done
+             FROM tasks t JOIN boards b ON b.id = t.board_id JOIN columns c ON c.id = t.column_id
+                 JOIN task_types ty ON ty.id = t.type_id ",
             $tail
         )
     };
@@ -96,6 +105,11 @@ pub struct TaskDetail {
     board_name: String,
     column_name: String,
     done: bool,
+    type_name: String,
+    type_color: String,
+    type_icon: String,
+    /// The kinds of task its board has.
+    types: Vec<TaskType>,
     parent: Option<TaskRef>,
     subtasks: Vec<TaskRef>,
     /// What it waits on.
@@ -121,7 +135,8 @@ pub fn router() -> Router<AppState> {
 pub async fn cards(conn: &mut SqliteConnection, board_id: i64) -> Result<Vec<TaskCard>, ApiError> {
     Ok(sqlx::query_as(
         "SELECT t.id, t.board_id, t.column_id, t.parent_id, p.title AS parent_title,
-             p.type_id AS parent_type_id, t.type_id, t.position, t.title, t.created_by,
+             pty.color AS parent_type_color, t.type_id, ty.name AS type_name,
+             ty.color AS type_color, ty.icon AS type_icon, t.position, t.title, t.created_by,
              t.created_at, t.updated_at,
              (SELECT COUNT(*) FROM tasks s WHERE s.parent_id = t.id) AS subtasks,
              (SELECT COUNT(*) FROM tasks s JOIN columns sc ON sc.id = s.column_id
@@ -131,7 +146,9 @@ pub async fn cards(conn: &mut SqliteConnection, board_id: i64) -> Result<Vec<Tas
              (SELECT COUNT(*) FROM task_dependencies d JOIN tasks o ON o.id = d.depends_on
                  JOIN columns oc ON oc.id = o.column_id
                  WHERE d.task_id = t.id AND NOT oc.done) AS waiting_on
-         FROM tasks t JOIN columns c ON c.id = t.column_id LEFT JOIN tasks p ON p.id = t.parent_id
+         FROM tasks t JOIN columns c ON c.id = t.column_id
+             JOIN task_types ty ON ty.id = t.type_id
+             LEFT JOIN tasks p ON p.id = t.parent_id LEFT JOIN task_types pty ON pty.id = p.type_id
          WHERE t.board_id = ? ORDER BY c.position, t.position, t.id",
     )
     .bind(board_id)
@@ -203,11 +220,16 @@ async fn detail(
     .await?;
     let comments = comments::of_task(&mut conn, id).await?;
     let attachments = attachments::of_task(&mut conn, id).await?;
+    let types = types::of_board(&mut conn, task.board_id).await?;
     Ok(Json(TaskDetail {
         task,
         board_name: this.board_name,
         column_name: this.column_name,
         done: this.done,
+        type_name: this.type_name,
+        type_color: this.type_color,
+        type_icon: this.type_icon,
+        types,
         parent,
         subtasks,
         depends_on,
@@ -226,7 +248,7 @@ struct NewTask {
     title: String,
     #[serde(default)]
     description: String,
-    /// The type called Task, else the first, when left out.
+    /// One of the board's types; the one called Task, else the first, when left out.
     #[serde(default)]
     type_id: Option<i64>,
     /// Makes it a subtask of this task.
@@ -257,8 +279,10 @@ async fn create(
             .ok_or_else(|| ApiError::internal("a board without columns"))?,
     };
     let type_id = match body.type_id {
-        Some(id) => types::ensure_exists(change.conn(), id).await.map(|()| id)?,
-        None => types::default(change.conn()).await?,
+        Some(id) => types::ensure_on_board(change.conn(), id, board.id)
+            .await
+            .map(|()| id)?,
+        None => types::default(change.conn(), board.id).await?,
     };
     let parent = match body.parent_id {
         Some(id) => Some(ensure_exists(change.conn(), id).await?),
@@ -327,7 +351,7 @@ async fn update(
     let mut change = Change::begin(&state, &user).await?;
     let before = find(change.conn(), id).await?;
     if let Some(type_id) = body.type_id {
-        types::ensure_exists(change.conn(), type_id).await?;
+        types::ensure_on_board(change.conn(), type_id, before.board_id).await?;
     }
     let parent = match body.parent_id {
         Patch::Set(Some(parent)) => {
@@ -442,14 +466,21 @@ async fn move_task(
         return Ok(Json(before));
     }
     order.insert(index, id);
+    // On another board, it takes that board's type of the same name, else its default.
+    let type_id = if column.board_id == before.board_id {
+        before.type_id
+    } else {
+        types::counterpart(change.conn(), before.type_id, column.board_id).await?
+    };
     sqlx::query(
-        "UPDATE tasks SET column_id = ?2, board_id = ?3,
+        "UPDATE tasks SET column_id = ?2, board_id = ?3, type_id = ?4,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1",
     )
     .bind(id)
     .bind(column.id)
     .bind(column.board_id)
+    .bind(type_id)
     .execute(change.conn())
     .await?;
     renumber(change.conn(), &order).await?;

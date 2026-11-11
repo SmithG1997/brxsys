@@ -1,11 +1,10 @@
 import { Input } from '@brxsys/ui-kit'
 import { Search } from '@brxsys/ui-kit/icons'
 import { useEffect, useState } from 'react'
-import { api, type TaskRef, type TaskType } from './api'
-import { TypeIcon, typeOf } from './taskTypes'
+import { api, type TaskRef } from './api'
+import { lookOf, TypeIcon } from './taskTypes'
 
 type Props = {
-  types: TaskType[]
   /** Tasks not to offer, e.g. the task itself. */
   exclude: number[]
   onPick: (task: TaskRef) => void
@@ -14,7 +13,7 @@ type Props = {
 }
 
 /** Finds a task on any board by its number or words of its title. */
-export function TaskPicker({ types, exclude, onPick, onCancel, label }: Props) {
+export function TaskPicker({ exclude, onPick, onCancel, label }: Props) {
   const [query, setQuery] = useState('')
   const [found, setFound] = useState<TaskRef[]>([])
   const [active, setActive] = useState(0)
@@ -75,7 +74,7 @@ export function TaskPicker({ types, exclude, onPick, onCancel, label }: Props) {
                 onMouseEnter={() => setActive(index)}
                 onClick={() => onPick(task)}
               >
-                <TypeIcon type={typeOf(types, task.type_id)} />
+                <TypeIcon type={lookOf(task)} />
                 <span className="picker-title">
                   #{task.id} {task.title}
                 </span>
