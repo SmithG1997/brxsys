@@ -39,7 +39,7 @@ macro_rules! session_columns {
 
 #[derive(Serialize, FromRow)]
 pub struct Session {
-    id: i64,
+    pub id: i64,
     folder_id: Option<i64>,
     title: String,
     /// What the session talks to: a provider package, one of its models and an effort level.
@@ -59,11 +59,11 @@ pub struct Session {
     waiting: bool,
 }
 
-#[derive(Serialize, Deserialize, FromRow, Default)]
-struct ModelChoice {
-    provider: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
+#[derive(Serialize, Deserialize, FromRow, Default, Clone, Debug, PartialEq)]
+pub struct ModelChoice {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -76,7 +76,7 @@ struct MessageRow {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Message {
-    id: i64,
+    pub id: i64,
     /// `user` or `assistant`.
     pub role: String,
     /// Content blocks, e.g. `[{"type": "text", "text": "..."}]`, as in the provider API. A reply
@@ -141,27 +141,40 @@ async fn create(
     State(state): State<AppState>,
     Json(body): Json<CreateSession>,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
-    let title = validate_title(&body.title)?;
-    if let Some(folder) = body.folder_id {
+    let approvals = body.approvals.as_deref().unwrap_or("normal");
+    let session = insert(&state, user, body.folder_id, &body.title, body.model, approvals).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// Makes a session in the user's folder (or at the top), checked as the page's would be.
+pub async fn insert(
+    state: &AppState,
+    user: User,
+    folder: Option<i64>,
+    title: &str,
+    model: ModelChoice,
+    approvals: &str,
+) -> Result<Session, ApiError> {
+    let title = validate_title(title)?;
+    if let Some(folder) = folder {
         folders::ensure_owned(&state.db, user, folder).await?;
     }
-    let model = validate_model(body.model)?;
-    let approvals = validate_approvals(body.approvals.as_deref().unwrap_or("normal"))?;
-    let session = sqlx::query_as(concat!(
+    let model = validate_model(model)?;
+    let approvals = validate_approvals(approvals)?;
+    Ok(sqlx::query_as(concat!(
         "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort, approvals)
          VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING ",
         session_columns!()
     ))
     .bind(user.0)
-    .bind(body.folder_id)
+    .bind(folder)
     .bind(title)
     .bind(model.provider)
     .bind(model.model)
     .bind(model.effort)
     .bind(approvals)
     .fetch_one(&state.db)
-    .await?;
-    Ok((StatusCode::CREATED, Json(session)))
+    .await?)
 }
 
 #[derive(Deserialize)]
@@ -240,6 +253,12 @@ async fn delete(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    remove(&state, user, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the user's session with its messages, and stops its run.
+pub async fn remove(state: &AppState, user: User, id: i64) -> Result<(), ApiError> {
     let deleted = sqlx::query("DELETE FROM sessions WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(user.0)
@@ -251,7 +270,7 @@ async fn delete(
     }
     // A run of a deleted session has nowhere to put its reply.
     state.runs.stop(id);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 async fn messages(
@@ -290,13 +309,26 @@ async fn send(
     Path(id): Path<i64>,
     Json(body): Json<SendMessage>,
 ) -> Result<Response, ApiError> {
-    let text = body.text.trim();
+    let events = start_turn(&state, user, id, &body.text, body.model).await?;
+    Ok(runs::sse(events).into_response())
+}
+
+/// Stores a message of the user's in their session and starts the run that answers it, with the
+/// model given (which the session keeps). The run's events, as [`send`] describes them.
+pub async fn start_turn(
+    state: &AppState,
+    user: User,
+    id: i64,
+    text: &str,
+    model: ModelChoice,
+) -> Result<impl futures_util::Stream<Item = runs::SseItem> + Send + use<>, ApiError> {
+    let text = text.trim();
     if text.is_empty() || text.len() > MAX_MESSAGE_LEN {
         return Err(ApiError::BadRequest(format!(
             "a message must be 1-{MAX_MESSAGE_LEN} bytes"
         )));
     }
-    let model = validate_model(body.model)?;
+    let model = validate_model(model)?;
     let (Some(provider), Some(model_id)) = (model.provider.clone(), model.model.clone()) else {
         return Err(ApiError::BadRequest("choose a model to send with".into()));
     };
@@ -334,11 +366,36 @@ async fn send(
         approvals: runs::Approvals::parse(&approvals).unwrap_or_default(),
         messages,
     };
-    let events = state
+    state
         .runs
         .start(state.run_context(), request, RunEvent::Message(sent.into()))
-        .ok_or_else(already_running)?;
-    Ok(runs::sse(events).into_response())
+        .ok_or_else(already_running)
+}
+
+/// A session of the user's: its title and messages, for reading it back. Not found unless it's
+/// theirs.
+pub async fn transcript(
+    db: &sqlx::SqlitePool,
+    user: User,
+    id: i64,
+) -> Result<(String, Vec<Message>), ApiError> {
+    let mut conn = db.acquire().await?;
+    ensure_owned(&mut *conn, user, id).await?;
+    let title = fetch(&mut *conn, id).await?.title;
+    Ok((title, load_messages(&mut *conn, id).await?))
+}
+
+/// The model the user sent with last, in any session: what the page would offer first.
+pub async fn last_model(db: &sqlx::SqlitePool, user: User) -> Result<ModelChoice, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT provider, model, effort FROM sessions
+         WHERE user_id = ? AND provider IS NOT NULL AND model IS NOT NULL
+         ORDER BY updated_at DESC, id DESC LIMIT 1",
+    )
+    .bind(user.0)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or_default())
 }
 
 /// The session's run from where it is, for a page opened while it goes on; just `done` when

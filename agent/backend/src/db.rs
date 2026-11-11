@@ -30,3 +30,42 @@ pub async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     MIGRATOR.run(&pool).await?;
     Ok(pool)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A deleted session's id isn't handed out again, also when it was the newest; messages still
+    /// go with their sessions.
+    #[tokio::test]
+    async fn session_ids_are_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("state.db")).await.unwrap();
+        let new_session = || async {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO sessions (user_id, title) VALUES (1, 't') RETURNING id",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let first = new_session().await;
+        sqlx::query("INSERT INTO messages (session_id, role, content) VALUES (?, 'user', '[]')")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "messages go with their session");
+        assert!(new_session().await > first);
+        pool.close().await;
+    }
+}

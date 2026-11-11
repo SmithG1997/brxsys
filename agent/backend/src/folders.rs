@@ -157,6 +157,32 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The user's folder of that name at the top of their tree, made if it isn't there.
+pub async fn top_level(db: &sqlx::SqlitePool, user: User, name: &str) -> Result<i64, ApiError> {
+    let name = validate_name(name)?;
+    let mut tx = db.begin().await?;
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND name = ?
+         ORDER BY id LIMIT 1",
+    )
+    .bind(user.0)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = match found {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar("INSERT INTO folders (user_id, name) VALUES (?, ?) RETURNING id")
+                .bind(user.0)
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// Not found unless the folder exists and is the user's.
 pub async fn ensure_owned<'e>(
     db: impl sqlx::SqliteExecutor<'e>,

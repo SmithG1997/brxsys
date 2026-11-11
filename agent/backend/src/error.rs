@@ -14,6 +14,8 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Conflict(String),
+    /// The caller may not do this, e.g. act as another user.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -44,6 +46,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             Self::Internal(err) => {
                 tracing::error!(%err, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())

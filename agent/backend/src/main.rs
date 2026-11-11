@@ -1,3 +1,4 @@
+mod automations;
 mod db;
 mod error;
 mod folders;
@@ -10,6 +11,7 @@ mod skills;
 mod system;
 mod system_api;
 mod tools;
+mod transcripts;
 mod user;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -60,6 +62,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .merge(folders::router())
         .merge(sessions::router())
         .merge(providers::router())
+        .merge(automations::router())
         .with_state(state);
     let router = Router::new().nest("/api", api);
 
@@ -119,9 +122,9 @@ async fn main() {
     let system_api = system_api::SystemApi::from_env();
     let providers = providers::Providers::new(system_api.clone());
     let state = AppState {
-        db,
+        db: db.clone(),
         providers: providers.clone(),
-        tools: tools::Tools::new(system_api, providers, shared, skills),
+        tools: tools::Tools::new(db, system_api, providers, shared, skills),
         runs: Arc::default(),
     };
     axum::serve(listener, app(state, static_dir))

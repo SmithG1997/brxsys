@@ -1,8 +1,8 @@
-//! A run's tools: the agent's own (see `shared.rs` and `skills.rs`), and those from packages (or dev tunnels) with
-//! the `brxsys.ai-tools` label, called through the system's proxy (see `brxsys-tool-api`). Skills
-//! from packages with the `brxsys.ai-skills` label come with them. They're looked up at the start
-//! of each run, so a run has the same tools and skills throughout, and a package that doesn't
-//! answer is left out of it.
+//! A run's tools: the agent's own (see `shared.rs`, `skills.rs` and `transcripts.rs`), and those
+//! from packages (or dev tunnels) with the `brxsys.ai-tools` label, called through the system's
+//! proxy (see `brxsys-tool-api`). Skills from packages with the `brxsys.ai-skills` label come with
+//! them. They're looked up at the start of each run, so a run has the same tools and skills
+//! throughout, and a package that doesn't answer is left out of it.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -14,12 +14,14 @@ use brxsys_tool_api::{
 use futures_util::future::join_all;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 
 use crate::{
     providers::Providers,
     shared::{self, Shared},
     skills::{self, Skill, Skills, ViewInput},
     system_api::SystemApi,
+    transcripts,
 };
 
 /// How long a package gets to list its tools.
@@ -39,6 +41,8 @@ Leave it out otherwise.";
 
 #[derive(Clone)]
 pub struct Tools {
+    /// The agent's database, for reading back sessions.
+    db: SqlitePool,
     api: SystemApi,
     providers: Providers,
     shared: Shared,
@@ -85,6 +89,7 @@ enum Source {
 enum Own {
     Shared,
     Skills,
+    Sessions,
 }
 
 impl Own {
@@ -92,13 +97,21 @@ impl Own {
         match self {
             Self::Shared => shared::NAME,
             Self::Skills => skills::NAME,
+            Self::Sessions => transcripts::NAME,
         }
     }
 }
 
 impl Tools {
-    pub fn new(api: SystemApi, providers: Providers, shared: Shared, skills: Skills) -> Self {
+    pub fn new(
+        db: SqlitePool,
+        api: SystemApi,
+        providers: Providers,
+        shared: Shared,
+        skills: Skills,
+    ) -> Self {
         Self {
+            db,
             api,
             providers,
             shared,
@@ -119,6 +132,7 @@ impl Tools {
         let own = vec![
             (Own::Shared, shared::definitions()),
             (Own::Skills, skills::definitions()),
+            (Own::Sessions, transcripts::definitions()),
         ];
         let (tools, package_skills) = tokio::join!(
             self.listed::<ToolDefinition>(LABEL, TOOLS_PATH),
@@ -248,6 +262,10 @@ impl Tools {
             }
             Source::Own(Own::Skills) => {
                 return self.skills.call(&entry.definition.name, input).await;
+            }
+            Source::Own(Own::Sessions) => {
+                return transcripts::call(&self.db, caller.user, &entry.definition.name, input)
+                    .await;
             }
             Source::Package(package) => package,
         };

@@ -678,9 +678,12 @@ fn follow(
     stream::iter(first).chain(live).map(|event| Ok(event.sse()))
 }
 
+/// An event of a run's stream, as a page gets it.
+pub type SseItem = Result<SseEvent, Infallible>;
+
 /// The events as a response.
 pub fn sse(
-    events: impl Stream<Item = Result<SseEvent, Infallible>> + Send + 'static,
+    events: impl Stream<Item = SseItem> + Send + 'static,
 ) -> impl IntoResponse {
     Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }

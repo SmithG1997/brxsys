@@ -30,11 +30,11 @@ pub struct Providers {
 #[derive(Serialize)]
 pub struct Provider {
     /// The package's name: what a session stores, and where it's called.
-    id: String,
-    name: String,
+    pub id: String,
+    pub name: String,
     /// A dev tunnel rather than an installed package.
-    dev: bool,
-    models: Vec<Model>,
+    pub dev: bool,
+    pub models: Vec<Model>,
 }
 
 impl Providers {
