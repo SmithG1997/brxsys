@@ -1,6 +1,7 @@
 mod crypto;
 mod entries;
 mod error;
+mod skills;
 mod store;
 mod system;
 mod user;
@@ -40,7 +41,11 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .merge(entries::router())
         .merge(v1::router());
-    let router = Router::new().nest("/api", api).with_state(state);
+    // The app's own API under /api; the skills API (for the agent) at its own paths.
+    let router = Router::new()
+        .nest("/api", api)
+        .merge(skills::router())
+        .with_state(state);
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {

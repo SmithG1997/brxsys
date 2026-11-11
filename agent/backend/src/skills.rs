@@ -7,7 +7,7 @@
 
 pub mod search;
 
-use brxsys_tool_api::{ToolDefinition, ToolOutput};
+use brxsys_tool_api::{SkillSummary, ToolDefinition, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,7 +26,8 @@ const SHIPPED: &[(&str, &str)] = &[("skills", include_str!("skills/shipped/skill
 
 const PROMPT: &str = "Skills are written-down ways of doing kinds of tasks, kept by you and the \
 user: before a non-trivial task, find the skills for it with skill_search, read them with \
-skill_view and follow them.";
+skill_view and follow them. Skills named <package>/<name> come from packages on the system and \
+can't be changed.";
 const PINNED_PROMPT: &str = "These skills are pinned, so you always see them:";
 
 #[derive(Clone)]
@@ -66,6 +67,10 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 
 pub fn definitions() -> Vec<ToolDefinition> {
     let name = json!({ "type": "string", "description": "The skill's name." });
+    let own = json!({
+        "type": "string",
+        "description": "The skill's name; one of your own, not a package's.",
+    });
     let path = |what: &str| {
         json!({
             "type": "string",
@@ -83,8 +88,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "view",
-            "Read a skill: its SKILL.md, followed by a list of its other files, or one of those \
-             files with path.",
+            "Read a skill, yours or a package's (<package>/<name>): its SKILL.md, followed by a \
+             list of its other files, or one of those files with path.",
             json!({ "name": name, "path": path("SKILL.md by default") }),
             &["name"],
         ),
@@ -94,7 +99,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
              skill if it's new; it must start with frontmatter with the skill's name and a \
              description. Follow the skills skill.",
             json!({
-                "name": name,
+                "name": own,
                 "path": path("SKILL.md by default"),
                 "content": { "type": "string" },
             }),
@@ -106,7 +111,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
              enough of the surroundings to make it unique), unless replace_all is set, which \
              replaces every one. The text must match exactly, whitespace included.",
             json!({
-                "name": name,
+                "name": own,
                 "path": path("SKILL.md by default"),
                 "old_text": { "type": "string" },
                 "new_text": { "type": "string" },
@@ -117,7 +122,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool(
             "delete",
             "Delete a skill with all its files, or one of its files (or folders) with path.",
-            json!({ "name": name, "path": path("leave it out to delete the whole skill") }),
+            json!({ "name": own, "path": path("leave it out to delete the whole skill") }),
             &["name"],
         ),
     ]
@@ -125,9 +130,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ViewInput {
-    name: String,
-    path: Option<String>,
+pub struct ViewInput {
+    pub name: String,
+    pub path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,13 +210,16 @@ impl Skills {
     }
 
     /// What the system prompt says about skills, with the pinned ones.
-    pub async fn prompt(&self) -> String {
+    /// The system prompt's paragraph on skills, with the pinned ones: the agent's own, then the
+    /// packages' (`packages`).
+    pub async fn prompt(&self, packages: &[Skill]) -> String {
         let skills = self.clone();
         let index = tokio::task::spawn_blocking(move || skills.index())
             .await
             .unwrap_or_default();
         let pinned: Vec<_> = index
             .iter()
+            .chain(packages)
             .filter(|skill| skill.pinned)
             .map(|skill| format!("- {}: {}", skill.name, skill.description))
             .collect();
@@ -345,6 +353,12 @@ fn file(name: &str, path: &str) -> String {
 }
 
 fn check_name(name: &str) -> Result<(), String> {
+    if name.contains('/') {
+        return Err(format!(
+            "{name} is a package's skill: it can only be read. Write a skill of your own for \
+             what it's missing"
+        ));
+    }
     let valid = !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && name.split('-').all(|part| {
@@ -378,6 +392,29 @@ fn skill_path(path: Option<&str>) -> Result<String, String> {
 }
 
 /// Checks a skill's `SKILL.md`: frontmatter with its name and a description.
+/// Whether a package's skill, as it lists it, is one the agent takes.
+pub fn check_summary(skill: &SkillSummary) -> Result<(), String> {
+    check_name(&skill.name)?;
+    check_description(&skill.description)?;
+    for file in &skill.files {
+        skill_path(Some(file))?;
+    }
+    Ok(())
+}
+
+fn check_description(description: &str) -> Result<(), String> {
+    let description = description.trim();
+    if description.is_empty() {
+        return Err("the description is empty".into());
+    }
+    if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(format!(
+            "the description is longer than {MAX_DESCRIPTION_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
+
 fn check(name: &str, text: &str) -> Result<Frontmatter, String> {
     let frontmatter: Frontmatter = serde_saphyr::from_str(frontmatter(text)?)
         .map_err(|err| format!("the frontmatter isn't right: {err}"))?;
@@ -387,15 +424,8 @@ fn check(name: &str, text: &str) -> Result<Frontmatter, String> {
             frontmatter.name
         ));
     }
-    let description = frontmatter.description.trim();
-    if description.is_empty() {
-        return Err("the frontmatter's description is empty".into());
-    }
-    if description.chars().count() > MAX_DESCRIPTION_CHARS {
-        return Err(format!(
-            "the description is longer than {MAX_DESCRIPTION_CHARS} characters"
-        ));
-    }
+    check_description(&frontmatter.description)
+        .map_err(|err| format!("in the frontmatter, {err}"))?;
     Ok(frontmatter)
 }
 
@@ -502,12 +532,12 @@ mod tests {
     async fn installs_shipped_skills_and_pins_them() {
         let (_dir, skills) = skills();
         assert!(skills.index().is_empty());
-        assert_eq!(skills.prompt().await, PROMPT);
+        assert_eq!(skills.prompt(&[]).await, PROMPT);
         skills.install();
         let index = skills.index();
         assert_eq!(index.len(), SHIPPED.len());
         assert!(index.iter().all(|skill| skill.pinned));
-        let prompt = skills.prompt().await;
+        let prompt = skills.prompt(&[]).await;
         assert!(prompt.contains(PINNED_PROMPT) && prompt.contains("\n- skills: How skills work"));
 
         // Changed, it stays changed.
@@ -515,5 +545,33 @@ mod tests {
         skills.run("edit", edit).unwrap();
         skills.install();
         assert!(!skills.index()[0].pinned);
+
+        // A package's pinned skill is in it too; its others aren't.
+        let package = |name: &str, pinned| Skill {
+            name: name.into(),
+            description: format!("About {name}."),
+            pinned,
+        };
+        let prompt = skills
+            .prompt(&[package("vault/secrets", true), package("vault/other", false)])
+            .await;
+        assert!(prompt.contains("\n- vault/secrets: About vault/secrets."));
+        assert!(!prompt.contains("vault/other"));
+    }
+
+    #[test]
+    fn checks_package_skills() {
+        let summary = |name: &str, files: &[&str]| SkillSummary {
+            name: name.into(),
+            description: "Reading secrets.".into(),
+            pinned: false,
+            files: files.iter().map(|file| (*file).to_owned()).collect(),
+        };
+        assert!(check_summary(&summary("secrets", &["reference/api.md"])).is_ok());
+        assert!(check_summary(&summary("Secrets", &[])).is_err());
+        assert!(check_summary(&summary("secrets", &["../escape.md"])).is_err());
+        let (_dir, skills) = skills();
+        let write = json!({"name": "vault/secrets", "content": "x"});
+        assert!(skills.run("write", write).unwrap_err().contains("can only be read"));
     }
 }

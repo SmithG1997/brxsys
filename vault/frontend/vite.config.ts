@@ -41,11 +41,12 @@ export default defineConfig(({ command }) => ({
     // The dev server is only reached through the dev tunnel, and other packages call it
     // with the system's host, e.g. brxsys-system:8080, which Vite refuses by default.
     allowedHosts: true,
-    proxy: {
-      [`${publicPath}api`]: {
-        target: backendUrl,
-        rewrite: (path: string) => path.slice(publicPath.length - 1),
-      },
-    },
+    // The backend serves the app's API (api/) and the skills API (ai/) for the agent.
+    proxy: Object.fromEntries(
+      ['api', 'ai/'].map((prefix) => [
+        `${publicPath}${prefix}`,
+        { target: backendUrl, rewrite: (path: string) => path.slice(publicPath.length - 1) },
+      ]),
+    ),
   },
 }))

@@ -1,5 +1,6 @@
 //! `skill_search`: a small agent that picks the skills for a task. It gets the task, as the
-//! session's model wrote it, and the index (every skill's name and description), may open likely
+//! session's model wrote it, and the index (every skill's name and description, the agent's own
+//! and the packages'), may open likely
 //! skills with `skill_view`, and answers with the ones that fit and why. It runs on the session
 //! provider's small model (else the session's own) at its lowest effort. Its calls aren't stored:
 //! the session sees only the answer.
@@ -12,10 +13,10 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{NAME, Skill, Skills, definitions};
+use super::{NAME, Skill, definitions};
 use crate::{
     providers::Providers,
-    tools::{self, Caller},
+    tools::{self, Caller, Toolset, Tools},
 };
 
 /// Rounds of opening skills before it must answer.
@@ -40,8 +41,8 @@ struct SearchInput {
 
 /// Runs a search. Whatever goes wrong is its error.
 pub async fn call(
-    skills: &Skills,
-    providers: &Providers,
+    tools: &Tools,
+    toolset: &Toolset,
     caller: &Caller<'_>,
     input: Value,
 ) -> ToolOutput {
@@ -49,7 +50,7 @@ pub async fn call(
         Ok(input) => input,
         Err(err) => return ToolOutput::error(format!("invalid input: {err}")),
     };
-    let search = search(skills, providers, caller, input.request.trim());
+    let search = search(tools, toolset, caller, input.request.trim());
     match tokio::time::timeout(TIMEOUT, search).await {
         Ok(Ok(text)) => ToolOutput::text(text),
         Ok(Err(error)) => ToolOutput::error(error),
@@ -58,20 +59,22 @@ pub async fn call(
 }
 
 async fn search(
-    skills: &Skills,
-    providers: &Providers,
+    tools: &Tools,
+    toolset: &Toolset,
     caller: &Caller<'_>,
     request: &str,
 ) -> Result<String, String> {
+    let providers = tools.providers();
     if request.is_empty() {
         return Err("say what the task is".into());
     }
-    let index = {
-        let skills = skills.clone();
+    let mut index = {
+        let skills = tools.skills().clone();
         tokio::task::spawn_blocking(move || skills.index())
             .await
             .map_err(|err| format!("couldn't read the skills: {err}"))?
     };
+    index.extend(toolset.package_skills());
     if index.is_empty() {
         return Ok("There are no skills yet.".into());
     }
@@ -110,7 +113,7 @@ async fn search(
         request.messages.push(reply);
         let mut results = Vec::new();
         for (id, input) in calls {
-            let output = skills.call("view", input).await;
+            let output = tools.view_skill(toolset, input).await;
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id,
                 content: tools::result_content(&output),

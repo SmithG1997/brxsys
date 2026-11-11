@@ -18,6 +18,9 @@ conversation, so a skill is how something learned once gets used again.
   points to (`skill_view` with `path`) when you get to the part that needs them.
 - When a skill turns out wrong or out of date while you follow it, finish the task the way that
   works, then fix the skill.
+- Skills named `<package>/<name>` come with packages on the system, and can't be changed. When
+  one is wrong or misses something, tell the user, and keep what you learned in a skill of your
+  own.
 
 ## When to write or update one
 

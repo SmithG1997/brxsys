@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 base64 = "0.23.1"
+brxsys-tool-api = { path = "../../agent/tool-api" }
 chacha20poly1305 = "0.10"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }

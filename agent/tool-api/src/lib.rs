@@ -11,6 +11,17 @@
 //!
 //! The model sees a package's tools as `<package>_<name>`, so names are short and plain:
 //! lowercase letters, digits and `_`.
+//!
+//! **Skills, version 1.** A package with the label [`SKILLS_LABEL`] set to [`VERSION`] gives the
+//! agent skills: written-down ways of doing kinds of tasks, in the Agent Skills format (a
+//! `SKILL.md` with `name` and `description` frontmatter, and any files it points to).
+//! - `GET` [`SKILLS_PATH`] returns them, as [`SkillSummary`]s.
+//! - `GET` [`SKILLS_PATH`]`/<name>/<path>` returns one of a skill's files as text, `SKILL.md` or
+//!   one of its `files`.
+//!
+//! The model sees them as `<package>/<name>`, finds them with its skill search and reads them, but
+//! can't change them. Names are like the agent's own skills': lowercase letters, digits and single
+//! hyphens, at most 64.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +29,23 @@ use serde_json::Value;
 pub const LABEL: &str = "brxsys.ai-tools";
 pub const VERSION: &str = "1";
 pub const TOOLS_PATH: &str = "/ai/v1/tools";
+pub const SKILLS_LABEL: &str = "brxsys.ai-skills";
+pub const SKILLS_PATH: &str = "/ai/v1/skills";
+pub const SKILL_FILE: &str = "SKILL.md";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SkillSummary {
+    pub name: String,
+    /// What it's for and when to use it, as in its frontmatter: searches match against it.
+    pub description: String,
+    /// Whether its name and description are in every prompt of the agent, so the model always
+    /// knows it. For what applies to most tasks: it costs every run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Its other files, by path, e.g. `reference/api.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ToolDefinition {

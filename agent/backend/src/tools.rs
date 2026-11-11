@@ -1,19 +1,24 @@
 //! A run's tools: the agent's own (see `shared.rs` and `skills.rs`), and those from packages (or dev tunnels) with
-//! the `brxsys.ai-tools` label, called through the system's proxy (see `brxsys-tool-api`). They're
-//! looked up at the start of each run, so a run has the same tools throughout, and a package that
-//! doesn't answer is left out of it.
+//! the `brxsys.ai-tools` label, called through the system's proxy (see `brxsys-tool-api`). Skills
+//! from packages with the `brxsys.ai-skills` label come with them. They're looked up at the start
+//! of each run, so a run has the same tools and skills throughout, and a package that doesn't
+//! answer is left out of it.
 
 use std::{collections::HashSet, time::Duration};
 
 use brxsys_provider_api::{ContentBlock, Tool};
-use brxsys_tool_api::{Content, LABEL, TOOLS_PATH, ToolCall, ToolDefinition, ToolOutput, VERSION};
+use brxsys_tool_api::{
+    Content, LABEL, SKILL_FILE, SKILLS_LABEL, SKILLS_PATH, SkillSummary, TOOLS_PATH, ToolCall,
+    ToolDefinition, ToolOutput, VERSION,
+};
 use futures_util::future::join_all;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
     providers::Providers,
     shared::{self, Shared},
-    skills::{self, Skills},
+    skills::{self, Skill, Skills, ViewInput},
     system_api::SystemApi,
 };
 
@@ -50,10 +55,12 @@ pub struct Caller<'a> {
     pub model: &'a str,
 }
 
-/// The tools a run has.
+/// The tools a run has, and the skills of packages.
 #[derive(Default)]
 pub struct Toolset {
     tools: Vec<Entry>,
+    /// By package, as each listed them (checked).
+    skills: Vec<(String, SkillSummary)>,
 }
 
 struct Entry {
@@ -103,23 +110,44 @@ impl Tools {
         &self.skills
     }
 
-    /// The agent's own tools and those the packages have now.
+    pub fn providers(&self) -> &Providers {
+        &self.providers
+    }
+
+    /// The agent's own tools and those the packages have now, and the packages' skills.
     pub async fn discover(&self) -> Toolset {
         let own = vec![
             (Own::Shared, shared::definitions()),
             (Own::Skills, skills::definitions()),
         ];
-        Toolset::new(own, self.packages().await)
+        let (tools, package_skills) = tokio::join!(
+            self.listed::<ToolDefinition>(LABEL, TOOLS_PATH),
+            self.listed::<SkillSummary>(SKILLS_LABEL, SKILLS_PATH),
+        );
+        let mut toolset = Toolset::new(own, tools);
+        toolset.skills = package_skills
+            .into_iter()
+            .flat_map(|(package, list)| list.into_iter().map(move |skill| (package.clone(), skill)))
+            .filter(|(package, skill)| match skills::check_summary(skill) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(package, skill = skill.name, err, "leaving out a skill");
+                    false
+                }
+            })
+            .collect();
+        toolset
     }
 
-    async fn packages(&self) -> Vec<(String, Vec<ToolDefinition>)> {
+    /// What each package with the label lists at the path: its tools or its skills.
+    async fn listed<T: DeserializeOwned>(&self, label: &str, path: &str) -> Vec<(String, Vec<T>)> {
         let Ok((url, token)) = self.api.system() else {
             return Vec::new();
         };
-        let packages = match self.api.packages(LABEL, VERSION).await {
+        let packages = match self.api.packages(label, VERSION).await {
             Ok(packages) => packages,
             Err(err) => {
-                tracing::warn!(%err, "couldn't list the tool packages");
+                tracing::warn!(label, %err, "couldn't list the packages");
                 return Vec::new();
             }
         };
@@ -127,26 +155,68 @@ impl Tools {
             let list = self
                 .api
                 .http
-                .get(format!("{url}/pkg/{}{TOOLS_PATH}", package.name))
+                .get(format!("{url}/pkg/{}{path}", package.name))
                 .timeout(LIST_TIMEOUT)
                 .bearer_auth(token)
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status);
             let list = match list {
-                Ok(response) => response.json::<Vec<ToolDefinition>>().await,
+                Ok(response) => response.json::<Vec<T>>().await,
                 Err(err) => Err(err),
             };
             match list {
                 Ok(list) => Some((package.name, list)),
                 Err(err) => {
-                    tracing::warn!(package = package.name, %err, "a tool package didn't answer");
+                    tracing::warn!(package = package.name, path, %err, "a package didn't answer");
                     None
                 }
             }
         }))
         .await;
         lists.into_iter().flatten().collect()
+    }
+
+    /// `skill_view`: a package's skill (`<package>/<name>`) from its package, else one of the
+    /// agent's own.
+    pub async fn view_skill(&self, toolset: &Toolset, input: Value) -> ToolOutput {
+        let view: ViewInput = match serde_json::from_value(input.clone()) {
+            Ok(view) => view,
+            Err(err) => return ToolOutput::error(format!("invalid input: {err}")),
+        };
+        let Some((package, name)) = view.name.split_once('/') else {
+            return self.skills.call("view", input).await;
+        };
+        let Some(skill) = toolset.package_skill(package, name) else {
+            return ToolOutput::error(format!("there's no skill called {}", view.name));
+        };
+        let path = view.path.as_deref().unwrap_or(SKILL_FILE).trim_start_matches("./");
+        if path != SKILL_FILE && !skill.files.iter().any(|file| file == path) {
+            return ToolOutput::error(format!("{} has no file {path}", view.name));
+        }
+        match self.package_file(package, name, path).await {
+            Ok(text) if path == SKILL_FILE && !skill.files.is_empty() => ToolOutput::text(format!(
+                "{text}\n\n[the skill's other files, read with path: {}]",
+                skill.files.join(", ")
+            )),
+            Ok(text) => ToolOutput::text(text),
+            Err(err) => ToolOutput::error(format!("couldn't read {}: {err}", view.name)),
+        }
+    }
+
+    async fn package_file(&self, package: &str, name: &str, path: &str) -> Result<String, String> {
+        let (url, token) = self.api.system()?;
+        let response = self
+            .api
+            .http
+            .get(format!("{url}/pkg/{package}{SKILLS_PATH}/{name}/{path}"))
+            .timeout(LIST_TIMEOUT)
+            .bearer_auth(token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|err| err.to_string())?;
+        response.text().await.map_err(|err| err.to_string())
     }
 
     /// Runs one of the set's tools. Whatever goes wrong is the tool's error, for the model.
@@ -171,7 +241,10 @@ impl Tools {
                 return self.shared.call(&entry.definition.name, input).await;
             }
             Source::Own(Own::Skills) if entry.definition.name == "search" => {
-                return skills::search::call(&self.skills, &self.providers, caller, input).await;
+                return skills::search::call(self, toolset, caller, input).await;
+            }
+            Source::Own(Own::Skills) if entry.definition.name == "view" => {
+                return self.view_skill(toolset, input).await;
             }
             Source::Own(Own::Skills) => {
                 return self.skills.call(&entry.definition.name, input).await;
@@ -259,7 +332,29 @@ impl Toolset {
             }
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
-        Self { tools }
+        Self {
+            tools,
+            skills: Vec::new(),
+        }
+    }
+
+    /// The packages' skills, as the model knows them: `<package>/<name>`.
+    pub fn package_skills(&self) -> Vec<Skill> {
+        self.skills
+            .iter()
+            .map(|(package, skill)| Skill {
+                name: format!("{package}/{}", skill.name),
+                description: skill.description.trim().to_owned(),
+                pinned: skill.pinned,
+            })
+            .collect()
+    }
+
+    fn package_skill(&self, package: &str, name: &str) -> Option<&SkillSummary> {
+        self.skills
+            .iter()
+            .find(|(owner, skill)| owner == package && skill.name == name)
+            .map(|(_, skill)| skill)
     }
 
     /// For the provider.

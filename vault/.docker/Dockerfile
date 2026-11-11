@@ -32,6 +32,9 @@ RUN case "${TARGETARCH}" in \
     esac \
  && echo "${arch}-unknown-linux-musl" > /rust-target \
  && rustup target add "$(cat /rust-target)"
+# The backend implements the agent's skills API, a crate it uses by path from the agent's folder,
+# so both keep their places in the repo.
+COPY agent/tool-api/ /src/agent/tool-api/
 COPY vault/backend/ /src/vault/backend/
 WORKDIR /src/vault/backend
 # The caches are per arch, as both platforms may build at once. Cargo's own lock is outside the

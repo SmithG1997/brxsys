@@ -380,7 +380,8 @@ impl Run {
             Err(err) => return Some(format!("a stored message couldn't be read: {err}")),
         };
         let toolset = context.tools.discover().await;
-        let system = request.approvals.system_prompt(&context.tools.skills().prompt().await);
+        let skills = context.tools.skills().prompt(&toolset.package_skills()).await;
+        let system = request.approvals.system_prompt(&skills);
         let session = request.session;
 
         for round in 0.. {
