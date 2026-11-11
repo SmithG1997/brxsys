@@ -6,3 +6,4 @@ packages:
   - agent/frontend
   - provider-claude-code/frontend
   - sandbox/frontend
+  - vault/frontend
