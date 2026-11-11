@@ -239,6 +239,7 @@ pub fn router() -> Router<AppState> {
         .route("/vms", get(list).post(create))
         .route("/vms/{name}", get(show).delete(remove))
         .route("/vms/{name}/state", put(change_state))
+        .route("/vms/{name}/disk", put(grow_disk))
         .route("/vms/{name}/terminal", get(terminal))
         .route("/vms/{name}/screen", get(screen))
 }
@@ -499,6 +500,66 @@ async fn change_state(
     };
     result?;
     tracing::info!(name, action, "changed VM state");
+    Ok(Json(find(&state, &name).await?))
+}
+
+#[derive(Deserialize)]
+struct DiskRequest {
+    disk_gib: u32,
+}
+
+/// Grows the VM's disk. Only while it's stopped: the `dir` pool can't grow the disk of a running
+/// VM. The images grow their root partition and filesystem to fit when they boot
+/// (`incus-growpart`), so the space is there once it's started again. Disks don't shrink.
+async fn grow_disk(
+    _user: User,
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<DiskRequest>,
+) -> Result<Json<VmView>, ApiError> {
+    let name = checked(name)?;
+    let vm = find(&state, &name).await?;
+    match vm.status.as_str() {
+        "stopped" => {}
+        "creating" | "failed" => return Err(ApiError::Conflict("it isn't made yet".into())),
+        _ => {
+            return Err(ApiError::Conflict(
+                "stop it first: its disk can only grow while it's off".into(),
+            ));
+        }
+    }
+    let (min, max) = DISK_GIB;
+    if !(min..=max).contains(&req.disk_gib) {
+        return Err(ApiError::BadRequest(format!(
+            "it can have {min}-{max} GiB of disk"
+        )));
+    }
+    let size = u64::from(req.disk_gib) * GIB;
+    if let Some(current) = vm.disk
+        && size <= current
+    {
+        return Err(ApiError::BadRequest(format!(
+            "it can only grow: it has {} GiB now",
+            current.div_ceil(GIB)
+        )));
+    }
+    // The root device as the VM has it (also when it comes from a profile), with the new size:
+    // set on the VM itself, that's what Incus resizes.
+    let instance = state
+        .incus
+        .get(&format!("/1.0/instances/{name}?recursion=1"))
+        .await?;
+    let mut root = instance["expanded_devices"]["root"].clone();
+    if !root.is_object() {
+        return Err(ApiError::Conflict("it has no root disk".into()));
+    }
+    root["size"] = json!(format!("{}GiB", req.disk_gib));
+    let body = json!({ "devices": { "root": root } });
+    state
+        .incus
+        .run(Method::PATCH, &format!("/1.0/instances/{name}"), Some(&body))
+        .await?;
+    tracing::info!(name, disk_gib = req.disk_gib, "grew VM disk");
     Ok(Json(find(&state, &name).await?))
 }
 

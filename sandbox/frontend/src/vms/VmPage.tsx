@@ -13,6 +13,7 @@ import {
   formatTimeAgo,
 } from '@brxsys/ui-kit'
 import {
+  HardDrive,
   Info,
   Monitor,
   MonitorOff,
@@ -25,6 +26,7 @@ import {
 import { useCallback, useState, type ReactNode } from 'react'
 import { api, errorMessage } from '../api'
 import { navigate } from '../router'
+import { GrowDiskModal } from './GrowDiskModal'
 import { Screen } from './Screen'
 import { Terminal } from './Terminal'
 import { usePolling } from './usePolling'
@@ -51,6 +53,7 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
   const [busy, setBusy] = useState<Action | 'delete' | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [growing, setGrowing] = useState(false)
   const back = () => navigate('/settings/vms')
 
   const act = async (action: Action) => {
@@ -140,6 +143,15 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
                   </Button>
                 </>
               )}
+              {made && (
+                <Button
+                  icon={<HardDrive />}
+                  disabled={busy !== null}
+                  onClick={() => setGrowing(true)}
+                >
+                  Grow disk
+                </Button>
+              )}
               {status !== 'creating' && (
                 <Button
                   variant="soft-danger"
@@ -189,6 +201,14 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
           </Live>
         )}
       </div>
+
+      {vm && made && growing && (
+        <GrowDiskModal
+          vm={vm}
+          onClose={() => setGrowing(false)}
+          onGrown={setVm}
+        />
+      )}
 
       <Modal
         open={deleting}
