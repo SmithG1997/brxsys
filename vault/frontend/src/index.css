@@ -5,3 +5,118 @@
 .settings {
   padding: 2px 2px 16px;
 }
+
+.loading {
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+/* The entries. Rows open the entry. */
+.entry-table {
+  width: 100%;
+}
+
+.entry-row {
+  cursor: pointer;
+}
+
+.entry-row:hover td {
+  background: var(--bx-surface-2);
+}
+
+/* A shared entry the user's personal one of the same name stands in for. */
+.entry-row--overridden td {
+  opacity: 0.55;
+}
+
+.entry-description,
+.entry-fields {
+  color: var(--bx-text-2);
+}
+
+.entry-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A field's value with its buttons. */
+.field-value,
+.field-input {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.field-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.field-text--hidden {
+  letter-spacing: 0.1em;
+}
+
+.field-file {
+  overflow-wrap: anywhere;
+}
+
+.field-meta {
+  margin-left: 4px;
+  color: var(--bx-text-2);
+}
+
+.entry-form {
+  display: grid;
+  gap: 16px;
+}
+
+.entry-form-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.entry-form-fields {
+  display: grid;
+  gap: 8px;
+}
+
+/* Name, kind, value, remove. */
+.field-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px minmax(0, 2fr) auto;
+  gap: 8px;
+  align-items: start;
+}
+
+.field-input > .bx-textarea {
+  flex: 1;
+  min-height: 0;
+  resize: vertical;
+}
+
+/* A secret being typed, hidden like a password but multiline, for keys and certificates. */
+.field-masked {
+  -webkit-text-security: disc;
+}
+
+.entry-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .entry-form-row,
+  .field-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.entry-actions {
+  display: flex;
+  gap: 8px;
+}

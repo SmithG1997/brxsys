@@ -1,16 +1,115 @@
-import { Card, CardHeader, EmptyState } from '@brxsys/ui-kit'
-import { KeyRound } from '@brxsys/ui-kit/icons'
+import { Banner, Button, Card, CardHeader, EmptyState, Pill, Table } from '@brxsys/ui-kit'
+import { KeyRound, Plus } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useState } from 'react'
+import { api, errorMessage, type Entry } from './api'
+import { EntryDetails } from './EntryDetails'
+import { EntryForm } from './EntryForm'
+
+type View = { kind: 'list' } | { kind: 'entry'; id: string } | { kind: 'edit'; id: string | null }
 
 /** The vault has only a settings page (`/settings`), which the system shows in its settings: the
- * stored secrets. */
+ * entries, an entry, or the form for one. */
 export default function App() {
+  const [entries, setEntries] = useState<Entry[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [view, setView] = useState<View>({ kind: 'list' })
+
+  const load = useCallback(
+    () =>
+      api<Entry[]>('entries').then(
+        (entries) => {
+          setEntries(entries)
+          setError(null)
+        },
+        (err: unknown) => setError(errorMessage(err)),
+      ),
+    [],
+  )
+  useEffect(() => void load(), [load])
+
+  const entry = view.kind !== 'list' && view.id ? entries?.find((entry) => entry.id === view.id) : undefined
+  const list = () => setView({ kind: 'list' })
+
   // No page margins: the system's settings column already places it.
   return (
     <div className="settings">
-      <Card>
-        <CardHeader title="Secrets" />
-        <EmptyState icon={<KeyRound />} title="No secrets yet" />
-      </Card>
+      {view.kind === 'edit' ? (
+        <EntryForm
+          entry={entry}
+          onCancel={() => setView(entry ? { kind: 'entry', id: entry.id } : { kind: 'list' })}
+          onSaved={(saved) => {
+            void load()
+            setView({ kind: 'entry', id: saved.id })
+          }}
+        />
+      ) : view.kind === 'entry' && entry ? (
+        <EntryDetails
+          entry={entry}
+          onBack={list}
+          onEdit={() => setView({ kind: 'edit', id: entry.id })}
+          onDeleted={() => {
+            void load()
+            list()
+          }}
+        />
+      ) : (
+        <Card>
+          <CardHeader
+            title="Secrets"
+            actions={
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Plus />}
+                disabled={!entries}
+                onClick={() => setView({ kind: 'edit', id: null })}
+              >
+                New
+              </Button>
+            }
+          />
+          {error && <Banner title="Couldn't load the secrets">{error}</Banner>}
+          {entries === null && !error && (
+            <div className="loading">
+              <span className="bx-spinner" aria-label="Loading" />
+            </div>
+          )}
+          {entries?.length === 0 && <EmptyState icon={<KeyRound />} title="No secrets yet" />}
+          {entries && entries.length > 0 && (
+            <Table className="entry-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Description</th>
+                  <th>Fields</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((entry) => (
+                  <tr
+                    key={entry.id}
+                    className={entry.overridden ? 'entry-row entry-row--overridden' : 'entry-row'}
+                    onClick={() => setView({ kind: 'entry', id: entry.id })}
+                  >
+                    <td className="bx-table-strong bx-mono">{entry.name}</td>
+                    <td className="entry-description">{entry.description}</td>
+                    <td className="entry-fields">{entry.fields.map((field) => field.name).join(', ')}</td>
+                    <td className="bx-table-end">
+                      <ScopePill entry={entry} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </Table>
+          )}
+        </Card>
+      )}
     </div>
   )
+}
+
+export function ScopePill({ entry }: { entry: Entry }) {
+  if (!entry.shared) return <Pill tone="accent">Personal</Pill>
+  return <Pill title={entry.overridden ? 'Your personal one is used' : undefined}>Shared</Pill>
 }

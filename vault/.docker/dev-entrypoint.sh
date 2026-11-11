@@ -18,6 +18,6 @@ if [[ ! -f node_modules/.vault-lock-hash || "$(cat node_modules/.vault-lock-hash
 fi
 
 (cd /app/vault/frontend && exec pnpm dev) &
-(cd /app/vault/backend && exec watchexec --restart --watch src --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/vault/backend && exec watchexec --restart --watch src --watch migrations --watch Cargo.toml --watch Cargo.lock -- cargo run) &
 
 wait -n
