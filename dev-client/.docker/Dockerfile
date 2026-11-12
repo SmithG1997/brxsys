@@ -1,10 +1,14 @@
 # syntax=docker/dockerfile:1
 
+# The Rust toolchain, pinned: a new rustc invalidates the whole cached target dir (a cold build of
+# every crate), so it changes only when bumped here, in every release Dockerfile at once.
+ARG RUST_VERSION=1.100
+
 # Release image: a static musl binary on a minimal Alpine base. Build context is dev-client/.
 #
 # Multi-platform without emulation: the binary is cross-compiled on the build platform, and the
 # target-platform stage only copies it in.
-FROM --platform=$BUILDPLATFORM rust:1-alpine AS build
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine AS build
 ARG TARGETARCH
 RUN apk add --no-cache musl-dev zig cargo-zigbuild
 RUN case "${TARGETARCH}" in \
