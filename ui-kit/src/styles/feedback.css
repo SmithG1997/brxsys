@@ -76,6 +76,9 @@
     padding-bottom: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    /* Browsers scroll a focused field just into the scroller's box, which
+       is under the sticky actions; keep it above them instead. */
+    scroll-padding-bottom: calc(60px + max(12px, env(safe-area-inset-bottom)));
   }
 
   .bx-modal-inner > :last-child:not(.bx-modal-actions) {
