@@ -120,10 +120,17 @@
   overflow-wrap: anywhere;
 }
 
-/* Table: the wrapper scrolls sideways when the table is wider than its box, so it never widens the page. */
+/*
+ * Table: the wrapper scrolls sideways when the table is wider than its box, so it never widens the page.
+ * The 4px padding (taken back by the margin) keeps focus rings and the touch hit areas of the
+ * controls at the table's edges inside it, so they're neither clipped nor make it scroll.
+ */
 .bx-table-wrap {
-  max-width: 100%;
+  max-width: calc(100% + 8px);
+  margin: -4px;
+  padding: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
   overscroll-behavior-x: contain;
 }
 
@@ -165,6 +172,20 @@
 
 .bx-table .bx-table-end {
   text-align: right;
+}
+
+/* A checkbox's 40px hit area is wider than the wrapper's padding: in the edge columns it grows inwards. */
+@media (pointer: coarse) {
+  .bx-table :is(th, td):first-child .bx-checkbox::before {
+    left: -4px;
+    transform: translateY(-50%);
+  }
+
+  .bx-table :is(th, td):last-child .bx-checkbox::before {
+    right: -4px;
+    left: auto;
+    transform: translateY(-50%);
+  }
 }
 
 /* Steps: a numbered or progress list. */

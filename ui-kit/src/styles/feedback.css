@@ -61,6 +61,41 @@
   }
 }
 
+/*
+ * Short screens (a phone in landscape, or with the on-screen keyboard open): the header and the body
+ * scroll together and the actions stick to the bottom, so they stay in view however little room is left.
+ */
+@media (height < 500px) {
+  .bx-modal {
+    max-height: calc(100dvh - 16px);
+  }
+
+  .bx-modal-inner {
+    gap: 12px;
+    padding-top: 16px;
+    padding-bottom: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .bx-modal-inner > :last-child:not(.bx-modal-actions) {
+    margin-bottom: 16px;
+  }
+
+  .bx-modal-body {
+    flex-shrink: 0;
+    overflow-y: visible;
+  }
+
+  .bx-modal-actions {
+    position: sticky;
+    bottom: 0;
+    margin-top: auto;
+    padding: 4px 0 max(12px, env(safe-area-inset-bottom));
+    background: var(--bx-surface);
+  }
+}
+
 @keyframes bx-sheet-in {
   from {
     transform: translateY(24px);
