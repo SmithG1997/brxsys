@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the brxsys system to the newest :latest image (see brx-autoupdate.sh)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/brx-autoupdate
+# Pull, recreate and the health wait (5 min), with room to spare.
+TimeoutStartSec=20min

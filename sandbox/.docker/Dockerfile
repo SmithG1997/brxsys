@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 
+# The Rust toolchain, pinned: a new rustc invalidates the whole cached target dir (a cold build of
+# every crate), so it changes only when bumped here, in every release Dockerfile at once.
+ARG RUST_VERSION=1.100
+
 # Release image: the Incus daemon on Debian, with the backend (a static musl
 # binary) and the prebuilt frontend. This is the image in the .brx package (scripts/build-brx.sh).
 #
@@ -23,7 +27,7 @@ RUN --mount=type=cache,target=/pnpm-store \
     pnpm install --offline --frozen-lockfile --store-dir /pnpm-store --filter brxsys-sandbox-frontend... \
  && pnpm --filter brxsys-sandbox-frontend build
 
-FROM --platform=$BUILDPLATFORM rust:1-alpine AS backend
+FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine AS backend
 ARG TARGETARCH
 RUN apk add --no-cache musl-dev zig cargo-zigbuild
 RUN case "${TARGETARCH}" in \
