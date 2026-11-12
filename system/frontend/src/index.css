@@ -1,8 +1,12 @@
 /* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
 
+/* Full-height layouts use dvh, the height actually visible: on phones 100vh is the height with
+   the browser's bars hidden, so a 100vh page is taller than the screen and scrolls. The vh line
+   before it is the fallback for browsers without dvh. */
 .app-center {
   display: grid;
   min-height: 100vh;
+  min-height: 100dvh;
   place-items: center;
 }
 
@@ -11,6 +15,8 @@
   flex-direction: column;
   align-items: center;
   min-height: 100vh;
+  /* svh: the footer stays on screen even while the browser's bars are shown. */
+  min-height: 100svh;
   padding: 120px 16px 32px;
 }
 
@@ -53,12 +59,23 @@
   display: flex;
   flex-direction: column;
   min-height: 100vh;
+  min-height: 100dvh;
 }
 
 /* A full-bleed page gets exactly the viewport below the top bar, and scrolls inside itself. */
 .shell--full {
   height: 100vh;
   height: 100dvh;
+}
+
+/* Around a full-bleed page the system page never scrolls up and down, only the content inside it
+   (e.g. a package's frame): no page scroll when the browser's bars come and go, and no
+   pull-to-refresh or bounce of the whole page when a scroll inside reaches its end. Sideways it
+   still can, so a top bar wider than a phone isn't cut off. */
+html:has(.shell--full),
+html:has(.shell--full) body {
+  overflow-y: hidden;
+  overscroll-behavior-y: none;
 }
 
 .package-frame {
