@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new brxsys system image every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target
