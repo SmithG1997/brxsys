@@ -219,7 +219,7 @@ body,
   margin: 0;
   padding: 2px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   min-height: 8px;
 }
 
@@ -381,7 +381,7 @@ body,
 .activity {
   flex: 0 0 300px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   padding: var(--bx-space-3) var(--bx-space-4);
   border-radius: var(--bx-radius-card);
   background: var(--bx-surface);
@@ -423,7 +423,7 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   margin: -8px -8px 0;
   padding: 6px 8px 32px;
 }
@@ -1335,7 +1335,7 @@ body,
   max-height: min(380px, 60vh);
   padding: 6px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   border: 1px solid var(--bx-line);
   border-radius: 14px;
   background: var(--bx-surface);
@@ -1576,7 +1576,7 @@ body,
   margin: 0;
   padding: 6px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   border-radius: 14px;
   background: var(--bx-surface);
   box-shadow: var(--bx-shadow-overlay);
@@ -1647,7 +1647,7 @@ body,
 .settings-modal {
   width: min(880px, calc(100vw - 32px));
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
 }
 
 .settings-split {

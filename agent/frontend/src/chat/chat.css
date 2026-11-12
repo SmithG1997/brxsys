@@ -101,7 +101,7 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
 }
 
 .tree-row {
@@ -289,7 +289,7 @@ body,
   min-height: 0;
   padding: 16px 40px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
 }
 
 .chat-empty {
@@ -474,7 +474,7 @@ body,
   max-height: min(400px, 60vh);
   padding: 8px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
   border: 1px solid var(--bx-line);
   border-radius: var(--bx-radius-control);
   background: var(--bx-surface);
