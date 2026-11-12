@@ -6,6 +6,16 @@
   box-sizing: border-box;
 }
 
+/*
+ * No page zoom: the viewport meta turns it off for the top-level page, and this stops pinch and
+ * double-tap zoom inside package frames too. Elements that zoom or pan themselves (a VNC screen, a
+ * graph editor) set `touch-action: none` and handle the gestures.
+ */
+html,
+body {
+  touch-action: pan-x pan-y;
+}
+
 html {
   -webkit-text-size-adjust: 100%;
 }
@@ -35,6 +45,13 @@ select,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+/* iOS zooms in on a focused field under 16px, whatever the viewport meta says. :where() keeps it overridable. */
+@media (width < 640px), (pointer: coarse) {
+  :where(input, select, textarea) {
+    font-size: 16px;
+  }
 }
 
 a {

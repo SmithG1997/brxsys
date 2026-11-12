@@ -32,6 +32,24 @@ For Docker builds the project needs the repo root as its context. See `system/.d
   - lists: `List`, `DescriptionList`, `Table`, `Steps`;
   - feedback: `Modal`, `Banner`, `EmptyState`, `CodeBlock`, toasts via `ToastProvider` / `useToast`.
 
+## Phones and touch screens
+
+One set of breakpoints for the kit and every package. CSS variables can't be used in `@media`, so write the values out:
+
+| Name | Query | Meaning |
+|---|---|---|
+| phone | `@media (width < 640px)` | One column, 16px side padding, modals as bottom sheets. |
+| tablet | `@media (width < 960px)` | Phones included: side panels collapse, two-column layouts stack. |
+| touch | `@media (pointer: coarse)` | Hit areas of at least 40×40px (grow them with a `::before`, keep the drawn size). |
+| hover | `@media (hover: hover)` | Wrap anything shown *only* on hover (row actions, chevrons) in this, and show it by default otherwise. |
+
+- **No page zoom.** Every app's `index.html` sets `<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">`. Only the system's (the top-level page) counts in the browser; the packages keep the same so they behave alike when opened on their own. `interactive-widget=resizes-content` makes Android shrink the page for the on-screen keyboard, so a bottom sheet's buttons stay above it.
+- The kit's base styles set `touch-action: pan-x pan-y` on `html` and `body`, so pinch and double-tap don't zoom inside package frames either. An element that zooms or pans itself (a VNC screen, a graph editor) sets `touch-action: none` and handles the gestures.
+- Fields are 16px on phones and touch screens (iOS zooms in on a smaller focused field whatever the viewport says). Package inputs that set their own size need the same.
+- Edge-to-edge parts pad with `env(safe-area-inset-*)` (`viewport-fit=cover` lets the page go under the notch): `Container`, the toasts and the modal sheet do.
+- `Table` wraps the table in a `bx-table-wrap` that scrolls sideways when it doesn't fit; `wrapperClassName` styles that wrapper.
+- Size things with `dvh`, not `vh`: `100vh` includes the browser's bars on phones.
+
 Colour only carries status: blue means working, peach means it's your turn, green means healthy, and rose means it needs a look. Accent marks selection and identity.
 
 ## Gallery
@@ -40,4 +58,4 @@ Colour only carries status: blue means working, peach means it's your turn, gree
 pnpm --filter @brxsys/ui-kit dev
 ```
 
-This serves `demo/`, a page showing every component in both themes.
+This serves `demo/`, a page showing every component in both themes. Check changes at 375px wide too: nothing may scroll sideways, and the modal opens as a bottom sheet.

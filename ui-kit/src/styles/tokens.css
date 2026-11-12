@@ -1,6 +1,11 @@
 /*
  * Design tokens. Light is the default; dark applies with data-theme="dark" on <html>.
  * Colour only carries status: blue = working, peach = your turn, green = healthy, rose = needs a look.
+ *
+ * Breakpoints (CSS variables can't be used in @media, so these are the values to write out):
+ *   phone   @media (width < 640px)
+ *   tablet  @media (width < 960px)   (phones included)
+ *   touch   @media (pointer: coarse) for hit areas, @media (hover: hover) around hover-only reveals
  */
 
 :root {
