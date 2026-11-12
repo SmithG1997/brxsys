@@ -265,3 +265,22 @@
   height: calc(var(--bx-brand-size) * 0.45);
   fill: currentColor;
 }
+
+/* At least a 40px hit area on touch screens; what is drawn keeps its size. */
+@media (pointer: coarse) {
+  .bx-chip,
+  .bx-nav-item {
+    position: relative;
+  }
+
+  .bx-chip::before,
+  .bx-nav-item::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
+}

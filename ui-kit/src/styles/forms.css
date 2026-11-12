@@ -363,3 +363,40 @@ textarea.bx-textarea:focus {
   font-size: var(--bx-text-small);
   font-weight: 600;
 }
+
+/* Fields at 16px on phones and touch screens, so iOS doesn't zoom in on focus. */
+@media (width < 640px), (pointer: coarse) {
+  .bx-input-control,
+  .bx-select select,
+  textarea.bx-textarea {
+    font-size: 16px;
+  }
+}
+
+/* Bare checkboxes and toggles get a 40px hit area on touch screens; the drawn box stays the same. */
+@media (pointer: coarse) {
+  .bx-checkbox {
+    position: relative;
+  }
+
+  .bx-checkbox::before,
+  .bx-toggle::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
+
+  .bx-input-copy {
+    position: relative;
+  }
+
+  .bx-input-copy::before {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
+}

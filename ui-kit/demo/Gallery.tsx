@@ -95,6 +95,7 @@ export function Gallery() {
   const [theme, setTheme] = useTheme()
   const toast = useToast()
   const [modalOpen, setModalOpen] = useState(false)
+  const [longModalOpen, setLongModalOpen] = useState(false)
   const [filter, setFilter] = useState('all')
   const [view, setView] = useState('chat')
   const [toggles, setToggles] = useState({ a: true, b: false })
@@ -143,13 +144,13 @@ export function Gallery() {
             </div>
           ))}
         </div>
-        <Row gap={2}>
+        <div className="demo-wrap">
           <span className="bx-small bx-muted">Colour only carries status:</span>
           <Pill tone="blue">blue working</Pill>
           <Pill tone="peach">peach your turn</Pill>
           <Pill tone="green">green healthy</Pill>
           <Pill tone="rose">rose needs a look</Pill>
-        </Row>
+        </div>
       </Section>
 
       <Section title="Type" note="DM Sans. Mono for routes, tokens and code.">
@@ -485,11 +486,15 @@ export function Gallery() {
       <Section title="Feedback">
         <div className="demo-grid">
           <Card>
-            <CardHeader title="Modal" description="Escape or a backdrop click closes it." />
-            <Row gap={2}>
+            <CardHeader
+              title="Modal"
+              description="Escape or a backdrop click closes it. A bottom sheet on phones; a long body scrolls."
+            />
+            <div className="demo-wrap">
               <Button variant="soft-danger" icon={<Trash2 />} onClick={() => setModalOpen(true)}>
                 Uninstall…
               </Button>
+              <Button onClick={() => setLongModalOpen(true)}>Long modal</Button>
               <Button
                 onClick={() =>
                   toast({
@@ -500,7 +505,7 @@ export function Gallery() {
               >
                 Show toast
               </Button>
-            </Row>
+            </div>
           </Card>
           <Banner title="reports needs a look">It crashed 3 times in 10 minutes.</Banner>
           <Banner tone="blue" title="Updating notes" icon={<RefreshCw />}>
@@ -542,6 +547,33 @@ export function Gallery() {
                 defaultChecked
               />
             </Inset>
+          </Stack>
+        </Modal>
+        <Modal
+          open={longModalOpen}
+          onClose={() => setLongModalOpen(false)}
+          icon={<Clock />}
+          title="Restore a snapshot"
+          description="The body scrolls; the buttons stay in view, also with the keyboard open."
+          actions={
+            <>
+              <Button onClick={() => setLongModalOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={() => setLongModalOpen(false)}>
+                Restore
+              </Button>
+            </>
+          }
+        >
+          <Stack gap={4}>
+            <Field label="Type the package name to confirm">
+              <Input placeholder="notes" />
+            </Field>
+            {Array.from({ length: 12 }, (_, index) => (
+              <p key={index}>
+                Snapshot {index + 1}: the package's /data folder as it was, with its database and uploaded files.
+                Restoring it stops the package, swaps the folder and starts it again.
+              </p>
+            ))}
           </Stack>
         </Modal>
       </Section>

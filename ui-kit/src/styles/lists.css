@@ -65,6 +65,17 @@
   flex-shrink: 0;
 }
 
+/* On phones the meta and actions move under the text when they don't fit beside it. */
+@media (width < 640px) {
+  .bx-list-item {
+    flex-wrap: wrap;
+  }
+
+  .bx-list-item-text {
+    flex-basis: 140px;
+  }
+}
+
 .bx-list-item--muted .bx-list-item-title,
 .bx-list-item--muted .bx-list-item-description {
   color: var(--bx-text-3);
@@ -109,7 +120,13 @@
   overflow-wrap: anywhere;
 }
 
-/* Table */
+/* Table: the wrapper scrolls sideways when the table is wider than its box, so it never widens the page. */
+.bx-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
 .bx-table {
   width: 100%;
   border-collapse: collapse;

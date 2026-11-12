@@ -213,3 +213,24 @@
     animation-duration: 2s;
   }
 }
+
+/* At least a 40px hit area on touch screens; what is drawn keeps its size. */
+@media (pointer: coarse) {
+  .bx-button,
+  .bx-link-button,
+  .bx-icon-button {
+    position: relative;
+  }
+
+  .bx-button::before,
+  .bx-link-button::before,
+  .bx-icon-button::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
+}

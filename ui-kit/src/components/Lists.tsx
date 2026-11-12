@@ -64,9 +64,21 @@ export function DescriptionList({ items, className }: { items: DescriptionItem[]
   )
 }
 
-/** A styled <table>. Use `bx-table-strong` on a cell for the primary column, `bx-table-end` to right-align. */
-export function Table({ className, ...props }: ComponentProps<'table'>) {
-  return <table className={cx('bx-table', className)} {...props} />
+export type TableProps = ComponentProps<'table'> & {
+  /** Class of the wrapper <div> that scrolls sideways on narrow screens; `className` goes on the <table>. */
+  wrapperClassName?: string
+}
+
+/**
+ * A styled <table> in a wrapper that scrolls sideways when the table doesn't fit, so it never widens the page.
+ * Use `bx-table-strong` on a cell for the primary column, `bx-table-end` to right-align.
+ */
+export function Table({ className, wrapperClassName, ...props }: TableProps) {
+  return (
+    <div className={cx('bx-table-wrap', wrapperClassName)}>
+      <table className={cx('bx-table', className)} {...props} />
+    </div>
+  )
 }
 
 export type StepStatus = 'done' | 'active' | 'pending'

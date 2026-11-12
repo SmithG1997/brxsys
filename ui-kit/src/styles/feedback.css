@@ -1,7 +1,8 @@
 /* Modal: built on <dialog>, so focus trapping and Escape come from the browser. */
 .bx-modal {
   width: min(480px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
+  /* dvh: the visible height, without the mobile browser's bars. */
+  max-height: calc(100dvh - 32px);
   padding: 0;
   border: 0;
   border-radius: var(--bx-radius-card);
@@ -10,19 +11,24 @@
   box-shadow: var(--bx-shadow-overlay);
 }
 
-.bx-modal::backdrop {
-  background: var(--bx-backdrop);
+/* A column, so a long body scrolls between the header and the actions, which stay in view. */
+.bx-modal[open] {
+  display: flex;
+  flex-direction: column;
+  animation: bx-modal-in 140ms ease-out;
 }
 
-.bx-modal[open] {
-  animation: bx-modal-in 140ms ease-out;
+.bx-modal::backdrop {
+  background: var(--bx-backdrop);
 }
 
 /* The padding lives on an inner element so a click on the dialog element itself means the backdrop. */
 .bx-modal-inner {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 20px;
+  min-height: 0;
   padding: 28px;
 }
 
@@ -30,6 +36,35 @@
   from {
     opacity: 0;
     transform: translateY(6px) scale(0.98);
+  }
+}
+
+/* Phones: a full-width sheet at the bottom of the screen. */
+@media (width < 640px) {
+  .bx-modal {
+    width: 100%;
+    max-width: none;
+    max-height: calc(100dvh - max(24px, env(safe-area-inset-top)));
+    margin: auto 0 0;
+    border-radius: var(--bx-radius-card) var(--bx-radius-card) 0 0;
+  }
+
+  .bx-modal[open] {
+    animation-name: bx-sheet-in;
+    animation-duration: 180ms;
+  }
+
+  .bx-modal-inner {
+    gap: 16px;
+    padding: 22px max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom))
+      max(16px, env(safe-area-inset-left));
+  }
+}
+
+@keyframes bx-sheet-in {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
   }
 }
 
@@ -56,13 +91,25 @@
   font-size: var(--bx-text-small);
 }
 
+.bx-modal-header,
+.bx-modal-actions {
+  flex-shrink: 0;
+}
+
+/* The body is what scrolls when the modal is too tall. The 4px padding keeps focus rings inside it. */
 .bx-modal-body {
+  min-height: 0;
+  margin: -4px;
+  padding: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   color: var(--bx-text-2);
   line-height: 1.55;
 }
 
 .bx-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
 }
@@ -105,8 +152,8 @@
 /* Toast */
 .bx-toaster {
   position: fixed;
-  right: 24px;
-  bottom: 24px;
+  right: max(24px, env(safe-area-inset-right));
+  bottom: max(24px, env(safe-area-inset-bottom));
   z-index: 1000;
   display: flex;
   flex-direction: column;
@@ -129,6 +176,38 @@
   font-weight: 600;
   pointer-events: auto;
   animation: bx-toast-in 160ms ease-out;
+}
+
+/* Phones: toasts span the width at the bottom. */
+@media (width < 640px) {
+  .bx-toaster {
+    left: max(16px, env(safe-area-inset-left));
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(16px, env(safe-area-inset-bottom));
+    align-items: stretch;
+  }
+
+  .bx-toast {
+    min-width: 0;
+    max-width: none;
+  }
+}
+
+/* The toast's text action gets a 40px tall hit area on touch screens. */
+@media (pointer: coarse) {
+  .bx-toast-action {
+    position: relative;
+  }
+
+  .bx-toast-action::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+    transform: translate(-50%, -50%);
+  }
 }
 
 @keyframes bx-toast-in {
