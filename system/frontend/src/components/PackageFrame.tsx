@@ -29,6 +29,38 @@ function watchHistory(win: Window, onChange: () => void) {
   win.addEventListener('hashchange', onChange)
 }
 
+/** The frame's document once it has its content, from its `DOMContentLoaded` on: its scripts have
+ * run by then, which is where a page may put its styles (Vite's dev server does), so it's no longer
+ * unstyled and white. `readyState` turns interactive before them. Null until then, for the frame's
+ * blank first document, and for a page of another origin. */
+function contentOf(frame: HTMLIFrameElement): Document | null {
+  try {
+    const doc = frame.contentDocument
+    const win = frame.contentWindow
+    if (!doc || !win || doc.location.protocol === 'about:') return null
+    if (doc.readyState === 'complete') return doc
+    // The frame's own entry: `instanceof` the shell's PerformanceNavigationTiming would be false.
+    const entries = win.performance.getEntriesByType('navigation')
+    const [navigation] = entries as PerformanceNavigationTiming[]
+    return navigation?.domContentLoadedEventEnd > 0 ? doc : null
+  } catch {
+    return null
+  }
+}
+
+/** Calls `onContent` on the first animation frame where the frame has a document other than `gone`
+ * with its content. Returns what cancels it. A page of another origin never counts: its `load` does. */
+function whenContent(frame: HTMLIFrameElement, gone: Document | null, onContent: () => void) {
+  let request = 0
+  const check = () => {
+    const doc = contentOf(frame)
+    if (doc && doc !== gone) onContent()
+    else request = requestAnimationFrame(check)
+  }
+  request = requestAnimationFrame(check)
+  return () => cancelAnimationFrame(request)
+}
+
 /**
  * A package's page in an iframe, answering its token requests with tokens for the signed-in user
  * in that package.
@@ -37,10 +69,12 @@ function watchHistory(win: Window, onChange: () => void) {
  * navigates by itself, `onNavigate` gets where it went (path, query and fragment), so the shell's
  * URL can follow, and its `src` changing to that doesn't load it again.
  *
- * It stays hidden until its page has loaded: until then the browser paints the frame white, which
- * flashes in the dark theme. The shell's background shows through instead. That goes for its first
- * page, and for every new document after it (when `src` moves it to another page, or the page
- * navigates by itself): it hides again as the old document goes, and shows on the new one's load.
+ * It stays hidden until its page has its content: until then the browser paints the frame white,
+ * which flashes in the dark theme. The shell's background shows through instead. That goes for its
+ * first page, and for every new document after it (when `src` moves it to another page, or the page
+ * navigates by itself): it hides again as the old document goes, and shows once the new one has
+ * its content, without waiting for its images (its `load`), which a slow one would hold back. A
+ * page of another origin can't be looked into, so it shows on `load`.
  */
 export function PackageFrame({
   pkg,
@@ -63,6 +97,10 @@ export function PackageFrame({
   const shown = useRef(src)
   const latestOnNavigate = useRef(onNavigate)
   const [loaded, setLoaded] = useState(false)
+  // Cancels waiting for the frame's content; the documents already watched.
+  const stopWaiting = useRef<() => void>(() => {})
+  const watched = useRef(new WeakSet<Document>())
+  const latestShow = useRef(() => {})
 
   useEffect(() => {
     latestOnNavigate.current = onNavigate
@@ -84,25 +122,42 @@ export function PackageFrame({
     iframe.current?.contentWindow?.location.replace(src)
   }, [src])
 
-  const onLoad = () => {
+  // Shows the frame, and watches its document if that's new: once it has its content, or on load.
+  function show() {
+    stopWaiting.current()
     setLoaded(true)
     const win = iframe.current?.contentWindow
-    if (!win) return
+    if (!win || locationOf(win) === null || watched.current.has(win.document)) return
+    watched.current.add(win.document)
     const report = () => {
       const url = locationOf(win)
       if (url === null || url === shown.current) return
       shown.current = url
       latestOnNavigate.current?.(url)
     }
-    if (locationOf(win) === null) return
     watchHistory(win, report)
+    const doc = win.document
     // The old document goes right before the new one is painted, so hide it now, not on React's
     // next render. Not when the frame is being removed (its document goes then too).
     win.addEventListener('pagehide', () => {
-      if (iframe.current?.isConnected) flushSync(() => setLoaded(false))
+      const frame = iframe.current
+      if (!frame?.isConnected) return
+      flushSync(() => setLoaded(false))
+      stopWaiting.current()
+      stopWaiting.current = whenContent(frame, doc, show)
     })
     report()
   }
+
+  useEffect(() => {
+    latestShow.current = show
+  })
+
+  useEffect(() => {
+    // Once, for the first page: later documents start waiting as the one before goes.
+    stopWaiting.current = whenContent(iframe.current!, null, () => latestShow.current())
+    return () => stopWaiting.current()
+  }, [])
 
   return (
     <iframe
@@ -110,7 +165,7 @@ export function PackageFrame({
       className={loaded ? className : `${className ?? ''} frame-loading`.trim()}
       src={initialSrc}
       title={title}
-      onLoad={onLoad}
+      onLoad={show}
     />
   )
 }
