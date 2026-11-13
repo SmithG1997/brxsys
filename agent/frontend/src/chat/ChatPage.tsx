@@ -103,6 +103,8 @@ export function ChatPage() {
       drawerEntry.current = false
       drawerClosing.current = false
       setDrawerOpen(false)
+      // The delete confirmation opened from the drawer's menu goes with it, like the tree's own menus.
+      setDeleting(null)
       const then = afterDrawer.current
       afterDrawer.current = null
       then?.()
