@@ -1,12 +1,13 @@
-import { Banner, Button, EmptyState, IconButton, Modal, Pill, useToast } from '@brxsys/ui-kit'
-import { Activity, FolderPlus, LockKeyhole, Plus, Settings, SquareKanban, Trash2, Workflow } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Banner, Button, cx, EmptyState, IconButton, Modal, Pill, useToast } from '@brxsys/ui-kit'
+import { Activity, Ellipsis, FolderPlus, LockKeyhole, PanelLeft, Plus, Settings, SquareKanban, Trash2, Workflow } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { ActivityPanel } from './ActivityPanel'
 import { AutomationsPage } from './AutomationsPage'
 import { api, watch, type BoardEvent, type BoardView as View, type TaskCard, type Tree } from './api'
 import { BoardSettings, type Section } from './BoardSettings'
 import { BoardView } from './BoardView'
 import { KanbanSettings } from './KanbanSettings'
+import { Menu, MenuItem } from './Menu'
 import { session } from './session'
 import { Sidebar, type Item } from './Sidebar'
 import { TaskPage } from './TaskPage'
@@ -55,6 +56,8 @@ function useRoute() {
 }
 
 const COLLAPSED_KEY = 'kanban.collapsed'
+/** Under the kit's tablet breakpoint the sidebar is a drawer (see index.css). */
+const DRAWER_MEDIA = '(width < 960px)'
 
 export default function App() {
   const sessionState = useSyncExternalStore(session.subscribe, session.getState)
@@ -82,6 +85,75 @@ export default function App() {
       return new Set()
     }
   })
+
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  /** Whether the open drawer has a history entry of its own, which the browser's Back removes. */
+  const drawerEntry = useRef(false)
+  /** What to do once the drawer's entry is gone, e.g. open the board picked in it. */
+  const afterDrawer = useRef<(() => void) | null>(null)
+  /** Back was asked for and hasn't happened yet: asking again (a double tap) would leave the page. */
+  const drawerClosing = useRef(false)
+  const drawerButton = useRef<HTMLButtonElement>(null)
+  const drawerId = useId()
+
+  const openDrawer = () => {
+    if (drawerEntry.current) return
+    // An entry of its own, so the Back button closes the drawer rather than leaving the board.
+    history.pushState(history.state, '', location.href)
+    drawerEntry.current = true
+    setDrawerOpen(true)
+  }
+
+  /** Closes the drawer, then runs `then`. With its history entry, that's once Back has removed it:
+   * navigating before would change the entry that's going away. */
+  const closeDrawer = useCallback((then?: () => void) => {
+    if (drawerEntry.current) {
+      afterDrawer.current = then ?? null
+      if (!drawerClosing.current) {
+        drawerClosing.current = true
+        history.back()
+      }
+      return
+    }
+    setDrawerOpen(false)
+    then?.()
+  }, [])
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (!drawerEntry.current) return
+      drawerEntry.current = false
+      drawerClosing.current = false
+      setDrawerOpen(false)
+      // The delete confirmation opened from the drawer's menu goes with it, like the tree's own menus.
+      setDeleting(null)
+      const then = afterDrawer.current
+      afterDrawer.current = null
+      then?.()
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  useEffect(() => {
+    if (!drawerOpen) return
+    document.getElementById(drawerId)?.focus()
+    // Escape closes it, unless it's for a field or a dialog in it (renaming, a menu).
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return
+      closeDrawer(() => drawerButton.current?.focus())
+    }
+    // A frame grown past the breakpoint shows the sidebar beside the board instead.
+    const media = window.matchMedia(DRAWER_MEDIA)
+    const onMedia = () => !media.matches && closeDrawer()
+    document.addEventListener('keydown', onKeyDown)
+    media.addEventListener('change', onMedia)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      media.removeEventListener('change', onMedia)
+    }
+  }, [drawerOpen, drawerId, closeDrawer])
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -202,6 +274,10 @@ export default function App() {
   }
 
   const board = view?.board.id === route.board ? view : null
+  const openBoardSettings = () => {
+    setSettingsSection('general')
+    setSettingsOpen(true)
+  }
   const toggle = (folder: number) =>
     setCollapsed((current) => {
       const next = new Set(current)
@@ -210,21 +286,37 @@ export default function App() {
       return next
     })
 
+  /** On narrow frames only: opens the boards drawer. */
+  const drawerToggle = (
+    <IconButton
+      ref={drawerButton}
+      className="drawer-button"
+      label="Boards"
+      icon={<PanelLeft />}
+      aria-expanded={drawerOpen}
+      aria-controls={drawerId}
+      onClick={openDrawer}
+    />
+  )
+
   return (
     <div className="app">
       <Sidebar
+        id={drawerId}
+        className={cx(drawerOpen && 'kb-sidebar--open')}
+        drawerOpen={drawerOpen}
         folders={tree?.folders ?? []}
         boards={tree?.boards ?? []}
         selected={route.board}
         collapsed={collapsed}
         onToggle={toggle}
-        onSelect={(id) => navigate({ board: id, task: null })}
+        onSelect={(id) => closeDrawer(() => navigate({ board: id, task: null }))}
         onCreateFolder={(name, parent) => void run(() => api.createFolder(name, parent)).then(() => loadTree())}
         onCreateBoard={async (name, folder) => {
           try {
             const created = await api.createBoard(name, folder)
             await loadTree()
-            navigate({ board: created.id, task: null })
+            closeDrawer(() => navigate({ board: created.id, task: null }))
           } catch (err) {
             fail(err)
           }
@@ -245,6 +337,7 @@ export default function App() {
         }
         onOpenSettings={() => setKanbanSettingsOpen(true)}
       />
+      {drawerOpen && <div className="drawer-backdrop" aria-hidden onClick={() => closeDrawer()} />}
 
       <main className="main">
         {error && (
@@ -282,6 +375,7 @@ export default function App() {
         ) : board ? (
           <>
             <header className="board-header">
+              {drawerToggle}
               <span className={`board-tile board-tile--large bx-tone-${board.board.color}`}>
                 <SquareKanban aria-hidden />
               </span>
@@ -293,7 +387,9 @@ export default function App() {
                 <Pill tone={live ? 'green' : 'neutral'} dot title={live ? 'Changes show up live' : 'Reconnecting'}>
                   {live ? 'Live' : 'Offline'}
                 </Pill>
+                {/* On phones these three go into the "⋯" menu at the end. */}
                 <Button
+                  className="board-action-wide"
                   variant={showActivity ? 'soft' : 'default'}
                   icon={<Activity />}
                   aria-pressed={showActivity}
@@ -301,24 +397,49 @@ export default function App() {
                 >
                   Activity
                 </Button>
-                <Button icon={<Workflow />} onClick={() => navigate({ board: board.board.id, task: null, automations: true })}>
+                <Button
+                  className="board-action-wide"
+                  icon={<Workflow />}
+                  onClick={() => navigate({ board: board.board.id, task: null, automations: true })}
+                >
                   Automations
                 </Button>
-                <IconButton
-                  label="Board settings"
-                  icon={<Settings />}
-                  onClick={() => {
-                    setSettingsSection('general')
-                    setSettingsOpen(true)
-                  }}
-                />
+                <IconButton className="board-action-wide" label="Board settings" icon={<Settings />} onClick={openBoardSettings} />
                 <Button variant="primary" icon={<Plus />} onClick={() => setAdding(board.columns[0]?.id ?? null)}>
                   New task
                 </Button>
+                <div className="board-more">
+                  <Menu label="Board actions" button={<Ellipsis aria-hidden />} buttonClassName="icon-round">
+                    {(close) => (
+                      <>
+                        <MenuItem
+                          role="menuitemcheckbox"
+                          selected={showActivity}
+                          lead={<Activity aria-hidden />}
+                          onClick={() => (close(), setShowActivity((shown) => !shown))}
+                        >
+                          Activity
+                        </MenuItem>
+                        <MenuItem
+                          role="menuitem"
+                          aria-checked={undefined}
+                          lead={<Workflow aria-hidden />}
+                          onClick={() => (close(), navigate({ board: board.board.id, task: null, automations: true }))}
+                        >
+                          Automations
+                        </MenuItem>
+                        <MenuItem role="menuitem" aria-checked={undefined} lead={<Settings aria-hidden />} onClick={() => (close(), openBoardSettings())}>
+                          Board settings
+                        </MenuItem>
+                      </>
+                    )}
+                  </Menu>
+                </div>
               </div>
             </header>
             <div className="workspace">
               <BoardView
+                key={board.board.id}
                 columns={board.columns}
                 tasks={board.tasks}
                 onMove={move}
@@ -351,12 +472,16 @@ export default function App() {
         ) : (
           tree &&
           !tree.boards.length && (
-            <EmptyState
-              className="page-message"
-              icon={<FolderPlus />}
-              title="No boards yet"
-              description="Make a folder for each project in the sidebar, then add boards to it: each board has its own columns."
-            />
+            <>
+              {/* The sidebar, where boards are made, is a drawer on narrow frames. */}
+              <header className="board-header board-header--empty">{drawerToggle}</header>
+              <EmptyState
+                className="page-message"
+                icon={<FolderPlus />}
+                title="No boards yet"
+                description="Make a folder for each project in the sidebar, then add boards to it: each board has its own columns."
+              />
+            </>
           )
         )}
       </main>
