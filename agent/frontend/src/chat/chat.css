@@ -208,32 +208,116 @@ body,
   font-size: var(--bx-text-tiny);
 }
 
-/* The row's actions take the place of its meta while it's hovered or focused from the keyboard. */
-.tree-actions {
+/* The row's actions take the place of its meta while it's hovered or focused from the keyboard.
+   Touch screens have no hover: a "⋯" button, always there, opens them as a menu instead. */
+.tree-actions,
+.tree-more {
   display: none;
   flex-shrink: 0;
 }
 
-.tree-row:hover .tree-actions,
 .tree-row:has(:focus-visible) .tree-actions,
 .tree-row:focus-visible .tree-actions {
   display: inline-flex;
 }
 
-.tree-row:hover .tree-meta,
 .tree-row:has(:focus-visible) .tree-meta,
 .tree-row:focus-visible .tree-meta {
   display: none;
 }
 
-.tree-actions .bx-icon-button {
+@media (hover: hover) {
+  .tree-row:hover .tree-actions {
+    display: inline-flex;
+  }
+
+  .tree-row:hover .tree-meta {
+    display: none;
+  }
+}
+
+@media (hover: none) {
+  .tree-more {
+    display: inline-flex;
+  }
+
+  .tree-row:has(:focus-visible) .tree-more,
+  .tree-row:focus-visible .tree-more {
+    display: none;
+  }
+
+  /* Dragging needs a mouse: the menu's "Move to…" moves things here. */
+  .chat-sidebar-hint {
+    display: none;
+  }
+}
+
+.tree-actions .bx-icon-button,
+.tree-more .bx-icon-button {
   width: 24px;
   height: 24px;
 }
 
-.tree-actions .bx-icon-button .lucide {
+.tree-actions .bx-icon-button .lucide,
+.tree-more .bx-icon-button .lucide {
   width: 13px;
   height: 13px;
+}
+
+/* The menus of a row: its actions, and the folders to move it to. */
+.tree-menu-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tree-menu-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  font-size: var(--bx-text-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-menu-option:hover:not(:disabled) {
+  background: var(--bx-surface-2);
+}
+
+.tree-menu-option:disabled {
+  color: var(--bx-text-3);
+  cursor: default;
+}
+
+.tree-menu-option .lucide {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-text-2);
+}
+
+.tree-menu-option--danger,
+.tree-menu-option--danger .lucide {
+  color: var(--bx-rose);
+}
+
+.tree-menu-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tree-menu .bx-modal-title {
+  overflow-wrap: anywhere;
 }
 
 .tree-input {
@@ -580,6 +664,8 @@ body,
   max-width: 70%;
   color: var(--bx-text-3);
   font-size: var(--bx-text-small);
+  /* Long words and paths wrap rather than widening the conversation. */
+  overflow-wrap: anywhere;
 }
 
 .chat-thinking summary {
@@ -925,4 +1011,195 @@ body,
   padding-left: 12px;
   border-left: 2px solid var(--bx-line);
   color: var(--bx-text-2);
+}
+
+/* The conversation's header, on narrow frames only: the button that opens the sessions drawer. */
+.chat-header {
+  display: none;
+}
+
+/*
+ * Tablets and phones: the card fills the frame and the sessions tree is a drawer over it, from the
+ * left, opened by the header's button. Only the message list scrolls; nothing in it widens the page.
+ */
+@media (width < 960px) {
+  .chat-page {
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+  }
+
+  .chat-card {
+    flex-direction: column;
+    grid-column: 1;
+    padding: 12px;
+  }
+
+  /* In the card's column, the conversation takes the room under the header and no more. */
+  .chat-main {
+    min-height: 0;
+  }
+
+  .chat-load-error {
+    flex: none;
+    align-self: stretch;
+  }
+
+  .chat-header {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    min-width: 0;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--bx-line);
+  }
+
+  .chat-header-sessions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    height: 40px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--bx-radius-control);
+    background: transparent;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .chat-header-sessions:hover {
+    background: var(--bx-surface-2);
+  }
+
+  .chat-header-sessions .lucide {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    color: var(--bx-text-2);
+  }
+
+  .chat-header-title {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .chat-sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    width: min(320px, 85vw);
+    margin: 0;
+    padding: max(14px, env(safe-area-inset-top)) 8px max(14px, env(safe-area-inset-bottom))
+      max(8px, env(safe-area-inset-left));
+    background: var(--bx-bg);
+    box-shadow: var(--bx-shadow-overlay);
+    transform: translateX(-100%);
+    /* Hidden when closed, so its rows aren't reached with Tab; after the slide, when closing. */
+    visibility: hidden;
+    transition:
+      transform 200ms ease-out,
+      visibility 0s 200ms;
+  }
+
+  .chat-sidebar--open {
+    transform: none;
+    visibility: visible;
+    transition: transform 200ms ease-out;
+  }
+
+  .chat-sidebar:focus {
+    outline: 0;
+  }
+
+  .chat-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: var(--bx-backdrop);
+  }
+
+  .chat-messages {
+    padding: 16px 8px;
+  }
+}
+
+/* Phones: no margins, no card edges; messages use most of the width. */
+@media (width < 640px) {
+  .chat-page {
+    padding: 0;
+  }
+
+  .chat-card {
+    padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom))
+      max(8px, env(safe-area-inset-left));
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .chat-messages {
+    padding: 12px 2px;
+  }
+
+  .chat-bubble,
+  .chat-thinking,
+  .chat-tool,
+  .chat-approval,
+  .chat-compaction-summary {
+    max-width: 90%;
+  }
+
+  /* The settings' dropdowns open across the whole settings bar rather than from their button,
+     which may sit anywhere in it once it wraps. */
+  .chat-settings .dropdown {
+    position: static;
+    max-width: 100%;
+  }
+
+  .dropdown-button {
+    max-width: 100%;
+  }
+
+  .dropdown-value {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .dropdown-popover {
+    left: 0;
+    min-width: 0;
+    max-height: min(400px, 60dvh);
+  }
+
+  .dropdown-option {
+    height: auto;
+    min-height: 40px;
+  }
+
+  .dropdown-option-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-sidebar,
+  .chat-sidebar--open {
+    transition: none;
+  }
+}
+
+/* iOS zooms in on a focused field under 16px. */
+@media (width < 640px), (pointer: coarse) {
+  .tree-input {
+    font-size: 16px;
+  }
 }
