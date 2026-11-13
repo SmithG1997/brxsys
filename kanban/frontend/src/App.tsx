@@ -440,6 +440,7 @@ export default function App() {
             <div className="workspace">
               <BoardView
                 key={board.board.id}
+                boardId={board.board.id}
                 columns={board.columns}
                 tasks={board.tasks}
                 onMove={move}

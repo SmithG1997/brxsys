@@ -2576,6 +2576,13 @@ body,
     outline: 0;
   }
 
+  /* When the frame is too short for the column's header and add form (a phone in landscape, an
+     open keyboard), the whole column scrolls, so the form can always be reached. */
+  .column {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
   .drawer-backdrop {
     position: fixed;
     inset: 0;
@@ -2681,5 +2688,62 @@ body,
 
   .activity {
     flex: 1;
+  }
+}
+
+/*
+ * Short frames (a phone in landscape, an open on-screen keyboard): a column's cards don't get a
+ * scroller of their own squeezed to a few pixels. The column scrolls as a whole, header, cards and
+ * add form, and the column tabs make room while a task is being added. The board header stays on
+ * one line, with its actions in the "⋯" menu as on phones, and the add form's field is shorter.
+ */
+@media (width < 960px) and (height < 480px) {
+  .board-header {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .board-heading {
+    flex-basis: 0;
+  }
+
+  .board-header .board-tile--large,
+  .board-heading p,
+  .board-actions > .bx-pill,
+  .board-action-wide {
+    display: none;
+  }
+
+  .board-heading h1 {
+    overflow: hidden;
+    font-size: var(--bx-text-h3);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .board-more {
+    display: inline-flex;
+  }
+
+  .board {
+    padding-bottom: 0;
+  }
+
+  .new-card textarea.bx-textarea {
+    min-height: 0;
+  }
+
+  .column-cards {
+    flex: none;
+    overflow-y: visible;
+  }
+
+  .column-add,
+  .new-card {
+    flex: none;
+  }
+
+  .board-area:has(.new-card) .column-tabs {
+    display: none;
   }
 }

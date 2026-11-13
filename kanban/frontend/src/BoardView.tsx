@@ -1,10 +1,12 @@
 import { Button, cx, IconButton, Modal, Textarea } from '@brxsys/ui-kit'
 import { ArrowRightLeft, Bot, Check, Diamond, Ellipsis, Flag, ListTree, Lock, MessageSquare, Paperclip, Plus } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { Column, TaskCard } from './api'
 import { lookOf, TypeIcon } from './taskTypes'
 
 type Props = {
+  /** The board's id, under which its scroll position is kept while a task is open. */
+  boardId: number
   columns: Column[]
   tasks: TaskCard[]
   onMove: (task: TaskCard, columnId: number, index: number) => void
@@ -21,12 +23,27 @@ type Drop = { columnId: number; index: number }
 /** The end of a column, for moves that don't pick a place in it. */
 const END = Number.MAX_SAFE_INTEGER
 
-export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, setAdding }: Props) {
+/** Where a board was scrolled to: the column at its left edge, and each column's own scroll. */
+type Position = { left: number; column: number | null; tops: Map<number, number> }
+
+/**
+ * Board positions, kept while this page lives: opening a task replaces the board, and Back
+ * would land on the first column again (on phones, every task opened sends you to column 1).
+ */
+const positions = new Map<number, Position>()
+
+export function BoardView({ boardId, columns, tasks, onMove, onOpen, onCreate, adding, setAdding }: Props) {
   const [dragged, setDragged] = useState<TaskCard | null>(null)
   const [drop, setDrop] = useState<Drop | null>(null)
   /** The task a column is being picked for, without dragging it (touch screens). */
   const [movingId, setMovingId] = useState<number | null>(null)
   const moving = tasks.find((task) => task.id === movingId) ?? null
+  /** When the picker opened: the second tap of a double tap on "⋯" lands on its backdrop. */
+  const movingSince = useRef(0)
+  const startMoving = (id: number) => {
+    movingSince.current = performance.now()
+    setMovingId(id)
+  }
   /** The column at the board's left edge: on phones, the one on screen, marked in the tabs. */
   const [current, setCurrent] = useState(0)
   const boardRef = useRef<HTMLDivElement>(null)
@@ -49,6 +66,56 @@ export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, se
     })
     setCurrent(best)
   }, [])
+
+  // Back on the board from a task: where it was, before the first paint. On phones, where the
+  // columns snap, by column (the frame may have changed width since); elsewhere by pixels.
+  useLayoutEffect(() => {
+    const board = boardRef.current
+    const saved = positions.get(boardId)
+    if (!board || !saved) return
+    const elements = columnElements()
+    const column = elements.find((element) => Number(element.dataset.column) === saved.column)
+    if (column && getComputedStyle(board).scrollSnapType !== 'none') {
+      board.scrollLeft += column.getBoundingClientRect().left - board.getBoundingClientRect().left
+    } else {
+      board.scrollLeft = saved.left
+    }
+    for (const element of elements) {
+      const top = saved.tops.get(Number(element.dataset.column))
+      if (!top) continue
+      element.scrollTop = top
+      const cards = element.querySelector<HTMLElement>('.column-cards')
+      if (cards) cards.scrollTop = top
+    }
+    // Only when the board mounts: later changes to the tasks keep the scroll as it is.
+  }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Remembers the position on every scroll, the board's and its columns' (scroll doesn't bubble,
+  // but it can be caught on the way down).
+  useEffect(() => {
+    const board = boardRef.current
+    if (!board) return
+    const save = () => {
+      const left = board.getBoundingClientRect().left
+      const tops = new Map<number, number>()
+      let column: number | null = null
+      let distance = Infinity
+      for (const element of columnElements()) {
+        const id = Number(element.dataset.column)
+        // A column scrolls as a whole in short frames, its cards on their own otherwise.
+        const top = element.scrollTop || (element.querySelector<HTMLElement>('.column-cards')?.scrollTop ?? 0)
+        if (top) tops.set(id, top)
+        const d = Math.abs(element.getBoundingClientRect().left - left)
+        if (d < distance) {
+          distance = d
+          column = id
+        }
+      }
+      positions.set(boardId, { left: board.scrollLeft, column, tops })
+    }
+    board.addEventListener('scroll', save, { capture: true, passive: true })
+    return () => board.removeEventListener('scroll', save, { capture: true })
+  }, [boardId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     findCurrent()
@@ -236,7 +303,7 @@ export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, se
                       className="card-more"
                       label={`Move #${task.id} to column…`}
                       icon={<Ellipsis />}
-                      onClick={() => setMovingId(task.id)}
+                      onClick={() => startMoving(task.id)}
                     />
                   </li>
                 ))}
@@ -249,7 +316,7 @@ export function BoardView({ columns, tasks, onMove, onOpen, onCreate, adding, se
       </div>
       <Modal
         open={moving !== null}
-        onClose={() => setMovingId(null)}
+        onClose={() => performance.now() - movingSince.current > 400 && setMovingId(null)}
         className="card-move"
         icon={<ArrowRightLeft />}
         title="Move to column…"
@@ -301,6 +368,23 @@ function NewTask({
   const [busy, setBusy] = useState(false)
   const form = useRef<HTMLDivElement>(null)
 
+  // The form stays in view when it opens and when the frame gets shorter (the on-screen keyboard
+  // opening, a rotation): in short frames its column scrolls as a whole to show it (index.css).
+  useEffect(() => {
+    if (!open) return
+    const show = () => form.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    show()
+    const onResize = () => {
+      if (form.current?.contains(document.activeElement)) show()
+    }
+    window.addEventListener('resize', onResize)
+    window.visualViewport?.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.visualViewport?.removeEventListener('resize', onResize)
+    }
+  }, [open])
+
   const submit = async () => {
     if (!title.trim() || busy) return
     setBusy(true)
@@ -311,6 +395,7 @@ function NewTask({
     requestAnimationFrame(() => {
       const cards = form.current?.closest('.column')?.querySelector('.column-cards')
       cards?.scrollTo({ top: cards.scrollHeight })
+      form.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     })
   }
   const close = () => {

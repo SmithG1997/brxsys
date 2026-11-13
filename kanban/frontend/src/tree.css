@@ -188,7 +188,8 @@
   }
 }
 
-@media (hover: none) {
+/* The same devices as the cards' "⋯" (index.css). */
+@media (hover: none), (pointer: coarse) {
   .tree-more {
     display: inline-flex;
   }
