@@ -54,6 +54,60 @@
   padding-top: 48px;
 }
 
+/* Phones: the form starts near the top, so it's still in view above the keyboard while typing. */
+@media (width < 640px) {
+  .login {
+    padding: max(40px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  }
+
+  .login-intro {
+    gap: 8px;
+    margin-bottom: 20px;
+  }
+
+  .login-intro .bx-brand-mark {
+    margin-bottom: 8px;
+  }
+
+  .login-card {
+    padding: 20px;
+  }
+}
+
+/* A short viewport, e.g. a phone with its keyboard open or turned sideways: just the heading and
+   the form. */
+@media (height < 500px) {
+  .login {
+    padding-top: max(16px, env(safe-area-inset-top));
+  }
+
+  .login-intro {
+    margin-bottom: 12px;
+  }
+
+  /* Tighter, so the Sign in button stays in view even with the error banner. */
+  .login-card {
+    padding: 16px;
+  }
+
+  .login-card form {
+    gap: 12px;
+  }
+
+  .login-card .bx-button {
+    margin-top: 4px;
+  }
+
+  .login-intro .bx-brand-mark,
+  .login-intro .bx-lead {
+    display: none;
+  }
+
+  .login-footer {
+    padding-top: 24px;
+  }
+}
+
 /* The signed-in frame: the top bar, then the page. */
 .shell {
   display: flex;
@@ -132,6 +186,14 @@ html:has(.shell--full) body {
   }
 }
 
+@media (width < 640px) {
+  .home {
+    gap: 28px;
+    padding-top: 32px;
+    padding-bottom: 32px;
+  }
+}
+
 /* The whole card is the link. */
 .home-step {
   flex-direction: row;
@@ -145,8 +207,10 @@ html:has(.shell--full) body {
     transform var(--bx-transition);
 }
 
-.home-step:hover {
-  transform: translateY(-2px);
+@media (hover: hover) {
+  .home-step:hover {
+    transform: translateY(-2px);
+  }
 }
 
 .home-step:focus-visible {
@@ -188,9 +252,11 @@ html:has(.shell--full) body {
     color var(--bx-transition);
 }
 
-.home-step:hover .home-step-arrow {
-  color: var(--bx-accent-text);
-  transform: translateX(3px);
+@media (hover: hover) {
+  .home-step:hover .home-step-arrow {
+    color: var(--bx-accent-text);
+    transform: translateX(3px);
+  }
 }
 
 .topbar {
@@ -373,6 +439,14 @@ html:has(.system-menu[open]) {
   padding-bottom: 48px;
 }
 
+@media (width < 640px) {
+  .page {
+    gap: 20px;
+    padding-top: 20px;
+    padding-bottom: 24px;
+  }
+}
+
 /* Settings: section menu on the left, the section's content next to it. */
 
 .settings-layout {
@@ -397,13 +471,53 @@ html:has(.system-menu[open]) {
 @media (max-width: 800px) {
   .settings-layout {
     grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
   }
 
   .settings-nav {
     position: static;
-    flex-direction: row;
-    flex-wrap: wrap;
   }
+
+  /* The section menu becomes one row of tabs that scrolls sideways, the current one scrolled into
+     view (useScrollActiveIntoView). The padding (taken back by the margin) leaves room for the
+     active tab's shadow and the tabs' touch hit areas. */
+  .bx-nav.settings-tabs {
+    flex-direction: row;
+    align-items: center;
+    margin: -10px;
+    padding: 10px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .settings-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-tabs .bx-nav-item {
+    flex: none;
+    max-width: min(100%, 240px);
+    height: 36px;
+    white-space: nowrap;
+  }
+}
+
+/* A package's own settings page title can be long: it's cut short (the tab's title shows it
+   whole) rather than widening the menu or the row of tabs. */
+.settings-tabs .bx-nav-item {
+  min-width: 0;
+}
+
+.settings-tabs .bx-nav-item .lucide {
+  flex: none;
+}
+
+.settings-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-loading {
@@ -442,6 +556,25 @@ html:has(.system-menu[open]) {
   flex: 1;
 }
 
+/* Phones: the field gets the whole row, its button goes full width below it. */
+@media (width < 640px) {
+  .package-toolbar,
+  .snapshot-new {
+    flex-wrap: wrap;
+  }
+
+  .package-toolbar .bx-input,
+  .snapshot-new .bx-input {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .package-toolbar .bx-button,
+  .snapshot-new .bx-button {
+    flex: 1 1 auto;
+  }
+}
+
 .package-row {
   cursor: pointer;
 }
@@ -459,9 +592,35 @@ html:has(.system-menu[open]) {
   transition: transform 120ms ease, color 120ms ease;
 }
 
-.package-row:hover .package-row-chevron {
-  color: var(--bx-text);
-  transform: translateX(2px);
+@media (hover: hover) {
+  .package-row:hover .package-row-chevron {
+    color: var(--bx-text);
+    transform: translateX(2px);
+  }
+}
+
+/* A row's title (a name and its pills) wraps instead of widening the page; a long name breaks
+   anywhere. On phones the descriptions (token hints, a tunnel's details) wrap too rather than lose
+   their end. */
+.settings-content .bx-list-item-title {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A long pill (e.g. a version) wraps inside the row too. */
+.settings-content .bx-list-item-title .bx-pill {
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding-block: 4px;
+  white-space: normal;
+}
+
+@media (width < 640px) {
+  .settings-content .bx-list-item-description {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .package-menu {
@@ -481,6 +640,8 @@ html:has(.system-menu[open]) {
   gap: 12px;
   padding: 4px 14px 0;
   min-width: 0;
+  /* A long name is cut short (its title shows it whole) instead of widening the menu. */
+  max-width: 100%;
 }
 
 .package-menu-name {
@@ -499,6 +660,8 @@ html:has(.system-menu[open]) {
 .package-menu-name span {
   color: var(--bx-text-3);
   font-size: var(--bx-text-caption);
+  /* A long version breaks anywhere rather than widening the menu. */
+  overflow-wrap: anywhere;
 }
 
 .package-icon--empty {
@@ -523,6 +686,34 @@ html:has(.system-menu[open]) {
   margin: 6px 14px;
   border: 0;
   border-top: 1px solid var(--bx-line);
+}
+
+/* Narrow screens: the back button and the package side by side, then its sections as a row of
+   tabs (see .settings-tabs), with an upright divider before its own settings pages. */
+@media (max-width: 800px) {
+  .package-menu {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .package-menu-identity {
+    flex: 1 1 0;
+    padding: 0;
+  }
+
+  .package-menu > .bx-nav {
+    flex: 1 0 100%;
+  }
+
+  .package-menu-divider {
+    flex: none;
+    align-self: stretch;
+    margin: 6px 4px;
+    border-top: 0;
+    border-left: 1px solid var(--bx-line);
+  }
 }
 
 /* A page as tall as the viewport below the top bar: the settings layout stretches to the bottom,

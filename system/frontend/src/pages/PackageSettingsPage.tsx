@@ -1,6 +1,6 @@
 import { Banner, Button, EmptyState, Nav, NavItem, PageHeader } from '@brxsys/ui-kit'
 import { ArrowLeft, Box, PanelsTopLeft, Settings2 } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../api'
 import { useAuth } from '../auth/AuthContext'
 import { PackageFrame } from '../components/PackageFrame'
@@ -9,6 +9,7 @@ import type { Page } from '../package-pages/PagesContext'
 import { frameUrl, pageRoute, parseFrameUrl } from '../package-pages/routes'
 import type { Package } from '../packages'
 import { navigate } from '../router'
+import { useScrollActiveIntoView } from '../useScrollActiveIntoView'
 import {
   PACKAGE_SECTIONS,
   packageSettingsPath,
@@ -78,6 +79,12 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
   const section = 'section' in view ? PACKAGE_SECTIONS.find(({ id }) => id === view.section) : null
   const settingsPage =
     'page' in view ? settingsPages?.find((page) => page.name === view.page) : null
+  // Its items show up once the package and its pages are loaded.
+  const nav = useRef<HTMLElement>(null)
+  useScrollActiveIntoView(
+    nav,
+    `${'page' in view ? view.page : view.section} ${found?.kind} ${settingsPages?.length}`,
+  )
 
   const content = () => {
     if (loadError && !target) return null
@@ -158,12 +165,17 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
             )}
             {!found && <span className="package-icon package-icon--empty" />}
             <div className="package-menu-name">
-              <strong>{name}</strong>
+              <strong title={name}>{name}</strong>
               {pkg && <span>{pkg.version}</span>}
               {tunnel && <span>{tunnel.version} · dev tunnel</span>}
             </div>
           </div>
-          <Nav orientation="vertical" aria-label={`${name} settings`}>
+          <Nav
+            ref={nav}
+            orientation="vertical"
+            aria-label={`${name} settings`}
+            className="settings-tabs"
+          >
             {pkg &&
               PACKAGE_SECTIONS.map(({ id, label, Icon }) => (
                 <NavItem
@@ -184,8 +196,9 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
                     icon={<Settings2 />}
                     active={'page' in view && view.page === page.name}
                     onClick={() => go({ page: page.name!, rest: '' })}
+                    title={page.title}
                   >
-                    {page.title}
+                    <span className="settings-tab-label">{page.title}</span>
                   </NavItem>
                 ))}
               </>
