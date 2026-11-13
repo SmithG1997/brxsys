@@ -23,6 +23,17 @@ function activePage(pinned: Page[], path: string): Page | undefined {
 }
 
 /**
+ * Scrolls the sideways-scrolling `nav` just enough to show all of `item`. Rounded up to whole
+ * pixels: WebKit drops the fraction of `scrollLeft`, which would leave the item a pixel short.
+ */
+function reveal(nav: HTMLElement, item: Element) {
+  const navBox = nav.getBoundingClientRect()
+  const itemBox = item.getBoundingClientRect()
+  if (itemBox.left < navBox.left) nav.scrollLeft -= Math.ceil(navBox.left - itemBox.left)
+  else if (itemBox.right > navBox.right) nav.scrollLeft += Math.ceil(itemBox.right - navBox.right)
+}
+
+/**
  * The top bar and page frame around every signed-in page. `fullBleed` gives the content all of
  * the viewport below the top bar, e.g. for a package page's iframe. `fill` keeps the page's margins
  * but makes it exactly as tall as the viewport below the top bar, so content can stretch to the
@@ -47,15 +58,19 @@ export function AppShell({
   const phone = useMediaQuery(PHONE)
   const navRef = useRef<HTMLElement>(null)
 
-  // The nav scrolls sideways when the pages don't fit: keep the active one in view.
+  // The nav scrolls sideways when the pages don't fit: keep the active one in view, also when the
+  // nav's width changes (a resize or a tablet's rotation).
   useEffect(() => {
     const nav = navRef.current
-    const item = nav?.querySelector('[aria-current="page"]')
-    if (!nav || !item) return
-    const navBox = nav.getBoundingClientRect()
-    const itemBox = item.getBoundingClientRect()
-    if (itemBox.left < navBox.left) nav.scrollLeft -= navBox.left - itemBox.left
-    else if (itemBox.right > navBox.right) nav.scrollLeft += itemBox.right - navBox.right
+    if (!nav) return
+    const revealActive = () => {
+      const item = nav.querySelector('[aria-current="page"]')
+      if (item) reveal(nav, item)
+    }
+    revealActive()
+    const observer = new ResizeObserver(revealActive)
+    observer.observe(nav)
+    return () => observer.disconnect()
   }, [active, phone, pinned.length])
 
   return (
@@ -65,7 +80,13 @@ export function AppShell({
       ) : (
         <Container className="topbar">
           <Brand>brxsys</Brand>
-          <Nav ref={navRef} aria-label="Pages" className="topbar-nav">
+          <Nav
+            ref={navRef}
+            aria-label="Pages"
+            className="topbar-nav"
+            // Not every browser scrolls a partly hidden item into view when Tab focuses it.
+            onFocus={(event) => reveal(event.currentTarget, event.target)}
+          >
             {pinned.map((page) => (
               <NavItem
                 key={page.id}

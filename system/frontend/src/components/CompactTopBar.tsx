@@ -9,9 +9,22 @@ import { navigate } from '../router'
 /** Marks the history entry the menu pushes while it's open, so the back button closes it. */
 const MENU_STATE = 'brxsysMenu'
 
+/** How long after opening the menu its Close button ignores clicks, so a double tap on the Menu
+ * button (whose spot the Close button takes) doesn't close the menu it just opened. */
+const CLOSE_GUARD_MS = 400
+
 function menuEntryOnTop(): boolean {
   const state: unknown = window.history.state
   return typeof state === 'object' && state !== null && MENU_STATE in state
+}
+
+// A reload keeps the entry's state, but the menu starts closed: step back off its entry, so the
+// next back press leaves the page instead of landing on the same URL. Once per page load, also
+// when the reload is at a width without the compact bar.
+let loadBackPending = menuEntryOnTop()
+if (loadBackPending) {
+  window.addEventListener('popstate', () => (loadBackPending = false), { once: true })
+  window.history.back()
 }
 
 /**
@@ -33,8 +46,10 @@ export function CompactTopBar({
   const [open, setOpen] = useState(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
-  // Set while a history.back() we asked for hasn't arrived yet, so we never go back twice.
-  const backPending = useRef(false)
+  // Set while a history.back() we asked for hasn't arrived yet, so we never go back twice. The
+  // module may have asked for one at load (see above).
+  const backPending = useRef(loadBackPending)
+  const openedAt = useRef(0)
   const menuId = useId()
   const username = user?.username ?? ''
 
@@ -46,9 +61,6 @@ export function CompactTopBar({
   }
 
   useEffect(() => {
-    // A reload keeps the entry's state: a menu entry from before it would otherwise need an extra
-    // back press that does nothing.
-    if (menuEntryOnTop()) window.history.replaceState(null, '')
     const onPopState = () => {
       backPending.current = false
       // Back from the menu's entry closes it; forward onto it opens it again.
@@ -74,6 +86,7 @@ export function CompactTopBar({
 
   const openMenu = () => {
     if (!menuEntryOnTop()) window.history.pushState({ [MENU_STATE]: true }, '')
+    openedAt.current = performance.now()
     setOpen(true)
   }
 
@@ -143,7 +156,14 @@ export function CompactTopBar({
           <div className="system-menu-user">
             <Avatar name={username} shape="circle" size={36} tone="accent" />
             <span className="system-menu-username">{username}</span>
-            <IconButton variant="ghost" label="Close menu" icon={<X />} onClick={closeMenu} />
+            <IconButton
+              variant="ghost"
+              label="Close menu"
+              icon={<X />}
+              onClick={() => {
+                if (performance.now() - openedAt.current >= CLOSE_GUARD_MS) closeMenu()
+              }}
+            />
           </div>
           {pinned.length > 0 && (
             <Nav orientation="vertical" aria-label="Pages" className="system-menu-list">
