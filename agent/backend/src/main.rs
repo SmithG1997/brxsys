@@ -8,6 +8,7 @@ mod runs;
 mod sessions;
 mod shared;
 mod skills;
+mod spa;
 mod system;
 mod system_api;
 mod tools;
@@ -19,10 +20,7 @@ use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
@@ -68,10 +66,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
-        Some(dir) => {
-            let spa = ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")));
-            router.fallback_service(spa)
-        }
+        Some(dir) => router.fallback_service(spa::router(&dir)),
         None => router,
     };
 
