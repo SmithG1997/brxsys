@@ -160,7 +160,8 @@ function LimitsForm({ settings, save }: { settings: Settings; save: Save }) {
       />
       <LimitField
         label="Per board"
-        hint={above(settings.max_agents_per_board) ? `The total limit of ${total} comes first.` : 'For the tasks of any one board.'}
+        hint="How many tasks of one board automations work on at once; the others wait until one is done."
+        unit={['task', 'tasks']}
         value={settings.max_agents_per_board}
         onSave={(value) => save({ max_agents_per_board: value })}
       />
@@ -182,11 +183,14 @@ function LimitsForm({ settings, save }: { settings: Settings; save: Save }) {
 function LimitField({
   label,
   hint,
+  unit = ['agent', 'agents'],
   value,
   onSave,
 }: {
   label: string
   hint: string
+  /** What the limit counts, singular and plural, shown after the number. */
+  unit?: readonly [string, string]
   value: number | null
   onSave: (value: number | null) => Promise<boolean>
 }) {
@@ -216,7 +220,7 @@ function LimitField({
         placeholder="No limit"
         value={draft}
         invalid={!valid}
-        trailing={trimmed === '' ? undefined : parsed === 1 ? 'agent' : 'agents'}
+        trailing={trimmed === '' ? undefined : parsed === 1 ? unit[0] : unit[1]}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => event.key === 'Enter' && event.currentTarget.blur()}

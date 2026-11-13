@@ -103,7 +103,10 @@ How to read a run:
    session asked the user something. It goes on once someone answers in that session.
 3. Read a step's session with `sessions_read` and its `session_id`, unless `session_removed` is
    true (closing the task deletes its sessions).
-4. A step that's `queued` is waiting for the agent limits (`GET $K/settings`).
+4. A step that's `queued` is waiting for the agent limits (`GET $K/settings`): a free session
+   in total or for its task, or, if its task isn't in flight yet, its turn among the board's
+   tasks (`max_agents_per_board` tasks at once, the others wait until one is done; see the
+   `{{package}}/boards` skill's API reference).
 
 **Acting on runs:**
 - `POST $K/runs/<run>/stop` stops a run and keeps its sessions.

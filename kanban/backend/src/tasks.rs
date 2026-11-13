@@ -470,19 +470,21 @@ async fn move_task(
     Json(body): Json<Move>,
 ) -> Result<Json<Task>, ApiError> {
     let mut change = Change::begin(&state, &user).await?;
-    let task = relocate(&mut change, id, body.column_id, Some(body.index), "").await?;
+    let task = relocate(&mut change, id, body.column_id, Some(body.index), "", None).await?;
     change.commit(&state).await?;
     Ok(Json(task))
 }
 
 /// Moves a task to a column of any board, at `index` (the bottom when `None`), and records it;
-/// `by` is added to the event's summary. Leaving its column clears its flag.
+/// `by` is added to the event's summary, and `by_run` is the automation's run that moved it, if
+/// one did. Leaving its column clears its flag.
 pub async fn relocate(
     change: &mut Change,
     id: i64,
     column_id: i64,
     index: Option<usize>,
     by: &str,
+    by_run: Option<i64>,
 ) -> Result<Task, ApiError> {
     let before = find(change.conn(), id).await?;
     let column = boards::column(change.conn(), column_id)
@@ -528,10 +530,13 @@ pub async fn relocate(
         summary += &format!(" on “{}”", board.name);
     }
     summary += by;
-    let data = json!({
+    let mut data = json!({
         "from_board": before.board_id, "to_board": column.board_id,
         "from_column": before.column_id, "to_column": column.id, "index": index,
     });
+    if let Some(run) = by_run {
+        data["by_run"] = json!(run);
+    }
     change
         .record(NewEvent {
             board_id: Some(column.board_id),

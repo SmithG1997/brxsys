@@ -700,7 +700,7 @@ mod tests {
         let events = api.ok(Method::GET, "/events", Value::Null).await;
         assert_eq!(
             events[0]["summary"],
-            "set the agent limits to 8 in total, 2 per board and no limit per task"
+            "set the agent limits to 8 sessions in total, 2 tasks per board and no limit per task"
         );
         // Saving the same values again records nothing.
         api.ok(Method::PATCH, "/settings", json!({ "max_agents": 8 }))
