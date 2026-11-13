@@ -225,17 +225,26 @@ export function ChatPage() {
     )
   }, [])
 
+  /** The messages shown, for telling which ones a run knew about. */
+  const shownMessages = useRef(loaded)
+  useEffect(() => {
+    shownMessages.current = loaded
+  }, [loaded])
+
   /** Follows a run of the session to its end: the stored messages, and the reply as it comes. */
   const follow = useCallback(
     async (session: number, start: () => Promise<AsyncGenerator<RunEvent>>) => {
       if (following.current.has(session)) return
       following.current.add(session)
+      const shown = shownMessages.current
+      let newest = newestId(shown?.session === session ? (shown.messages ?? []) : [])
       updateRun(session, () => ({ ...IDLE, running: true }))
       try {
         for await (const event of await start()) {
           if (event.type === 'compacting') {
             updateRun(session, (run) => ({ ...run, compacting: true }))
           } else if (event.type === 'message') {
+            newest = Math.max(newest, event.message.id)
             append(session, event.message)
             if (event.message.role === 'assistant') {
               // The reply is stored: it shows as a message now.
@@ -273,8 +282,13 @@ export function ChatPage() {
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
-        // What failed stays known, for how its error is shown.
-        updateRun(session, (run) => ({ ...IDLE, error: run.error, compacting: run.error !== null && run.compacting }))
+        // What failed stays known, for how its error is shown, until a later run adds messages.
+        updateRun(session, (run) => ({
+          ...IDLE,
+          error: run.error,
+          compacting: run.error !== null && run.compacting,
+          newest,
+        }))
         setPending((current) => (current?.session === session ? null : current))
         // Its activity time and running mark changed.
         api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
@@ -289,6 +303,32 @@ export function ChatPage() {
   useEffect(() => {
     if (active !== null && activeRunning) void follow(active, () => api.follow(active))
   }, [active, activeRunning, follow])
+
+  // A session open here that changed elsewhere loads its messages again, e.g. for a package's message
+  // whose run was over before the list could show it running. A run followed meanwhile appends to
+  // them, so both are kept.
+  const activeUpdated = activeSession?.updated_at
+  const seenUpdate = useRef<{ session: number; at: string } | null>(null)
+  useEffect(() => {
+    if (active === null || activeUpdated === undefined || loadedSession !== active) return
+    const seen = seenUpdate.current
+    seenUpdate.current = { session: active, at: activeUpdated }
+    if (seen?.session !== active || seen.at === activeUpdated) return
+    let cancelled = false
+    api.messages(active).then(
+      (fetched) =>
+        !cancelled &&
+        setLoaded((current) =>
+          current?.session === active && current.messages
+            ? { ...current, messages: mergeMessages(current.messages, fetched) }
+            : current,
+        ),
+      () => {},
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [active, activeUpdated, loadedSession])
 
   /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
   const submit = (text: string): boolean => {
@@ -361,6 +401,10 @@ export function ChatPage() {
   }
 
   const activeRun = active === null ? null : runs[active]
+  // A failed run's error is out of date once a newer message is there: a later run, e.g. a package's
+  // started while this page was elsewhere or before it could follow it, answered since.
+  const outdated =
+    !!activeRun && !activeRun.running && (messages ?? []).some((message) => message.id > activeRun.newest)
   const busy = new Set([
     ...(sessions ?? []).filter((session) => session.running).map((session) => session.id),
     ...Object.entries(runs)
@@ -500,9 +544,9 @@ export function ChatPage() {
             error={current?.error ?? null}
             pending={pending && pending.session === active ? pending.text : null}
             reply={activeRun?.running ? activeRun.reply : null}
-            runError={activeRun?.error ?? null}
+            runError={outdated ? null : (activeRun?.error ?? null)}
             running={activeRun?.running ?? false}
-            compacting={activeRun?.compacting ?? false}
+            compacting={!outdated && (activeRun?.compacting ?? false)}
             approval={activeRun?.running ? activeRun.approval : null}
             liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
             current={activeRun?.running ? activeRun.current : null}
@@ -546,6 +590,14 @@ export function ChatPage() {
 
 type Loaded = { session: number; messages: Message[] | null; error: string | null }
 
+/** The messages of both lists, once each, in the order they were stored. */
+function mergeMessages(shown: Message[], fetched: Message[]): Message[] {
+  const known = new Set(fetched.map((message) => message.id))
+  return [...fetched, ...shown.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id)
+}
+
+const newestId = (messages: Message[]) => messages.reduce((newest, message) => Math.max(newest, message.id), 0)
+
 /** A run followed on this page. */
 type Live = {
   running: boolean
@@ -561,6 +613,8 @@ type Live = {
   current: string | null
   /** Results of the reply's calls that finished, by call id, until they're stored. */
   results: Record<string, ToolResultBlock>
+  /** The newest message the last run knew of; a newer one makes its error out of date. */
+  newest: number
 }
 
 const NO_RESULTS: Record<string, ToolResultBlock> = {}
@@ -578,6 +632,7 @@ const IDLE: Live = {
   approval: null,
   current: null,
   results: NO_RESULTS,
+  newest: 0,
 }
 
 const isCompaction = (block: ContentBlock) => block.type === 'text' && block.compaction === true

@@ -49,6 +49,15 @@ impl SystemApi {
         }
     }
 
+    /// A system at `url`, e.g. a fake one in tests.
+    #[cfg(test)]
+    pub fn at(url: &str, token: &str) -> Self {
+        Self {
+            system: Some((url.into(), token.into())),
+            http: reqwest::Client::new(),
+        }
+    }
+
     pub fn system(&self) -> Result<(&str, &str), String> {
         self.system
             .as_ref()

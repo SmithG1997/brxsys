@@ -124,6 +124,9 @@ struct Run {
 struct Progress {
     /// The run compacts the session rather than answering.
     compacting: bool,
+    /// The messages the run stored, starting with the user's that started it: a page that opened
+    /// the session before they were stored hasn't loaded them.
+    stored: Vec<Arc<Message>>,
     /// The reply so far.
     reply: Vec<ContentBlock>,
     /// The call that waits for the user's approval, and why it needs it.
@@ -266,6 +269,10 @@ impl Runs {
             // Known from the start, so a page attaching at once sees it.
             progress: Mutex::new(Progress {
                 compacting: matches!(request.kind, Kind::Compact { .. }),
+                stored: match &first {
+                    RunEvent::Message(message) => vec![Arc::clone(message)],
+                    _ => Vec::new(),
+                },
                 ..Progress::default()
             }),
             events,
@@ -278,15 +285,18 @@ impl Runs {
         let runs = Arc::clone(self);
         tokio::spawn(async move {
             let session = request.session;
-            run.answer(&context, request).await;
+            sessions::record_start(&context.db, session).await;
+            let end = run.answer(&context, request).await;
+            // Kept before the run is let go, so whoever sees it isn't running sees how it ended.
+            sessions::record_end(&context.db, session, &end).await;
             runs.active.lock().unwrap().remove(&session);
             let _ = run.events.send(RunEvent::Done);
         });
         Some(follow(vec![first], receiver))
     }
 
-    /// The session's run from where it is: the reply so far and the call that waits for approval,
-    /// then the rest. Just `done` when it has none.
+    /// The session's run from where it is: the messages it stored (from the one that started it),
+    /// the reply so far and the call that waits for approval, then the rest. Just `done` when it has none.
     pub fn attach(&self, session: i64) -> impl Stream<Item = Result<SseEvent, Infallible>> + use<> {
         let run = self.active.lock().unwrap().get(&session).cloned();
         let Some(run) = run else {
@@ -299,6 +309,8 @@ impl Runs {
             .then_some(RunEvent::Compacting)
             .into_iter()
             .collect();
+        // Before the reply so far, which comes after the last of them.
+        catch_up.extend(progress.stored.iter().cloned().map(RunEvent::Message));
         catch_up.extend(progress.reply.iter().filter_map(|block| match block {
             ContentBlock::Text { text } => Some(RunEvent::Text(text.clone())),
             ContentBlock::Thinking { thinking } => Some(RunEvent::Thinking(thinking.clone())),
@@ -334,6 +346,40 @@ impl Runs {
     pub fn stop(&self, session: i64) {
         if let Some(run) = self.active.lock().unwrap().get(&session) {
             run.stopped.send_replace(true);
+        }
+    }
+}
+
+/// How a run ended, kept on its session (see `sessions::record_end`) for the packages that started
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It asked the provider again with tool results `MAX_ROUNDS` times.
+    RoundLimit,
+    /// The provider failed, the answer broke off, or something couldn't be stored.
+    Error(String),
+    /// The model finished its turn.
+    EndTurn,
+    /// Stopped by hand or by a package.
+    Stopped,
+}
+
+impl Outcome {
+    /// As the status reply names it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::RoundLimit => "round_limit",
+            Self::Error(_) => "error",
+            Self::EndTurn => "end_turn",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// The error's text, for `Error`.
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Error(error) => Some(error),
+            _ => None,
         }
     }
 }
@@ -379,13 +425,16 @@ impl Run {
                 progress.running = None;
                 progress.results.push((id.clone(), content.clone(), *is_error));
             }
-            // Stored results are in the messages now.
-            RunEvent::Message(message) if message.role == "user" => {
-                progress.running = None;
-                progress.results.clear();
+            RunEvent::Message(message) => {
+                // Stored results are in the messages now.
+                if message.role == "user" {
+                    progress.running = None;
+                    progress.results.clear();
+                }
+                progress.stored.push(Arc::clone(message));
             }
             RunEvent::Compacting => progress.compacting = true,
-            RunEvent::Message(_) | RunEvent::Error(_) | RunEvent::Done => {}
+            RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
         let _ = self.events.send(event);
@@ -396,24 +445,44 @@ impl Run {
         let _ = stopped.wait_for(|stopped| *stopped).await;
     }
 
-    async fn answer(&self, context: &Context, request: Request) {
-        let error = match request.kind.clone() {
+    async fn answer(&self, context: &Context, request: Request) -> Outcome {
+        let end = match request.kind.clone() {
             Kind::Reply => self.answer_rounds(context, request).await,
             Kind::Compact { instructions } => {
-                self.compact(context, &request, instructions.as_deref())
+                match self
+                    .compact(context, &request, instructions.as_deref())
                     .await
+                {
+                    Some(error) => Outcome::Error(error),
+                    None => self.ended(None),
+                }
             }
         };
-        if let Some(error) = error {
-            self.send(RunEvent::Error(error));
+        match &end {
+            Outcome::RoundLimit => self.send(RunEvent::Error(format!(
+                "stopped after {MAX_ROUNDS} rounds of tool calls; send a message to go on"
+            ))),
+            Outcome::Error(error) => self.send(RunEvent::Error(error.clone())),
+            Outcome::EndTurn | Outcome::Stopped => {}
+        }
+        end
+    }
+
+    /// How the run ends after the provider's answer ended so: stopped when it was, else as the
+    /// answer did.
+    fn ended(&self, ending: Option<Ending>) -> Outcome {
+        match ending {
+            Some(Ending::Failed(error)) => Outcome::Error(error),
+            _ if *self.stopped.borrow() => Outcome::Stopped,
+            Some(Ending::Cancelled) => Outcome::Stopped,
+            Some(Ending::Stopped(_)) | None => Outcome::EndTurn,
         }
     }
 
-    /// Returns why the run failed, if it did.
-    async fn answer_rounds(&self, context: &Context, request: Request) -> Option<String> {
+    async fn answer_rounds(&self, context: &Context, request: Request) -> Outcome {
         let mut messages = match provider_messages(&request.messages) {
             Ok(messages) => messages,
-            Err(err) => return Some(format!("a stored message couldn't be read: {err}")),
+            Err(err) => return Outcome::Error(format!("a stored message couldn't be read: {err}")),
         };
         let toolset = context.tools.discover().await;
         let skills = context.tools.skills().prompt(&toolset.package_skills()).await;
@@ -422,9 +491,7 @@ impl Run {
 
         for round in 0.. {
             if round == MAX_ROUNDS {
-                return Some(format!(
-                    "stopped after {MAX_ROUNDS} rounds of tool calls; send a message to go on"
-                ));
+                return Outcome::RoundLimit;
             }
             let body = MessagesRequest {
                 model: request.model.clone(),
@@ -440,27 +507,21 @@ impl Run {
             // What was said is kept, also when it was stopped or broke off.
             let reply = std::mem::take(&mut self.progress.lock().unwrap().reply);
             if reply.is_empty() {
-                return match ending {
-                    Ending::Failed(error) => Some(error),
-                    _ => None,
-                };
+                return self.ended(Some(ending));
             }
             let reply = ProviderMessage {
                 role: Role::Assistant,
                 content: reply,
             };
             if let Err(err) = self.store(&context.db, session, &reply).await {
-                return Some(err);
+                return Outcome::Error(err);
             }
             let calls: Vec<_> = reply
                 .tool_uses()
                 .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
                 .collect();
             if calls.is_empty() {
-                return match ending {
-                    Ending::Failed(error) => Some(error),
-                    _ => None,
-                };
+                return self.ended(Some(ending));
             }
 
             // Every call gets a result, also when they don't run, so the conversation goes on
@@ -505,7 +566,7 @@ impl Run {
                 content,
             };
             if let Err(err) = self.store(&context.db, session, &results_message).await {
-                return Some(err);
+                return Outcome::Error(err);
             }
             // Stored on its own, as the user's; the provider gets it with the results.
             if let Some(text) = message {
@@ -514,19 +575,18 @@ impl Run {
                     content: vec![ContentBlock::Text { text }],
                 };
                 if let Err(err) = self.store(&context.db, session, &message).await {
-                    return Some(err);
+                    return Outcome::Error(err);
                 }
                 results_message.content.extend(message.content);
             }
             match ending {
                 Ending::Stopped(StopReason::ToolUse) if !*self.stopped.borrow() => {}
-                Ending::Failed(error) => return Some(error),
-                _ => return None,
+                ending => return self.ended(Some(ending)),
             }
             messages.push(reply);
             messages.push(results_message);
         }
-        None
+        unreachable!("the rounds end at the limit")
     }
 
     /// Runs the calls one after another, in the reply's order, as a later one may depend on an

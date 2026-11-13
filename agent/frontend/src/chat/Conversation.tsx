@@ -185,6 +185,9 @@ function Blocks({
         if (block.type === 'text' && block.compaction) {
           return <Compaction key={index} text={block.text} />
         }
+        if (block.type === 'text' && block.watchdog !== undefined) {
+          return <Watchdog key={index} from={block.watchdog} text={block.text} />
+        }
         if (block.type === 'text' && block.approvals) {
           return (
             <p key={index} className="chat-note">
@@ -243,6 +246,17 @@ function Compaction({ text }: { text: string }) {
           <Markdown text={summary} />
         </div>
       </details>
+    </div>
+  )
+}
+
+/** A message a package sent in the user's name, such as the kanban's watchdog nudging a step: on
+ * the user's side, but labelled and set apart from what they wrote. */
+function Watchdog({ from, text }: { from: string; text: string }) {
+  return (
+    <div className="chat-watchdog">
+      <p className="chat-watchdog-label">{from ? `Watchdog · ${from}` : 'Watchdog'}</p>
+      <div className="chat-bubble chat-bubble--watchdog">{text}</div>
     </div>
   )
 }

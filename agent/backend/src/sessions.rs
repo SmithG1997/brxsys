@@ -28,6 +28,11 @@ const MAX_ID_LEN: usize = 200;
 const MAX_MESSAGE_LEN: usize = 100_000;
 /// The field that marks a text block as the note of an approvals change (see `approvals_note`).
 const APPROVALS_NOTE: &str = "approvals";
+/// The field that marks a text block as a package's message rather than the user's (see
+/// [`start_turn`]), with the package's name. The model sees it as the user's text.
+const WATCHDOG: &str = "watchdog";
+/// What `last_end` holds while a run goes on.
+const RUNNING: &str = "running";
 
 /// The session columns, as a macro so queries stay `&'static str` (sqlx only takes dynamic SQL
 /// marked safe).
@@ -310,18 +315,21 @@ async fn send(
     Path(id): Path<i64>,
     Json(body): Json<SendMessage>,
 ) -> Result<Response, ApiError> {
-    let events = start_turn(&state, user, id, &body.text, body.model).await?;
+    let events = start_turn(&state, user, id, &body.text, body.model, None).await?;
     Ok(runs::sse(events).into_response())
 }
 
 /// Stores a message of the user's in their session and starts the run that answers it, with the
 /// model given (which the session keeps). The run's events, as [`send`] describes them.
+/// `watchdog` names the package that sends it on the user's behalf, which marks the message as
+/// its for the page.
 pub async fn start_turn(
     state: &AppState,
     user: User,
     id: i64,
     text: &str,
     model: ModelChoice,
+    watchdog: Option<&str>,
 ) -> Result<impl futures_util::Stream<Item = runs::SseItem> + Send + use<>, ApiError> {
     let text = text.trim();
     if text.is_empty() || text.len() > MAX_MESSAGE_LEN {
@@ -349,7 +357,11 @@ pub async fn start_turn(
         .await?;
     let approvals = fetch(&mut *tx, id).await?.approvals;
     let earlier = load_messages(&mut *tx, id).await?;
-    let mut content = vec![json!({ "type": "text", "text": text })];
+    let mut block = json!({ "type": "text", "text": text });
+    if let Some(package) = watchdog {
+        block[WATCHDOG] = json!(package);
+    }
+    let mut content = vec![block];
     if approvals_in_effect(&earlier) != approvals {
         content.insert(0, approvals_note(&approvals));
     }
@@ -385,6 +397,65 @@ pub async fn transcript(
     ensure_owned(&mut *conn, user, id).await?;
     let title = fetch(&mut *conn, id).await?.title;
     Ok((title, load_messages(&mut *conn, id).await?))
+}
+
+/// The model the session answers with, as it was last chosen; not found unless it's the user's.
+pub async fn model_of(db: &sqlx::SqlitePool, user: User, id: i64) -> Result<ModelChoice, ApiError> {
+    let mut conn = db.acquire().await?;
+    ensure_owned(&mut *conn, user, id).await?;
+    Ok(fetch(&mut *conn, id).await?.model)
+}
+
+/// How a session's last run ended: its name (see [`runs::Outcome::name`]) and the error's text. Both
+/// `None` while it has never run, and while a run goes on.
+pub async fn last_end(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let (end, error): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT last_end, last_error FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    Ok(match end {
+        Some(end) if end != RUNNING => (Some(end), error),
+        _ => (None, None),
+    })
+}
+
+/// Notes that a run of the session started. Not being able to is logged, not fatal: the run goes
+/// on.
+pub async fn record_start(db: &sqlx::SqlitePool, session: i64) {
+    set_last_end(db, session, RUNNING, None).await;
+}
+
+/// Keeps how the session's run ended.
+pub async fn record_end(db: &sqlx::SqlitePool, session: i64, end: &runs::Outcome) {
+    set_last_end(db, session, end.name(), end.error()).await;
+}
+
+async fn set_last_end(db: &sqlx::SqlitePool, session: i64, end: &str, error: Option<&str>) {
+    let result = sqlx::query("UPDATE sessions SET last_end = ?, last_error = ? WHERE id = ?")
+        .bind(end)
+        .bind(error)
+        .bind(session)
+        .execute(db)
+        .await;
+    if let Err(err) = result {
+        tracing::error!(?err, session, end, "couldn't keep how a run ended");
+    }
+}
+
+/// Runs are kept in memory, so the ones that went on when the agent stopped were cut off: they
+/// ended with an error.
+pub async fn mark_cut_off(db: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE sessions SET last_end = 'error', last_error = ? WHERE last_end = ?")
+        .bind("the agent restarted while it ran")
+        .bind(RUNNING)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// The model the user sent with last, in any session: what the page would offer first.
