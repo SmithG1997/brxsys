@@ -196,6 +196,8 @@ function Blocks({
     <>
       {shown.map((block, index) => {
         const last = writing && index === shown.length - 1
+        // Already shown where it was said.
+        if (block.type === 'text' && block.kept) return null
         if (block.type === 'text' && block.compaction) {
           return <Compaction key={index} text={block.text} auto={block.auto} />
         }
@@ -254,7 +256,10 @@ function Compaction({ text, auto }: { text: string; auto?: number }) {
   return (
     <div className="chat-compaction">
       <p className="chat-compaction-rule">
-        {auto === undefined ? 'Conversation compacted' : `Compacted automatically (context ${auto}% full)`}
+        {/* Past 100% when the window was a guess, or a run went past it before it could compact. */}
+        {auto === undefined
+          ? 'Conversation compacted'
+          : `Compacted automatically (context ${Math.min(auto, 100)}% full)`}
       </p>
       <details className="chat-thinking chat-compaction-summary">
         <summary>Summary</summary>

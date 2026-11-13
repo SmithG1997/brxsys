@@ -69,6 +69,9 @@ export type TextBlock = {
   compaction?: boolean
   /** Set on a summary the run wrote by itself, as the context was nearly full: how full, in percent. */
   auto?: number
+  /** Set on a message's text that a compaction by itself kept word for word after its summary,
+   * in the summary's message: the page shows it where it was said. */
+  kept?: boolean
   /** Set on a message a package (e.g. the kanban's watchdog) sent in the user's name, with the
    * package's name; empty when the call didn't name one. The model sees it as the user's. */
   watchdog?: string
@@ -235,7 +238,7 @@ export function messageText(message: Pick<Message, 'content'>): string {
   return message.content
     .filter(
       (block): block is TextBlock =>
-        block.type === 'text' && !block.approvals && !block.compaction,
+        block.type === 'text' && !block.approvals && !block.compaction && !block.kept,
     )
     .map((block) => block.text)
     .join('\n\n')

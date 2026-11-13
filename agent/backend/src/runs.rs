@@ -103,6 +103,9 @@ impl Approvals {
 
 /// How many times a run asks the provider again with tool results before it gives up.
 const MAX_ROUNDS: usize = 50;
+/// How many times a run tries to compact by itself after failing to: then it goes on without, so
+/// a summary that keeps failing doesn't cost a request every round.
+const MAX_AUTO_FAILURES: usize = 3;
 /// How long a call waits for the user's approval; then it counts as declined.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The results of calls that didn't get the user's approval.
@@ -163,7 +166,8 @@ pub enum RunEvent {
     /// by the stored summary and `Compacted`.
     Compacting,
     /// A compaction by itself is over: the run answers again. With why it failed, if it did; the
-    /// run then goes on as it was, and tries again before its next request.
+    /// run then goes on as it was, and tries again before its next request (a few times at most,
+    /// see `MAX_AUTO_FAILURES`).
     Compacted { error: Option<String> },
     Text(String),
     Thinking(String),
@@ -416,8 +420,10 @@ impl Outcome {
 enum AutoCompaction {
     /// With the session's messages, ending with the summary.
     Compacted(Vec<Message>),
-    /// It failed, or there was nothing to compact: the run goes on as it was.
+    /// There was nothing to compact: the run goes on as it was.
     NotDone,
+    /// It failed, as shown: the run goes on as it was.
+    Failed,
     /// The run was stopped meanwhile.
     Stopped,
 }
@@ -496,7 +502,7 @@ impl Run {
                     instructions: instructions.as_deref(),
                 };
                 match self
-                    .compact(context, &request, &request.messages, trigger)
+                    .compact(context, &request, &request.messages, Vec::new(), trigger)
                     .await
                 {
                     Some(error) => Outcome::Error(error),
@@ -547,12 +553,15 @@ impl Run {
             .ok()
             .and_then(|size| size.used)
             .and_then(|used| u64::try_from(used).ok());
+        // How many of the run's compactions by itself failed.
+        let mut failures = 0;
 
         for round in 0.. {
             if round == MAX_ROUNDS {
                 return Outcome::RoundLimit;
             }
-            if let Some(percent) = compact::due(used, window) {
+            let due = compact::due(used, window).filter(|_| failures < MAX_AUTO_FAILURES);
+            if let Some(percent) = due {
                 match self.compact_by_itself(context, &request, percent).await {
                     AutoCompaction::Compacted(stored) => {
                         messages = match provider_messages(&stored) {
@@ -566,6 +575,7 @@ impl Run {
                         used = None;
                     }
                     AutoCompaction::NotDone => {}
+                    AutoCompaction::Failed => failures += 1,
                     AutoCompaction::Stopped => return Outcome::Stopped,
                 }
             }
@@ -693,20 +703,23 @@ impl Run {
                 return AutoCompaction::NotDone;
             }
         };
+        // The messages the run answers are kept as they are, not summarised.
+        let (summarised, kept) = compact::keep(&messages);
+        let summarised = &messages[..summarised];
         // Nothing said since the last summary: another one wouldn't make it smaller.
-        if !has_news(&messages) {
+        if !has_news(summarised) {
             return AutoCompaction::NotDone;
         }
         self.send(RunEvent::Compacting);
         let trigger = Trigger::Auto { percent };
-        let failed = self.compact(context, request, &messages, trigger).await;
+        let failed = self.compact(context, request, summarised, kept, trigger).await;
         if *self.stopped.borrow() {
             return AutoCompaction::Stopped;
         }
         if let Some(error) = failed {
             tracing::warn!(session = request.session, %error, "an automatic compaction failed");
             self.send(RunEvent::Compacted { error: Some(error) });
-            return AutoCompaction::NotDone;
+            return AutoCompaction::Failed;
         }
         let messages = match sessions::load_messages(&context.db, request.session).await {
             Ok(messages) => messages,
@@ -716,7 +729,7 @@ impl Run {
                 self.send(RunEvent::Compacted {
                     error: Some(error.into()),
                 });
-                return AutoCompaction::NotDone;
+                return AutoCompaction::Failed;
             }
         };
         self.send(RunEvent::Compacted { error: None });

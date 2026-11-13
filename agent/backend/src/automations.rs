@@ -318,7 +318,11 @@ async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use axum::{
         body::{Body, to_bytes},
@@ -420,10 +424,15 @@ mod tests {
                         .find_map(|line| line.strip_prefix("User: "));
                     let events = match said.rsplit('\n').next().unwrap_or_default() {
                         _ if summarizing => match user.unwrap_or_default() {
-                            "count, no summary" => vec![Event::Error {
-                                message: "no summary today".into(),
-                                retryable: false,
-                            }],
+                            "count, no summary" | "dig, no summary" => {
+                                if user == Some("dig, no summary") {
+                                    FAILED_DIG_SUMMARIES.fetch_add(1, Ordering::SeqCst);
+                                }
+                                vec![Event::Error {
+                                    message: "no summary today".into(),
+                                    retryable: false,
+                                }]
+                            }
                             last => vec![
                                 Event::Text {
                                     text: format!("summary\n{last}"),
@@ -433,7 +442,7 @@ mod tests {
                                 },
                             ],
                         },
-                        "dig" if !compacted => vec![
+                        "dig" | "dig, no summary" if !compacted => vec![
                             Event::ToolUse {
                                 id: format!("call-{}", request.messages.len()),
                                 name: "no_such_tool".into(),
@@ -885,7 +894,8 @@ mod tests {
     }
 
     /// A run whose context gets past 80% of the window compacts the session before its next
-    /// request and goes on from the summary, between rounds of tool calls too. A failed summary is
+    /// request and goes on from the summary, between rounds of tool calls too. The session's first
+    /// message and the run's new one are kept word for word after the summary. A failed summary is
     /// shown, the run goes on as it was, and the next run tries again.
     #[tokio::test]
     async fn compacts_by_itself_when_the_context_is_nearly_full() {
@@ -926,15 +936,22 @@ mod tests {
         assert!(text.ends_with("summary\ndig"), "{text}");
         assert_eq!(messages[12]["content"][0]["text"], "counted");
 
+        // The brief is kept word for word after the summary: the model goes on with it.
+        let kept = &messages[11]["content"][1];
+        assert_eq!(kept["kept"], true);
+        assert_eq!(kept["text"], "[The conversation's first message, as it was:]\n\ndig");
+        assert!(messages[11]["content"].get(2).is_none(), "nothing else kept");
+
         // Back over 80%: 3, 5, 7, then 9 messages since the summary.
-        for _ in 0..4 {
-            assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+        for text in ["count", "count", "count", "count, no summary"] {
+            assert_eq!(agent.send(id, text).await, StatusCode::ACCEPTED);
             agent.ended(id).await;
         }
         assert_eq!(used(&agent.status(id).await), Some(9115));
 
-        // The summary fails: the page hears of it, and the run answers all the same.
-        let body = json!({ "text": "count, no summary", "provider": "fake", "model": "fake-1" });
+        // The summary (of the conversation up to `count, no summary`) fails: the page hears of it,
+        // and the run answers all the same.
+        let body = json!({ "text": "count", "provider": "fake", "model": "fake-1" });
         let request = Request::builder()
             .method("POST")
             .uri(format!("/api/sessions/{id}/messages"))
@@ -956,18 +973,48 @@ mod tests {
         assert_eq!(ending(&status), (Some("end_turn"), None));
         assert_eq!(used(&status), Some(11_115), "nothing compacted");
 
-        // The next run tries again.
-        assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+        // The next run tries again. Its new message isn't summarised, but kept as it is, after the
+        // brief: the model answers it.
+        assert_eq!(agent.send(id, "please\ncount").await, StatusCode::ACCEPTED);
         let status = agent.ended(id).await;
         assert_eq!(ending(&status), (Some("end_turn"), None));
         assert_eq!(used(&status), Some(1115));
         let messages = agent.messages(id).await;
+        let last = &messages[messages.len() - 2]["content"];
+        let text = last[0]["text"].as_str().unwrap();
+        assert!(text.ends_with("summary\ncount"), "{text}");
+        assert!(!text.contains("please"), "{text}");
+        assert_eq!(last[1]["text"], "[The conversation's first message, as it was:]\n\ndig");
+        assert_eq!(
+            last[2]["text"],
+            "[A message that came after the summarised conversation, as it was:]\n\nplease\ncount"
+        );
+        assert_eq!(messages[messages.len() - 1]["content"][0]["text"], "counted");
         let summaries: Vec<_> = messages
             .iter()
             .filter(|message| message["content"][0]["compaction"] == true)
             .map(|message| message["content"][0]["auto"].clone())
             .collect();
         assert_eq!(summaries, [json!(91), json!(111)]);
+    }
+
+    /// How many summaries the fake failed for `dig, no summary`.
+    static FAILED_DIG_SUMMARIES: AtomicUsize = AtomicUsize::new(0);
+
+    /// A run whose summaries keep failing stops trying after a few, and goes on without.
+    #[tokio::test]
+    async fn stops_compacting_by_itself_after_a_few_failures() {
+        let agent = Agent::new().await;
+        let text = "dig, no summary";
+        let start = json!({ "user": 1, "title": "long", "text": text, "model": "Fake 1" });
+        let (_, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        let id = started["id"].as_i64().unwrap();
+        // It calls tools until the round limit; the context is past 80% from the 6th request on.
+        let status = agent.ended(id).await;
+        assert_eq!(ending(&status), (Some("round_limit"), None));
+        assert_eq!(FAILED_DIG_SUMMARIES.load(Ordering::SeqCst), 3);
     }
 
     /// A run a restart cut off ended with an error.

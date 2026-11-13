@@ -6,7 +6,9 @@
 //!
 //! A run that answers compacts the session by itself, too, when its context is nearly full (see
 //! [`due`]): before each request to the model, between rounds of tool calls as well. Its summary is
-//! marked with how full the context was ([`AUTO`]), and the run goes on from it.
+//! marked with how full the context was ([`AUTO`]), and the run goes on from it. It keeps some
+//! messages word for word after the summary ([`keep`]): the session's first one, and those the run
+//! answers.
 
 use brxsys_provider_api::{ContentBlock, Event, Message as ProviderMessage, MessagesRequest, Role};
 use futures_util::StreamExt;
@@ -27,6 +29,13 @@ const AUTO_PERCENT: u64 = 80;
 /// The window assumed for a model whose provider doesn't say: smaller than the current models',
 /// so it compacts too early rather than too late.
 const DEFAULT_WINDOW: u64 = 128_000;
+/// The field that marks a text block a compaction by itself kept word for word after its summary.
+const KEPT: &str = "kept";
+/// How much of a kept message's text stays, in characters: its start and its end.
+const MAX_KEPT: usize = 20_000;
+/// Start the kept messages' blocks, so the model knows what they are.
+const FIRST_LABEL: &str = "[The conversation's first message, as it was:]";
+const NEW_LABEL: &str = "[A message that came after the summarised conversation, as it was:]";
 /// How much of a tool call's input, and of its result, the summary is written from, in characters.
 const MAX_INPUT: usize = 2_000;
 const MAX_RESULT: usize = 2_000;
@@ -50,7 +59,9 @@ stopped:]";
 /// What a summary written by itself adds to the task.
 const AUTO_TASK: &str = "The conversation is cut off in the middle of the agent's work, which goes \
 on from your summary at once. End the summary with what the agent was doing and what it does \
-next, including the user's last request if it isn't done yet.";
+next, including the user's last request if it isn't done yet. The conversation's first message, \
+and any message newer than this conversation, follow your summary word for word: don't repeat \
+them.";
 
 /// Why a run compacts the session.
 #[derive(Clone, Copy)]
@@ -68,6 +79,68 @@ pub(super) fn due(used: Option<u64>, window: Option<u64>) -> Option<u64> {
     let window = u128::from(window.unwrap_or(DEFAULT_WINDOW).max(1));
     let percent = used * 100 / window;
     (percent >= u128::from(AUTO_PERCENT)).then(|| u64::try_from(percent).unwrap_or(u64::MAX))
+}
+
+/// What a compaction by itself summarises, and what it keeps word for word after the summary: how
+/// many of `messages` (the session's) it summarises, and the kept text blocks.
+///
+/// It keeps the session's first message, which may say what the whole session is for (an
+/// automation step's brief, with the token it reports with, which a summary leaves out), and the
+/// messages the run answers: those after its last reply that someone wrote (a user's, or a
+/// package's in their name), not tool results. These aren't summarised. Only their text stays.
+pub(super) fn keep(messages: &[Message]) -> (usize, Vec<Value>) {
+    let new = messages
+        .iter()
+        .rev()
+        .take_while(|message| {
+            message.role == "user" && !is_compaction(message) && is_written(message)
+        })
+        .count();
+    let split = messages.len() - new;
+    let mut kept = Vec::new();
+    // The first message is among the new ones only when nothing is summarised.
+    if split > 0
+        && let Some(first) = messages
+            .first()
+            .filter(|first| first.role == "user" && !is_compaction(first))
+    {
+        kept.extend(kept_block(FIRST_LABEL, first));
+    }
+    kept.extend(
+        messages[split..]
+            .iter()
+            .filter_map(|message| kept_block(NEW_LABEL, message)),
+    );
+    (split, kept)
+}
+
+/// Whether someone wrote it: text, and no tool results.
+fn is_written(message: &Message) -> bool {
+    let blocks = message
+        .content
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    blocks.iter().any(|block| block["type"] == "text")
+        && !blocks.iter().any(|block| block["type"] == "tool_result")
+}
+
+/// The message's text as a kept block, after the label; nothing if it has no text.
+fn kept_block(label: &str, message: &Message) -> Option<Value> {
+    let text: Vec<_> = message
+        .content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    if text.is_empty() {
+        return None;
+    }
+    let text = clip_middle(&text.join("\n\n"), MAX_KEPT);
+    Some(json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: true }))
 }
 
 /// The conversation from the last compaction's summary on: what the model gets.
@@ -92,13 +165,15 @@ fn is_compaction(message: &Message) -> bool {
 }
 
 impl Run {
-    /// Writes and stores the summary of `messages`, the session's. Returns why it failed, if it
-    /// did; nothing is stored then, and nothing when it's stopped.
+    /// Writes and stores the summary of `messages`, the session's, followed by the `kept` blocks
+    /// (see [`keep`]). Returns why it failed, if it did; nothing is stored then, and nothing when
+    /// it's stopped.
     pub(super) async fn compact(
         &self,
         context: &Context,
         request: &Request,
         messages: &[Message],
+        kept: Vec<Value>,
         trigger: Trigger<'_>,
     ) -> Option<String> {
         let transcript = transcript(since_compaction(messages));
@@ -149,7 +224,7 @@ impl Run {
         if let Trigger::Auto { percent } = trigger {
             block[AUTO] = json!(percent);
         }
-        let content = json!([block]);
+        let content = Value::Array([vec![block], kept].concat());
         // The model sees the summary instead of what it had: what was measured is out of date.
         let cleared = ContextChange::Cleared;
         self.store_content(&context.db, request.session, "user", &content, cleared)
@@ -225,6 +300,22 @@ fn transcript(messages: &[Message]) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+/// The text, or its start and its end when it's longer than `max` characters, saying how much was
+/// left out between them.
+fn clip_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let half = max / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(count - half).collect();
+    format!(
+        "{head}\n\n[… {} characters left out …]\n\n{tail}",
+        count - 2 * half
+    )
 }
 
 /// The start of the text, at most `max` characters, saying how much was left out.
@@ -313,5 +404,63 @@ mod tests {
     fn clips_on_characters() {
         assert_eq!(clip("héllo", 10), "héllo");
         assert_eq!(clip("héllo", 2), "hé… [3 more characters]");
+        assert_eq!(clip_middle("héllo", 5), "héllo");
+        assert_eq!(
+            clip_middle("héllo!", 4),
+            "hé\n\n[… 2 characters left out …]\n\no!"
+        );
+    }
+
+    #[test]
+    fn keeps_the_first_message_and_the_unanswered_ones() {
+        let text = |role, text: &str| message(role, json!([{ "type": "text", "text": text }]));
+        let brief = text("user", "Step token: `abc`");
+        let call = message(
+            "assistant",
+            json!([{ "type": "tool_use", "id": "t", "name": "x", "input": {} }]),
+        );
+        let results = message(
+            "user",
+            json!([{ "type": "tool_result", "tool_use_id": "t", "content": [] }]),
+        );
+        let first_kept = json!({
+            "type": "text",
+            "text": format!("{FIRST_LABEL}\n\nStep token: `abc`"),
+            KEPT: true,
+        });
+
+        // In the middle of a run: everything is summarised, the brief kept.
+        let messages = [brief.clone(), call.clone(), results.clone()];
+        assert_eq!(keep(&messages), (3, vec![first_kept.clone()]));
+
+        // Before a run: the new messages aren't summarised, but kept, after the brief.
+        let watchdog = message(
+            "user",
+            json!([{ "type": "text", "text": "go on", "watchdog": "kanban" }]),
+        );
+        let messages = [
+            brief.clone(),
+            text("assistant", "done"),
+            summary(),
+            text("assistant", "more"),
+            text("user", "third"),
+            watchdog,
+        ];
+        let (split, kept) = keep(&messages);
+        assert_eq!(split, 4);
+        assert_eq!(
+            kept,
+            [
+                first_kept,
+                json!({ "type": "text", "text": format!("{NEW_LABEL}\n\nthird"), KEPT: true }),
+                json!({ "type": "text", "text": format!("{NEW_LABEL}\n\ngo on"), KEPT: true }),
+            ]
+        );
+
+        // Only new messages: nothing to summarise, and the first one is kept once.
+        assert_eq!(keep(std::slice::from_ref(&brief)).0, 0);
+        assert_eq!(keep(&[brief]).1.len(), 1);
+        // Nothing new after a summary.
+        assert_eq!(keep(&[summary()]), (1, vec![]));
     }
 }
