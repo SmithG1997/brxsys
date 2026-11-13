@@ -674,6 +674,12 @@ function StepRow({ step }: { step: RunStep }) {
       <span className="step-name">
         {step.name}
         {step.round > 1 && <span className="step-round"> · round {step.round}</span>}
+        {step.nudges > 0 && (
+          <span className="step-round" title="The watchdog told it to go on after it stopped without reporting">
+            {' '}
+            · {step.nudges} {step.nudges === 1 ? 'nudge' : 'nudges'}
+          </span>
+        )}
       </span>
       <span className="step-status">{step.status}</span>
       {session ? (

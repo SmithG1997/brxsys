@@ -475,6 +475,13 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
                   max={20}
                   onSet={(max_rounds) => set({ max_rounds })}
                 />
+                <NumberField
+                  label="Nudges"
+                  value={config.max_nudges ?? 3}
+                  min={0}
+                  max={10}
+                  onSet={(max_nudges) => set({ max_nudges })}
+                />
               </div>
             </Section>
           </div>

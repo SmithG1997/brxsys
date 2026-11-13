@@ -123,6 +123,8 @@ export type RunStep = {
   /** The session was deleted from the agent (the task was closed). */
   session_removed: boolean
   summary: string
+  /** How many times the watchdog told it to go on. */
+  nudges: number
   created_at: string
   started_at: string | null
   ended_at: string | null
@@ -159,6 +161,8 @@ export type NodeConfig = {
   approvals?: 'ask' | 'relaxed'
   /** How many times the step may run in one run, e.g. round a feedback loop. */
   max_rounds?: number
+  /** How many times the watchdog may tell a step that stopped without reporting to go on; 0 is off. */
+  max_nudges?: number
   /** Join: go on when all links coming in have arrived, or any one. */
   mode?: 'all' | 'any'
   /** Move: whether the run ends as succeeded or failed. */

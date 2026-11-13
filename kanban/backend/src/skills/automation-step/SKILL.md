@@ -25,8 +25,10 @@ curl -s -H "$A" "$K/runs/<run>" | python3 -m json.tool     # the run so far: ste
 ## Doing the step
 
 Do what the prompt says. Don't move the task yourself unless the prompt tells you to: the
-pipeline moves it after you report. If you need the user's answer, ask and stop. The step waits,
-and you report once they've answered.
+pipeline moves it after you report. If you need a decision from a person, report failure and say
+in the summary what's needed: the task gets flagged with it, and someone answers. A step that
+stops without reporting gets a message from the kanban's watchdog asking it to go on or to
+finish and report.
 
 ## Reporting: once, at the end
 
