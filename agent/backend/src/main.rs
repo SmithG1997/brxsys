@@ -107,6 +107,9 @@ async fn main() {
     let db = db::open(&data_dir.join("state.db"))
         .await
         .expect("failed to open the database");
+    sessions::mark_cut_off(&db)
+        .await
+        .expect("failed to mark the runs a restart cut off");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

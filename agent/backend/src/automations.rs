@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/automations/sessions", post(start))
         .route("/automations/sessions/{id}", get(status).delete(delete))
         .route("/automations/sessions/{id}/stop", post(stop))
+        .route("/automations/sessions/{id}/messages", post(send))
 }
 
 /// Who calls: a package's backend, or a call with a user (who may only act as themselves).
@@ -130,7 +131,8 @@ async fn start(
         approvals,
     )
     .await?;
-    let events = sessions::start_turn(&state, user, session.id, &body.text, model.clone()).await;
+    let events =
+        sessions::start_turn(&state, user, session.id, &body.text, model.clone(), None).await;
     let events = match events {
         Ok(events) => events,
         Err(err) => {
@@ -216,9 +218,14 @@ struct Status {
     running: bool,
     /// Whether its run waits for the user to approve a call.
     waiting: bool,
+    /// How its last run ended: `round_limit`, `error`, `end_turn` or `stopped`; null while it has
+    /// never run, and while a run goes on.
+    last_end: Option<String>,
+    /// The error's text, for `error`.
+    last_error: Option<String>,
 }
 
-/// Whether the session is busy; 404 once it's gone.
+/// Whether the session is busy, and how its last run ended; 404 once it's gone.
 async fn status(
     caller: Caller,
     State(state): State<AppState>,
@@ -227,11 +234,57 @@ async fn status(
 ) -> Result<Json<Status>, ApiError> {
     let user = caller.acting_as(of.user)?;
     sessions::transcript(&state.db, user, id).await?;
+    let running = state.runs.is_running(id);
+    let waiting = state.runs.is_waiting(id);
+    // A run's ending is kept before it's let go, so one that isn't running has it.
+    let (last_end, last_error) = if running {
+        (None, None)
+    } else {
+        sessions::last_end(&state.db, id).await?
+    };
     Ok(Json(Status {
         id,
-        running: state.runs.is_running(id),
-        waiting: state.runs.is_waiting(id),
+        running,
+        waiting,
+        last_end,
+        last_error,
     }))
+}
+
+#[derive(Deserialize)]
+struct Message {
+    /// The system's id of the user whose session it is.
+    user: i64,
+    text: String,
+}
+
+/// Sends a message to the session as the user, marked as the calling package's, and starts the
+/// run that answers it with the session's model; the run goes on by itself. 409 while a run goes
+/// on, also while it waits for an approval.
+async fn send(
+    caller: Caller,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Message>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller.acting_as(body.user)?;
+    let model = sessions::model_of(&state.db, user, id).await?;
+    if model.provider.is_none() || model.model.is_none() {
+        return Err(ApiError::Conflict(
+            "the session has no model to answer with".into(),
+        ));
+    }
+    // A call with a user's token (a dev setup) names no package.
+    let package = caller.package.as_deref().unwrap_or_default();
+    let events = sessions::start_turn(&state, user, id, &body.text, model, Some(package)).await?;
+    tokio::spawn(events.for_each(|_| async {}));
+    tracing::info!(
+        session = id,
+        user = user.0,
+        package = caller.package.as_deref().unwrap_or("-"),
+        "a package sent a message to a session"
+    );
+    Ok(StatusCode::ACCEPTED)
 }
 
 /// Stops the session's run, if it has one.
@@ -260,9 +313,365 @@ async fn delete(
 
 #[cfg(test)]
 mod tests {
-    use brxsys_provider_api::Model;
+    use std::{collections::HashMap, time::Duration};
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use brxsys_provider_api::{
+        Event, MessagesRequest, Model, ModelList, Role, StopReason, sse::encode,
+    };
+    use futures_util::stream;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     use super::*;
+    use crate::{
+        providers::Providers, shared::Shared, skills::Skills, system_api::SystemApi, tools::Tools,
+    };
+
+    /// A system with one provider, `fake`, whose model answers by the user's last text: `end`
+    /// finishes its turn, `fail` fails, `tools` calls a tool every time, and `hang` writes and
+    /// never finishes.
+    async fn fake_system() -> String {
+        let fake = Router::new()
+            .route(
+                "/api/packages",
+                get(|Query(query): Query<HashMap<String, String>>| async move {
+                    let providers = query["label"].starts_with("brxsys.ai-provider=");
+                    Json(if providers {
+                        json!([{ "name": "fake", "kind": "package" }])
+                    } else {
+                        json!([])
+                    })
+                }),
+            )
+            .route(
+                "/pkg/fake/ai/v1/models",
+                get(|| async {
+                    Json(ModelList {
+                        name: "Fake".into(),
+                        models: vec![Model {
+                            id: "fake-1".into(),
+                            name: "Fake 1".into(),
+                            efforts: vec![],
+                            default_effort: None,
+                            small: false,
+                        }],
+                    })
+                }),
+            )
+            .route(
+                "/pkg/fake/ai/v1/messages",
+                post(|Json(request): Json<MessagesRequest>| async move {
+                    let said = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .filter(|message| message.role == Role::User)
+                        .map(|message| message.text())
+                        .find(|text| !text.is_empty())
+                        .unwrap_or_default();
+                    let events = match said.rsplit('\n').next().unwrap_or_default() {
+                        "fail" => vec![Event::Error {
+                            message: "the model is overloaded".into(),
+                            retryable: true,
+                        }],
+                        "tools" => vec![
+                            Event::ToolUse {
+                                id: format!("call-{}", request.messages.len()),
+                                name: "no_such_tool".into(),
+                                input: json!({}),
+                            },
+                            Event::Stop {
+                                reason: StopReason::ToolUse,
+                            },
+                        ],
+                        "hang" => vec![Event::Text {
+                            text: "thinking it over".into(),
+                        }],
+                        _ => vec![
+                            Event::Text {
+                                text: "done".into(),
+                            },
+                            Event::Stop {
+                                reason: StopReason::EndTurn,
+                            },
+                        ],
+                    };
+                    let hang = said.ends_with("hang");
+                    let events = stream::iter(events)
+                        .map(|event| Ok::<_, std::convert::Infallible>(encode(&event)));
+                    let body = if hang {
+                        Body::from_stream(events.chain(stream::pending()))
+                    } else {
+                        Body::from_stream(events)
+                    };
+                    ([("content-type", "text/event-stream")], body)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, fake).await });
+        url
+    }
+
+    struct Agent {
+        router: Router,
+        db: sqlx::SqlitePool,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Agent {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::open(&dir.path().join("state.db")).await.unwrap();
+            let api = SystemApi::at(&fake_system().await, "token");
+            let providers = Providers::new(api.clone());
+            let shared = Shared::new(dir.path().join("shared"));
+            let skills = Skills::new(shared.clone());
+            let state = AppState {
+                db: db.clone(),
+                providers: providers.clone(),
+                tools: Tools::new(db.clone(), api, providers, shared, skills),
+                runs: Default::default(),
+            };
+            Self {
+                router: crate::app(state, None),
+                db,
+                _dir: dir,
+            }
+        }
+
+        /// Calls the API as a package's backend, or with the user's headers.
+        async fn call(
+            &self,
+            method: &str,
+            path: &str,
+            as_user: Option<i64>,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let mut request = Request::builder().method(method).uri(format!("/api{path}"));
+            request = match as_user {
+                Some(user) => request.header("x-brxsys-user", user.to_string()),
+                None => request.header("x-brxsys-source-pkg", "dev_kanban"),
+            };
+            let body = match body {
+                Some(body) => {
+                    request = request.header("content-type", "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            let response = self
+                .router
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+        }
+
+        async fn status(&self, id: i64) -> Value {
+            let (code, status) = self
+                .call(
+                    "GET",
+                    &format!("/automations/sessions/{id}?user=1"),
+                    None,
+                    None,
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK, "{status}");
+            status
+        }
+
+        /// The status once the session's run is over.
+        async fn ended(&self, id: i64) -> Value {
+            for _ in 0..500 {
+                let status = self.status(id).await;
+                if status["running"] == false {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the run of session {id} didn't end");
+        }
+
+        async fn send(&self, id: i64, text: &str) -> StatusCode {
+            let body = json!({ "user": 1, "text": text });
+            let path = format!("/automations/sessions/{id}/messages");
+            self.call("POST", &path, None, Some(body)).await.0
+        }
+    }
+
+    fn ending(status: &Value) -> (Option<&str>, Option<&str>) {
+        (status["last_end"].as_str(), status["last_error"].as_str())
+    }
+
+    /// The status says how the last run ended, in each of the four ways, and a package's messages
+    /// start runs that answer them.
+    #[tokio::test]
+    async fn says_why_a_run_ended() {
+        let agent = Agent::new().await;
+
+        // Never run.
+        let (code, made) = agent
+            .call(
+                "POST",
+                "/sessions",
+                Some(1),
+                Some(json!({ "title": "idle" })),
+            )
+            .await;
+        assert_eq!(code, StatusCode::CREATED);
+        let idle = agent.status(made["id"].as_i64().unwrap()).await;
+        assert_eq!(ending(&idle), (None, None));
+
+        let start = json!({ "user": 1, "title": "step", "text": "end", "model": "Fake 1" });
+        let (code, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{started}");
+        let id = started["id"].as_i64().unwrap();
+        assert_eq!(ending(&agent.ended(id).await), (Some("end_turn"), None));
+
+        assert_eq!(agent.send(id, "fail").await, StatusCode::ACCEPTED);
+        let failed = agent.ended(id).await;
+        assert_eq!(
+            ending(&failed),
+            (Some("error"), Some("the model is overloaded"))
+        );
+
+        assert_eq!(agent.send(id, "tools").await, StatusCode::ACCEPTED);
+        assert_eq!(ending(&agent.ended(id).await), (Some("round_limit"), None));
+
+        assert_eq!(agent.send(id, "hang").await, StatusCode::ACCEPTED);
+        let running = agent.status(id).await;
+        assert_eq!(running["running"], true);
+        assert_eq!(ending(&running), (None, None), "no ending while it runs");
+        assert_eq!(agent.send(id, "end").await, StatusCode::CONFLICT);
+        let path = format!("/automations/sessions/{id}/stop?user=1");
+        assert_eq!(
+            agent.call("POST", &path, None, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(ending(&agent.ended(id).await), (Some("stopped"), None));
+
+        // Stopped from the page.
+        assert_eq!(agent.send(id, "hang").await, StatusCode::ACCEPTED);
+        let path = format!("/sessions/{id}/stop");
+        assert_eq!(
+            agent.call("POST", &path, Some(1), None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(ending(&agent.ended(id).await), (Some("stopped"), None));
+
+        // And back to a finished turn, the error gone.
+        assert_eq!(agent.send(id, "end").await, StatusCode::ACCEPTED);
+        assert_eq!(ending(&agent.ended(id).await), (Some("end_turn"), None));
+
+        // The package's messages are marked as its own; the first one was the user's.
+        let (_, messages) = agent
+            .call("GET", &format!("/sessions/{id}/messages"), Some(1), None)
+            .await;
+        let texts: Vec<(&str, Option<&str>)> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .filter(|block| block["type"] == "text")
+            .map(|block| (block["text"].as_str().unwrap(), block["watchdog"].as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("end", None),
+                ("fail", Some("dev_kanban")),
+                ("tools", Some("dev_kanban")),
+                ("hang", Some("dev_kanban")),
+                ("hang", Some("dev_kanban")),
+                ("end", Some("dev_kanban")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_only_go_to_the_users_own_sessions() {
+        let agent = Agent::new().await;
+        let (_, made) = agent
+            .call(
+                "POST",
+                "/sessions",
+                Some(1),
+                Some(json!({ "title": "no model" })),
+            )
+            .await;
+        let id = made["id"].as_i64().unwrap();
+        // Without a model there's nothing to answer with.
+        assert_eq!(agent.send(id, "end").await, StatusCode::CONFLICT);
+        let model = json!({ "provider": "fake", "model": "fake-1" });
+        let path = format!("/sessions/{id}");
+        assert_eq!(
+            agent.call("PATCH", &path, Some(1), Some(model)).await.0,
+            StatusCode::OK
+        );
+
+        let path = format!("/automations/sessions/{id}/messages");
+        let as_other = json!({ "user": 2, "text": "end" });
+        let (code, _) = agent
+            .call("POST", &path, None, Some(as_other.clone()))
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "another user's session");
+        let (code, _) = agent.call("POST", &path, Some(1), Some(as_other)).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a user acting as another");
+        let empty = json!({ "user": 1, "text": "  " });
+        let (code, _) = agent.call("POST", &path, None, Some(empty)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let missing = "/automations/sessions/999/messages";
+        let body = json!({ "user": 1, "text": "end" });
+        assert_eq!(
+            agent.call("POST", missing, None, Some(body)).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // A user's own call (a dev setup) names no package: still marked, with no name.
+        let body = json!({ "user": 1, "text": "end" });
+        assert_eq!(
+            agent.call("POST", &path, Some(1), Some(body)).await.0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(ending(&agent.ended(id).await), (Some("end_turn"), None));
+        let (_, messages) = agent
+            .call("GET", &format!("/sessions/{id}/messages"), Some(1), None)
+            .await;
+        assert_eq!(messages[0]["content"][0]["watchdog"], "");
+    }
+
+    /// A run a restart cut off ended with an error.
+    #[tokio::test]
+    async fn a_restart_ends_runs_with_an_error() {
+        let agent = Agent::new().await;
+        let (_, made) = agent
+            .call(
+                "POST",
+                "/sessions",
+                Some(1),
+                Some(json!({ "title": "cut" })),
+            )
+            .await;
+        let id = made["id"].as_i64().unwrap();
+        sessions::record_start(&agent.db, id).await;
+        assert_eq!(ending(&agent.status(id).await), (None, None));
+        sessions::mark_cut_off(&agent.db).await.unwrap();
+        assert_eq!(
+            ending(&agent.status(id).await),
+            (Some("error"), Some("the agent restarted while it ran"))
+        );
+    }
 
     fn provider(id: &str, models: &[&str]) -> Provider {
         Provider {

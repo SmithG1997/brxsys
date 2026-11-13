@@ -59,6 +59,9 @@ export type TextBlock = {
   /** Set on the summary a compaction stored, as the user's message: the model sees the
    * conversation from it on. */
   compaction?: boolean
+  /** Set on a message a package (e.g. the kanban's watchdog) sent in the user's name, with the
+   * package's name; empty when the call didn't name one. The model sees it as the user's. */
+  watchdog?: string
 }
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
 /** A call of one of the tools packages give the agent, in a reply. */
