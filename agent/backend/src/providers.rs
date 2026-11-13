@@ -56,20 +56,7 @@ impl Providers {
         };
 
         let answers = join_all(packages.into_iter().map(|package| async move {
-            let list = self
-                .api
-                .http
-                .get(format!("{url}/pkg/{}{MODELS_PATH}", package.name))
-                .timeout(LIST_TIMEOUT)
-                .bearer_auth(token)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status);
-            let list = match list {
-                Ok(response) => response.json::<ModelList>().await,
-                Err(err) => Err(err),
-            };
-            match list {
+            match self.models(url, token, &package.name).await {
                 Ok(list) => Some(provider(package, list)),
                 Err(err) => {
                     tracing::warn!(provider = package.name, %err, "a provider didn't answer");
@@ -86,6 +73,38 @@ impl Providers {
             .collect();
         providers.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         providers
+    }
+
+    /// What a provider says its models are.
+    async fn models(&self, url: &str, token: &str, provider: &str) -> reqwest::Result<ModelList> {
+        self.api
+            .http
+            .get(format!("{url}/pkg/{provider}{MODELS_PATH}"))
+            .timeout(LIST_TIMEOUT)
+            .bearer_auth(token)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)?
+            .json()
+            .await
+    }
+
+    /// How many tokens the model's context holds, as its provider says; `None` when it doesn't say,
+    /// doesn't have the model, or doesn't answer.
+    pub async fn context_window(&self, provider: &str, model: &str) -> Option<u64> {
+        let (url, token) = self.api.system().ok()?;
+        match self.models(url, token, provider).await {
+            Ok(list) => list
+                .models
+                .into_iter()
+                .find(|m| m.id == model)?
+                .context_window
+                .filter(|window| *window > 0),
+            Err(err) => {
+                tracing::warn!(provider, %err, "a provider didn't say its models");
+                None
+            }
+        }
     }
 
     /// The model for a quick job on the side of a session: its provider's small model, or else
@@ -174,6 +193,7 @@ fn provider(package: Package, list: ModelList) -> Provider {
             if model.small && std::mem::replace(&mut small, true) {
                 model.small = false;
             }
+            model.context_window = model.context_window.filter(|window| *window > 0);
             model
         })
         .collect();
@@ -208,6 +228,7 @@ mod tests {
             efforts,
             default_effort,
             small: true,
+            context_window: None,
         };
         let provider = provider(
             Package {

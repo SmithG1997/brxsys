@@ -13,6 +13,9 @@
 //!
 //! A run may compact the session instead of answering (see `compact.rs`): the model sees the
 //! conversation from the last summary on.
+//!
+//! Each reply is stored with the tokens it took, as the provider reports them, and that's what
+//! the session's context size comes from (see `sessions::ContextSize`).
 
 mod compact;
 
@@ -31,6 +34,7 @@ use axum::response::{
 };
 use brxsys_provider_api::{
     ContentBlock, Effort, Event, Message as ProviderMessage, MessagesRequest, Role, StopReason,
+    Usage,
 };
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
@@ -39,7 +43,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     providers::Providers,
-    sessions::{self, Message},
+    sessions::{self, ContextChange, ContextSize, Message},
     tools::{self, Tools, Toolset},
 };
 
@@ -135,6 +139,8 @@ struct Progress {
     running: Option<String>,
     /// The results of the reply's calls that finished, until they're stored.
     results: Vec<(String, Vec<ContentBlock>, bool)>,
+    /// How full the session's context is, once the run has changed it.
+    context: Option<ContextSize>,
 }
 
 /// The user's answer to a call that waits for approval.
@@ -165,6 +171,9 @@ pub enum RunEvent {
     ToolResult { id: String, content: Vec<ContentBlock>, is_error: bool },
     /// A stored message: the user's at the start, then each reply and each round of tool results.
     Message(Arc<Message>),
+    /// How full the session's context is now, after a stored message changed it: a reply that
+    /// reported its usage, or a summary (which clears it).
+    Usage(ContextSize),
     Error(String),
     /// The last one.
     Done,
@@ -188,6 +197,7 @@ impl RunEvent {
                 json!({ "id": id, "content": content, "is_error": is_error }),
             ),
             Self::Message(message) => ("message", json!({ "message": &**message })),
+            Self::Usage(size) => ("usage", json!(size)),
             Self::Error(message) => ("error", json!({ "message": message })),
             Self::Done => ("done", json!({})),
         };
@@ -331,6 +341,9 @@ impl Runs {
         if let Some(id) = &progress.running {
             catch_up.push(RunEvent::ToolStart { id: id.clone() });
         }
+        if let Some(size) = progress.context {
+            catch_up.push(RunEvent::Usage(size));
+        }
         if let Some((id, reason)) = &progress.approval {
             catch_up.push(RunEvent::Approval {
                 id: id.clone(),
@@ -433,6 +446,7 @@ impl Run {
                 }
                 progress.stored.push(Arc::clone(message));
             }
+            RunEvent::Usage(size) => progress.context = Some(*size),
             RunEvent::Compacting => progress.compacting = true,
             RunEvent::Error(_) | RunEvent::Done => {}
         }
@@ -484,7 +498,13 @@ impl Run {
             Ok(messages) => messages,
             Err(err) => return Outcome::Error(format!("a stored message couldn't be read: {err}")),
         };
-        let toolset = context.tools.discover().await;
+        // The window of the model that answers, for its replies' context size; asked meanwhile.
+        let (toolset, window) = tokio::join!(
+            context.tools.discover(),
+            context
+                .providers
+                .context_window(&request.provider, &request.model),
+        );
         let skills = context.tools.skills().prompt(&toolset.package_skills()).await;
         let system = request.approvals.system_prompt(&skills);
         let session = request.session;
@@ -502,7 +522,7 @@ impl Run {
                 // Lets the provider continue its own session for this one.
                 session: Some(format!("agent-session-{session}")),
             };
-            let ending = self.relay(&context.providers, &request.provider, &body).await;
+            let (ending, usage) = self.relay(&context.providers, &request.provider, &body).await;
 
             // What was said is kept, also when it was stopped or broke off.
             let reply = std::mem::take(&mut self.progress.lock().unwrap().reply);
@@ -513,7 +533,11 @@ impl Run {
                 role: Role::Assistant,
                 content: reply,
             };
-            if let Err(err) = self.store(&context.db, session, &reply).await {
+            let measured = match usage {
+                Some(usage) => ContextChange::Measured { usage, window },
+                None => ContextChange::Keep,
+            };
+            if let Err(err) = self.store(&context.db, session, &reply, measured).await {
                 return Outcome::Error(err);
             }
             let calls: Vec<_> = reply
@@ -565,7 +589,10 @@ impl Run {
                 role: Role::User,
                 content,
             };
-            if let Err(err) = self.store(&context.db, session, &results_message).await {
+            let stored = self
+                .store(&context.db, session, &results_message, ContextChange::Keep)
+                .await;
+            if let Err(err) = stored {
                 return Outcome::Error(err);
             }
             // Stored on its own, as the user's; the provider gets it with the results.
@@ -574,7 +601,10 @@ impl Run {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text }],
                 };
-                if let Err(err) = self.store(&context.db, session, &message).await {
+                let stored = self
+                    .store(&context.db, session, &message, ContextChange::Keep)
+                    .await;
+                if let Err(err) = stored {
                     return Outcome::Error(err);
                 }
                 results_message.content.extend(message.content);
@@ -678,13 +708,14 @@ impl Run {
         db: &SqlitePool,
         session: i64,
         message: &ProviderMessage,
+        context: ContextChange,
     ) -> Result<(), String> {
         let role = match message.role {
             Role::User => "user",
             Role::Assistant => "assistant",
         };
         let content = serde_json::to_value(&message.content).expect("blocks serialize");
-        self.store_content(db, session, role, &content).await
+        self.store_content(db, session, role, &content, context).await
     }
 
     /// Stores a message as it's given, e.g. with marks on its blocks that the provider API doesn't
@@ -695,10 +726,14 @@ impl Run {
         session: i64,
         role: &str,
         content: &Value,
+        context: ContextChange,
     ) -> Result<(), String> {
-        match sessions::store_message(db, session, role, content).await {
+        match sessions::store_message(db, session, role, content, context).await {
             Ok(message) => {
                 self.send(RunEvent::Message(Arc::new(message)));
+                if let Some(size) = context.size() {
+                    self.send(RunEvent::Usage(size));
+                }
                 Ok(())
             }
             Err(err) => {
@@ -708,26 +743,28 @@ impl Run {
         }
     }
 
-    /// Passes the provider's answer on until it ends or the run is stopped.
+    /// Passes the provider's answer on until it ends or the run is stopped. Returns how it ended,
+    /// with the tokens it took if the provider said (the last report, should it send more).
     async fn relay(
         &self,
         providers: &Providers,
         provider: &str,
         request: &MessagesRequest,
-    ) -> Ending {
+    ) -> (Ending, Option<Usage>) {
         let answer = match providers.answer(provider, request).await {
             Ok(answer) => answer,
-            Err(error) => return Ending::Failed(error),
+            Err(error) => return (Ending::Failed(error), None),
         };
         let mut answer = std::pin::pin!(answer);
+        let mut usage = None;
         loop {
             let event = tokio::select! {
                 event = answer.next() => event,
                 // Dropping the answer closes the connection, which stops the provider.
-                () = self.stopped() => return Ending::Cancelled,
+                () = self.stopped() => return (Ending::Cancelled, usage),
             };
             let Some(event) = event else {
-                return Ending::Failed("the answer ended early".into());
+                return (Ending::Failed("the answer ended early".into()), usage);
             };
             match event {
                 Event::Text { text } => self.send(RunEvent::Text(text)),
@@ -735,9 +772,10 @@ impl Run {
                 Event::ToolUse { id, name, input } => {
                     self.send(RunEvent::ToolUse { id, name, input });
                 }
-                Event::Error { message, .. } => return Ending::Failed(message),
-                Event::Stop { reason } => return Ending::Stopped(reason),
-                Event::Usage(_) | Event::Unknown => {}
+                Event::Usage(reported) => usage = Some(reported),
+                Event::Error { message, .. } => return (Ending::Failed(message), usage),
+                Event::Stop { reason } => return (Ending::Stopped(reason), usage),
+                Event::Unknown => {}
             }
         }
     }

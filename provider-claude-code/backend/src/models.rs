@@ -7,12 +7,13 @@ use brxsys_provider_api::{Effort, MODELS_PATH, Model, ModelList};
 
 use crate::AppState;
 
-/// Every current model takes all five levels; the defaults are the models' own.
-const MODELS: [(&str, &str, Effort); 4] = [
-    ("claude-opus-5-5", "Claude Opus 5.5", Effort::Medium),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5", Effort::High),
-    ("claude-fable-5-1", "Claude Fable 5.1", Effort::High),
-    ("claude-haiku-5-5", "Claude Haiku 5.5", Effort::Medium),
+/// Every current model takes all five levels; the defaults are the models' own. The context
+/// windows are the standard ones, in tokens.
+const MODELS: [(&str, &str, Effort, u64); 4] = [
+    ("claude-opus-5-5", "Claude Opus 5.5", Effort::Medium, 200_000),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", Effort::High, 200_000),
+    ("claude-fable-5-1", "Claude Fable 5.1", Effort::High, 200_000),
+    ("claude-haiku-5-5", "Claude Haiku 5.5", Effort::Medium, 200_000),
 ];
 /// The one marked small.
 const SMALL: &str = "claude-haiku-5-5";
@@ -22,7 +23,7 @@ pub fn find(id: &str) -> Option<(&'static str, &'static [Effort])> {
     MODELS
         .iter()
         .find(|(model, ..)| *model == id)
-        .map(|&(_, name, _)| (name, Effort::ALL.as_slice()))
+        .map(|&(_, name, ..)| (name, Effort::ALL.as_slice()))
 }
 
 pub fn router() -> Router<AppState> {
@@ -33,12 +34,13 @@ async fn list(State(state): State<AppState>) -> Json<ModelList> {
     let models = if state.account.signed_in() {
         MODELS
             .iter()
-            .map(|&(id, name, default_effort)| Model {
+            .map(|&(id, name, default_effort, context_window)| Model {
                 id: id.into(),
                 name: name.into(),
                 efforts: Effort::ALL.to_vec(),
                 default_effort: Some(default_effort),
                 small: id == SMALL,
+                context_window: Some(context_window),
             })
             .collect()
     } else {

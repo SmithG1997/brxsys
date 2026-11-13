@@ -21,7 +21,7 @@ use crate::{
     error::ApiError,
     folders,
     providers::Provider,
-    sessions::{self, ModelChoice},
+    sessions::{self, ContextSize, ModelChoice},
     user::User,
 };
 
@@ -223,9 +223,12 @@ struct Status {
     last_end: Option<String>,
     /// The error's text, for `error`.
     last_error: Option<String>,
+    /// How full its context is, as the page shows it.
+    context: ContextSize,
 }
 
-/// Whether the session is busy, and how its last run ended; 404 once it's gone.
+/// Whether the session is busy, how its last run ended and how full its context is; 404 once it's
+/// gone.
 async fn status(
     caller: Caller,
     State(state): State<AppState>,
@@ -242,12 +245,14 @@ async fn status(
     } else {
         sessions::last_end(&state.db, id).await?
     };
+    let context = sessions::context_size(&state.db, id).await?;
     Ok(Json(Status {
         id,
         running,
         waiting,
         last_end,
         last_error,
+        context,
     }))
 }
 
@@ -320,7 +325,7 @@ mod tests {
         http::Request,
     };
     use brxsys_provider_api::{
-        Event, MessagesRequest, Model, ModelList, Role, StopReason, sse::encode,
+        Event, MessagesRequest, Model, ModelList, Role, StopReason, Usage, sse::encode,
     };
     use futures_util::stream;
     use serde_json::{Value, json};
@@ -333,7 +338,9 @@ mod tests {
 
     /// A system with one provider, `fake`, whose model answers by the user's last text: `end`
     /// finishes its turn, `fail` fails, `tools` calls a tool every time, and `hang` writes and
-    /// never finishes.
+    /// never finishes. `count` and `count tools` say what they took (the prompt grows by 1000
+    /// tokens a message), the latter calling a tool first; `count` with `fake-2`, a model of no
+    /// known window. The others say nothing.
     async fn fake_system() -> String {
         let fake = Router::new()
             .route(
@@ -352,13 +359,24 @@ mod tests {
                 get(|| async {
                     Json(ModelList {
                         name: "Fake".into(),
-                        models: vec![Model {
-                            id: "fake-1".into(),
-                            name: "Fake 1".into(),
-                            efforts: vec![],
-                            default_effort: None,
-                            small: false,
-                        }],
+                        models: vec![
+                            Model {
+                                id: "fake-1".into(),
+                                name: "Fake 1".into(),
+                                efforts: vec![],
+                                default_effort: None,
+                                small: false,
+                                context_window: Some(10_000),
+                            },
+                            Model {
+                                id: "fake-2".into(),
+                                name: "Fake 2".into(),
+                                efforts: vec![],
+                                default_effort: None,
+                                small: false,
+                                context_window: None,
+                            },
+                        ],
                     })
                 }),
             )
@@ -373,7 +391,42 @@ mod tests {
                         .map(|message| message.text())
                         .find(|text| !text.is_empty())
                         .unwrap_or_default();
+                    // What `count` took: a prompt that grows with the conversation, part of it read
+                    // from the cache, and a short reply.
+                    let usage = Event::Usage(Usage {
+                        input: 10,
+                        output: 5,
+                        cache_read: 1000 * request.messages.len() as u64,
+                        cache_write: 100,
+                    });
+                    let answered_tools = request
+                        .messages
+                        .last()
+                        .is_some_and(|message| message.tool_results().next().is_some());
                     let events = match said.rsplit('\n').next().unwrap_or_default() {
+                        "count tools" if !answered_tools => vec![
+                            Event::Text {
+                                text: "let me look".into(),
+                            },
+                            Event::ToolUse {
+                                id: format!("call-{}", request.messages.len()),
+                                name: "no_such_tool".into(),
+                                input: json!({}),
+                            },
+                            usage.clone(),
+                            Event::Stop {
+                                reason: StopReason::ToolUse,
+                            },
+                        ],
+                        "count" | "count tools" => vec![
+                            Event::Text {
+                                text: "counted".into(),
+                            },
+                            usage,
+                            Event::Stop {
+                                reason: StopReason::EndTurn,
+                            },
+                        ],
                         "fail" => vec![Event::Error {
                             message: "the model is overloaded".into(),
                             retryable: true,
@@ -498,6 +551,13 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             panic!("the run of session {id} didn't end");
+        }
+
+        async fn messages(&self, id: i64) -> Vec<Value> {
+            let path = format!("/sessions/{id}/messages");
+            let (code, messages) = self.call("GET", &path, Some(1), None).await;
+            assert_eq!(code, StatusCode::OK, "{messages}");
+            messages.as_array().unwrap().clone()
         }
 
         async fn send(&self, id: i64, text: &str) -> StatusCode {
@@ -691,6 +751,99 @@ mod tests {
         agent.ended(id).await;
     }
 
+    /// Each reply is stored with the tokens its provider said it took, and the session's context
+    /// size follows the last one: kept through a failed reply, cleared by a compaction, without a
+    /// window for a model whose provider doesn't say.
+    #[tokio::test]
+    async fn keeps_token_usage_and_context_size() {
+        let agent = Agent::new().await;
+        let context = |status: &Value| {
+            let context = &status["context"];
+            (context["used"].clone(), context["window"].clone())
+        };
+        let start = json!({ "user": 1, "title": "usage", "text": "end", "model": "Fake 1" });
+        let (_, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        let id = started["id"].as_i64().unwrap();
+        // A reply that says nothing of its usage leaves it unknown.
+        assert_eq!(context(&agent.ended(id).await), (Value::Null, Value::Null));
+
+        // The prompt was 3 messages (end, done, count): 10 + 5 + 3000 + 100.
+        assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+        assert_eq!(context(&agent.ended(id).await), (json!(3115), json!(10_000)));
+        // A failed reply sends no usage: the last known stays.
+        assert_eq!(agent.send(id, "fail").await, StatusCode::ACCEPTED);
+        assert_eq!(context(&agent.ended(id).await), (json!(3115), json!(10_000)));
+
+        // Each round of a run is measured; the last one counts. The failed reply stored nothing, so
+        // its message joins the next: 5 messages, then 7 with the call and its results.
+        assert_eq!(agent.send(id, "count tools").await, StatusCode::ACCEPTED);
+        assert_eq!(context(&agent.ended(id).await), (json!(7115), json!(10_000)));
+        let messages = agent.messages(id).await;
+        let usage: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let read = message["usage"]["cache_read"].as_u64();
+                (message["role"].as_str().unwrap(), read)
+            })
+            .collect();
+        assert_eq!(
+            usage,
+            [
+                ("user", None),
+                ("assistant", None),
+                ("user", None),
+                ("assistant", Some(3000)),
+                ("user", None),
+                ("user", None),
+                ("assistant", Some(5000)),
+                ("user", None),
+                ("assistant", Some(7000)),
+            ]
+        );
+        assert_eq!(
+            messages[3]["usage"],
+            json!({ "input": 10, "output": 5, "cache_read": 3000, "cache_write": 100 })
+        );
+        assert!(messages[0].get("usage").is_none(), "only replies have usage");
+
+        // The page's list has it, and a page following a run gets it as it changes.
+        let (_, sessions) = agent.call("GET", "/sessions", Some(1), None).await;
+        assert_eq!(sessions[0]["context"], json!({ "used": 7115, "window": 10_000 }));
+        let body = json!({ "text": "count", "provider": "fake", "model": "fake-1" });
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/messages"))
+            .header("x-brxsys-user", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = agent.router.clone().oneshot(request).await.unwrap();
+        let events = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        let usage = events
+            .find("event: usage\ndata: {\"used\":9115,\"window\":10000}")
+            .expect(events);
+        assert!(events.rfind("event: message").unwrap() < usage, "after the stored reply");
+
+        // A compaction clears it: the model sees less now.
+        let compact = json!({ "provider": "fake", "model": "fake-1" });
+        let path = format!("/sessions/{id}/compact");
+        let (code, _) = agent.call("POST", &path, Some(1), Some(compact)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(context(&agent.ended(id).await), (Value::Null, Value::Null));
+
+        // A model whose provider doesn't say its window: the count without a limit.
+        let model = json!({ "provider": "fake", "model": "fake-2" });
+        let path = format!("/sessions/{id}");
+        agent.call("PATCH", &path, Some(1), Some(model)).await;
+        assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+        let (used, window) = context(&agent.ended(id).await);
+        assert!(used.as_i64().unwrap() > 0);
+        assert_eq!(window, Value::Null);
+    }
+
     /// A run a restart cut off ended with an error.
     #[tokio::test]
     async fn a_restart_ends_runs_with_an_error() {
@@ -726,6 +879,7 @@ mod tests {
                     efforts: vec![],
                     default_effort: None,
                     small: false,
+                    context_window: None,
                 })
                 .collect(),
         }

@@ -5,10 +5,12 @@ import {
   isToolResults,
   toolResults,
   type ContentBlock,
+  type ContextSize,
   type Message,
   type ToolResultBlock,
 } from '../api'
 import { matchCommands } from './commands'
+import { ContextMeter } from './ContextMeter'
 import { Markdown } from './Markdown'
 import { APPROVALS_LABELS } from './models'
 import { ToolCall, type CallState } from './ToolCall'
@@ -40,6 +42,8 @@ export type ConversationProps = {
   /** The session's settings (the model picker), in a bar above the composer that its settings
    * button opens. */
   settings?: ReactNode
+  /** How full the session's context is, shown in the composer; null for a new session. */
+  context: ContextSize | null
 }
 
 export type Approval = { id: string; reason: string }
@@ -59,6 +63,7 @@ export function Conversation({
   onStop,
   onAnswer,
   settings,
+  context,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
@@ -148,6 +153,7 @@ export function Conversation({
           onStop={onStop}
           settingsOpen={settings ? settingsOpen : undefined}
           onToggleSettings={toggleSettings}
+          context={context}
         />
       </div>
     </section>
@@ -318,6 +324,7 @@ function Composer({
   onStop,
   settingsOpen,
   onToggleSettings,
+  context,
 }: {
   /** Sending waits. */
   busy: boolean
@@ -331,6 +338,7 @@ function Composer({
   /** Whether the settings bar is open; no settings button when undefined. */
   settingsOpen?: boolean
   onToggleSettings: () => void
+  context: ContextSize | null
 }) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
@@ -441,6 +449,7 @@ function Composer({
           }
         }}
       />
+      <ContextMeter context={context} />
       {settingsOpen !== undefined && (
         <IconButton
           variant="ghost"

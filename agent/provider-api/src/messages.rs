@@ -179,6 +179,17 @@ pub struct Usage {
     pub cache_write: u64,
 }
 
+impl Usage {
+    /// How much of the model's context the answer filled: the whole prompt, read from the cache or
+    /// not, and the reply. Saturates rather than overflowing on absurd counts from a provider.
+    pub fn context(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.output)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
@@ -230,6 +241,19 @@ mod tests {
                 cache_write: 0
             })
         );
+        let usage = Usage {
+            input: 1,
+            output: 2,
+            cache_read: 30,
+            cache_write: 400,
+        };
+        assert_eq!(usage.context(), 433);
+        let huge = Usage {
+            input: u64::MAX,
+            output: 10,
+            ..Usage::default()
+        };
+        assert_eq!(huge.context(), u64::MAX);
         let later: Event = serde_json::from_value(json!({"type": "citation", "id": "x"})).unwrap();
         assert_eq!(later, Event::Unknown);
     }

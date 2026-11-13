@@ -9,7 +9,10 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::{Context, Request, Run};
-use crate::{providers::Providers, sessions::Message};
+use crate::{
+    providers::Providers,
+    sessions::{ContextChange, Message},
+};
 
 /// The field that marks a text block as a compaction's summary.
 pub const MARKER: &str = "compaction";
@@ -97,7 +100,9 @@ impl Run {
             "text": format!("{HEADER}\n\n{}", summary.trim()),
             MARKER: true,
         }]);
-        self.store_content(&context.db, request.session, "user", &content)
+        // The model sees the summary instead of what it had: what was measured is out of date.
+        let cleared = ContextChange::Cleared;
+        self.store_content(&context.db, request.session, "user", &content, cleared)
             .await
             .err()
     }
