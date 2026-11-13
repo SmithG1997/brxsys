@@ -1,6 +1,6 @@
-import { Banner, Button, EmptyState, Modal, useToast } from '@brxsys/ui-kit'
-import { Plug, Trash2 } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Banner, Button, EmptyState, Modal, cx, useToast } from '@brxsys/ui-kit'
+import { ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   addToReply,
   api,
@@ -29,6 +29,8 @@ const PROVIDERS_REFRESH_MS = 10_000
 /** How often the sessions are asked again, so runs elsewhere and calls waiting there show up. */
 const SESSIONS_REFRESH_MS = 5_000
 const MAX_TITLE = 60
+/** Under the kit's tablet breakpoint the sessions tree is a drawer (see chat.css). */
+const DRAWER_MEDIA = '(width < 960px)'
 
 export function ChatPage() {
   const toast = useToast()
@@ -51,6 +53,15 @@ export function ChatPage() {
   const [runs, setRuns] = useState<Record<number, Live>>({})
   /** Sessions whose run is being followed, so it's followed once. */
   const following = useRef(new Set<number>())
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  /** Whether the open drawer has a history entry of its own, which the browser's Back removes. */
+  const drawerEntry = useRef(false)
+  /** What to do once the drawer's entry is gone, e.g. open the session picked in it. */
+  const afterDrawer = useRef<(() => void) | null>(null)
+  /** Back was asked for and hasn't happened yet: asking again (a double tap) would leave the page. */
+  const drawerClosing = useRef(false)
+  const drawerButton = useRef<HTMLButtonElement>(null)
+  const drawerId = useId()
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -62,6 +73,65 @@ export function ChatPage() {
     // Replaced, not pushed: the shell's back button shouldn't step through sessions.
     history.replaceState(null, '', id === null ? location.pathname : `#${id}`)
   }, [])
+
+  const openDrawer = () => {
+    if (drawerEntry.current) return
+    // An entry of its own, so the Back button closes the drawer rather than leaving the page.
+    history.pushState(history.state, '', location.href)
+    drawerEntry.current = true
+    setDrawerOpen(true)
+  }
+
+  /** Closes the drawer, then runs `then`. With its history entry, that's once Back has removed it:
+   * changing the URL before would change the entry that's going away. */
+  const closeDrawer = useCallback((then?: () => void) => {
+    if (drawerEntry.current) {
+      afterDrawer.current = then ?? null
+      if (!drawerClosing.current) {
+        drawerClosing.current = true
+        history.back()
+      }
+      return
+    }
+    setDrawerOpen(false)
+    then?.()
+  }, [])
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (!drawerEntry.current) return
+      drawerEntry.current = false
+      drawerClosing.current = false
+      setDrawerOpen(false)
+      // The delete confirmation opened from the drawer's menu goes with it, like the tree's own menus.
+      setDeleting(null)
+      const then = afterDrawer.current
+      afterDrawer.current = null
+      then?.()
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  useEffect(() => {
+    if (!drawerOpen) return
+    document.getElementById(drawerId)?.focus()
+    // Escape closes it, unless it's for a field or a dialog in it (renaming, a menu).
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return
+      closeDrawer(() => drawerButton.current?.focus())
+    }
+    // A frame grown past the breakpoint shows the tree beside the conversation instead.
+    const media = window.matchMedia(DRAWER_MEDIA)
+    const onMedia = () => !media.matches && closeDrawer()
+    document.addEventListener('keydown', onKeyDown)
+    media.addEventListener('change', onMedia)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      media.removeEventListener('change', onMedia)
+    }
+  }, [drawerOpen, drawerId, closeDrawer])
 
   useEffect(() => {
     Promise.all([api.folders(), api.sessions()]).then(
@@ -372,6 +442,9 @@ export function ChatPage() {
     <div className="chat-page">
       {folders && sessions && (
         <SessionTree
+          id={drawerId}
+          className={cx(drawerOpen && 'chat-sidebar--open')}
+          drawerOpen={drawerOpen}
           folders={folders}
           sessions={sessions}
           selected={active}
@@ -379,15 +452,32 @@ export function ChatPage() {
           waiting={waiting}
           collapsed={collapsed}
           onToggle={toggle}
-          onSelect={select}
-          onNewSession={() => select(null)}
+          onSelect={(id) => closeDrawer(() => select(id))}
+          onNewSession={() => closeDrawer(() => select(null))}
           onCreateFolder={createFolder}
           onRename={rename}
           onDelete={remove}
           onMove={move}
         />
       )}
+      {drawerOpen && <div className="chat-drawer-backdrop" aria-hidden onClick={() => closeDrawer()} />}
       <div className="chat-card">
+        {/* On narrow frames only: opens the sessions drawer, named after the session shown. */}
+        <header className="chat-header">
+          <button
+            ref={drawerButton}
+            type="button"
+            className="chat-header-sessions"
+            aria-label={`Sessions: ${activeSession?.title ?? 'New session'}`}
+            aria-expanded={drawerOpen}
+            aria-controls={drawerId}
+            onClick={openDrawer}
+          >
+            <PanelLeft aria-hidden />
+            <span className="chat-header-title">{activeSession?.title ?? 'New session'}</span>
+            <ChevronDown aria-hidden />
+          </button>
+        </header>
         {loadError ? (
           <Banner className="chat-load-error" title="Couldn't load the sessions">
             {loadError}

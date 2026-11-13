@@ -1,8 +1,10 @@
-import { IconButton, cx } from '@brxsys/ui-kit'
+import { Button, IconButton, Modal, cx } from '@brxsys/ui-kit'
 import {
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   Folder as FolderIcon,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   Pencil,
@@ -42,6 +44,10 @@ export type SessionTreeProps = {
   onDelete: (item: Item) => void
   /** Moves an item into a folder, or to the top of the tree (`null`). */
   onMove: (item: Item, folder: number | null) => void
+  /** Whether the tree is open as a drawer (narrow frames). Closing it closes its menus too. */
+  drawerOpen?: boolean
+  id?: string
+  className?: string
 }
 
 /** Pixels per level of nesting. */
@@ -53,7 +59,22 @@ export function SessionTree(props: SessionTreeProps) {
   const [editing, setEditing] = useState<Item | null>(null)
   const [dragging, setDragging] = useState<Item | null>(null)
   const [dropTarget, setDropTarget] = useState<number | 'root' | null>(null)
+  /** The item whose actions are open as a menu (on touch screens, from its "⋯" button). */
+  const [menu, setMenu] = useState<Item | null>(null)
+  /** The item a folder is being picked for, without dragging it. */
+  const [moving, setMoving] = useState<Item | null>(null)
   const now = useNow()
+
+  // The menus are dialogs above the drawer: when the drawer goes (Back, the backdrop), they go
+  // with it, so nothing acts on a tree that isn't shown.
+  const [wasOpen, setWasOpen] = useState(props.drawerOpen)
+  if (wasOpen !== props.drawerOpen) {
+    setWasOpen(props.drawerOpen)
+    if (!props.drawerOpen) {
+      setMenu(null)
+      setMoving(null)
+    }
+  }
 
   const tree = useMemo(() => buildTree(folders, sessions), [folders, sessions])
 
@@ -128,8 +149,11 @@ export function SessionTree(props: SessionTreeProps) {
               meta={tree.count(folder.id) || undefined}
               actions={
                 <RowActions
+                  label={folder.name}
                   onRename={() => setEditing(item)}
+                  onMove={() => setMoving(item)}
                   onDelete={() => props.onDelete(item)}
+                  onMenu={() => setMenu(item)}
                 />
               }
               {...dragProps(item)}
@@ -171,8 +195,11 @@ export function SessionTree(props: SessionTreeProps) {
               meta={formatSessionTime(session.updated_at, now)}
               actions={
                 <RowActions
+                  label={session.title}
                   onRename={() => setEditing(item)}
+                  onMove={() => setMoving(item)}
                   onDelete={() => props.onDelete(item)}
+                  onMenu={() => setMenu(item)}
                 />
               }
               {...dragProps(item)}
@@ -188,8 +215,21 @@ export function SessionTree(props: SessionTreeProps) {
       ? sessions.find((session) => session.id === dragging.id)?.folder_id
       : folders.find((folder) => folder.id === dragging?.id)?.parent_id
 
+  /** The name of a folder or session, for the menus' titles. */
+  const nameOf = (item: Item | null) =>
+    item?.kind === 'folder'
+      ? folders.find((folder) => folder.id === item.id)?.name
+      : sessions.find((session) => session.id === item?.id)?.title
+
+  /** Runs one of the menu's actions once the menu is closed, so the dialog's focus going back to
+   * the "⋯" button doesn't end what the action starts (the rename field takes the focus). */
+  const fromMenu = (action: () => void) => () => {
+    setMenu(null)
+    window.setTimeout(action)
+  }
+
   return (
-    <aside className="chat-sidebar">
+    <aside className={cx('chat-sidebar', props.className)} id={props.id} tabIndex={-1} aria-label="Sessions">
       <div className="chat-sidebar-header">
         <h2>Sessions</h2>
         <IconButton
@@ -238,6 +278,76 @@ export function SessionTree(props: SessionTreeProps) {
       </ul>
 
       <p className="chat-sidebar-hint">Drag sessions onto folders.</p>
+
+      <Modal
+        open={menu !== null}
+        onClose={() => setMenu(null)}
+        className="tree-menu"
+        title={nameOf(menu) ?? ''}
+        actions={<Button onClick={() => setMenu(null)}>Cancel</Button>}
+      >
+        {menu && (
+          <ul className="tree-menu-list">
+            <li>
+              <button type="button" className="tree-menu-option" onClick={fromMenu(() => setEditing(menu))}>
+                <Pencil aria-hidden />
+                Rename
+              </button>
+            </li>
+            <li>
+              <button type="button" className="tree-menu-option" onClick={fromMenu(() => setMoving(menu))}>
+                <FolderInput aria-hidden />
+                Move to…
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                className="tree-menu-option tree-menu-option--danger"
+                onClick={fromMenu(() => props.onDelete(menu))}
+              >
+                <Trash2 aria-hidden />
+                Delete
+              </button>
+            </li>
+          </ul>
+        )}
+      </Modal>
+
+      <Modal
+        open={moving !== null}
+        onClose={() => setMoving(null)}
+        className="tree-move"
+        icon={<FolderInput />}
+        title="Move to…"
+        description={nameOf(moving)}
+        actions={<Button onClick={() => setMoving(null)}>Cancel</Button>}
+      >
+        {moving && (
+          <ul className="tree-menu-list" aria-label="Folders">
+            {[{ id: null, name: 'Top level', depth: 0 }, ...tree.flat()].map((target) => {
+              const allowed = canDrop(moving, target.id)
+              return (
+                <li key={target.id ?? 'root'}>
+                  <button
+                    type="button"
+                    className="tree-menu-option"
+                    style={{ paddingLeft: 10 + target.depth * INDENT }}
+                    disabled={!allowed}
+                    onClick={() => {
+                      setMoving(null)
+                      onMove(moving, target.id)
+                    }}
+                  >
+                    {target.id === null ? <FolderOpen aria-hidden /> : <FolderIcon aria-hidden />}
+                    <span className="tree-menu-label">{target.name}</span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </Modal>
     </aside>
   )
 }
@@ -292,12 +402,32 @@ function Row({
   )
 }
 
-function RowActions({ onRename, onDelete }: { onRename: () => void; onDelete: () => void }) {
+/** The row's actions: buttons shown on hover or keyboard focus, and on touch screens, which have
+ * no hover, a "⋯" button that's always there and opens them as a menu. */
+function RowActions({
+  label,
+  onRename,
+  onMove,
+  onDelete,
+  onMenu,
+}: {
+  label: string
+  onRename: () => void
+  onMove: () => void
+  onDelete: () => void
+  onMenu: () => void
+}) {
   return (
-    <span className="tree-actions" onClick={(event) => event.stopPropagation()}>
-      <IconButton variant="ghost" size="sm" label="Rename" icon={<Pencil />} onClick={onRename} />
-      <IconButton variant="ghost" size="sm" label="Delete" icon={<Trash2 />} onClick={onDelete} />
-    </span>
+    <>
+      <span className="tree-actions" onClick={(event) => event.stopPropagation()}>
+        <IconButton variant="ghost" size="sm" label="Rename" icon={<Pencil />} onClick={onRename} />
+        <IconButton variant="ghost" size="sm" label="Move to…" icon={<FolderInput />} onClick={onMove} />
+        <IconButton variant="ghost" size="sm" label="Delete" icon={<Trash2 />} onClick={onDelete} />
+      </span>
+      <span className="tree-more" onClick={(event) => event.stopPropagation()}>
+        <IconButton variant="ghost" size="sm" label={`Actions for ${label}`} icon={<Ellipsis />} onClick={onMenu} />
+      </span>
+    </>
   )
 }
 
@@ -368,7 +498,20 @@ function buildTree(folders: Folder[], sessions: Session[]) {
     return false
   }
 
-  return { folders: childFolders, sessions: childSessions, count, isWithin }
+  /** Every folder in the tree's order, with its depth, for picking one. */
+  const flat = () => {
+    const list: { id: number; name: string; depth: number }[] = []
+    const visit = (parent: number | null, depth: number) => {
+      for (const folder of childFolders.get(parent) ?? []) {
+        list.push({ id: folder.id, name: folder.name, depth: depth + 1 })
+        visit(folder.id, depth + 1)
+      }
+    }
+    visit(null, 0)
+    return list
+  }
+
+  return { folders: childFolders, sessions: childSessions, count, isWithin, flat }
 }
 
 /** The current time, updated every minute, for relative times. */
