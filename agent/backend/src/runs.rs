@@ -124,6 +124,9 @@ struct Run {
 struct Progress {
     /// The run compacts the session rather than answering.
     compacting: bool,
+    /// The messages the run stored, starting with the user's that started it: a page that opened
+    /// the session before they were stored hasn't loaded them.
+    stored: Vec<Arc<Message>>,
     /// The reply so far.
     reply: Vec<ContentBlock>,
     /// The call that waits for the user's approval, and why it needs it.
@@ -266,6 +269,10 @@ impl Runs {
             // Known from the start, so a page attaching at once sees it.
             progress: Mutex::new(Progress {
                 compacting: matches!(request.kind, Kind::Compact { .. }),
+                stored: match &first {
+                    RunEvent::Message(message) => vec![Arc::clone(message)],
+                    _ => Vec::new(),
+                },
                 ..Progress::default()
             }),
             events,
@@ -288,8 +295,8 @@ impl Runs {
         Some(follow(vec![first], receiver))
     }
 
-    /// The session's run from where it is: the reply so far and the call that waits for approval,
-    /// then the rest. Just `done` when it has none.
+    /// The session's run from where it is: the messages it stored (from the one that started it),
+    /// the reply so far and the call that waits for approval, then the rest. Just `done` when it has none.
     pub fn attach(&self, session: i64) -> impl Stream<Item = Result<SseEvent, Infallible>> + use<> {
         let run = self.active.lock().unwrap().get(&session).cloned();
         let Some(run) = run else {
@@ -302,6 +309,8 @@ impl Runs {
             .then_some(RunEvent::Compacting)
             .into_iter()
             .collect();
+        // Before the reply so far, which comes after the last of them.
+        catch_up.extend(progress.stored.iter().cloned().map(RunEvent::Message));
         catch_up.extend(progress.reply.iter().filter_map(|block| match block {
             ContentBlock::Text { text } => Some(RunEvent::Text(text.clone())),
             ContentBlock::Thinking { thinking } => Some(RunEvent::Thinking(thinking.clone())),
@@ -416,13 +425,16 @@ impl Run {
                 progress.running = None;
                 progress.results.push((id.clone(), content.clone(), *is_error));
             }
-            // Stored results are in the messages now.
-            RunEvent::Message(message) if message.role == "user" => {
-                progress.running = None;
-                progress.results.clear();
+            RunEvent::Message(message) => {
+                // Stored results are in the messages now.
+                if message.role == "user" {
+                    progress.running = None;
+                    progress.results.clear();
+                }
+                progress.stored.push(Arc::clone(message));
             }
             RunEvent::Compacting => progress.compacting = true,
-            RunEvent::Message(_) | RunEvent::Error(_) | RunEvent::Done => {}
+            RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
         let _ = self.events.send(event);

@@ -290,6 +290,32 @@ export function ChatPage() {
     if (active !== null && activeRunning) void follow(active, () => api.follow(active))
   }, [active, activeRunning, follow])
 
+  // A session open here that changed elsewhere loads its messages again, e.g. for a package's message
+  // whose run was over before the list could show it running. A run followed meanwhile appends to
+  // them, so both are kept.
+  const activeUpdated = activeSession?.updated_at
+  const seenUpdate = useRef<{ session: number; at: string } | null>(null)
+  useEffect(() => {
+    if (active === null || activeUpdated === undefined || loadedSession !== active) return
+    const seen = seenUpdate.current
+    seenUpdate.current = { session: active, at: activeUpdated }
+    if (seen?.session !== active || seen.at === activeUpdated) return
+    let cancelled = false
+    api.messages(active).then(
+      (fetched) =>
+        !cancelled &&
+        setLoaded((current) =>
+          current?.session === active && current.messages
+            ? { ...current, messages: mergeMessages(current.messages, fetched) }
+            : current,
+        ),
+      () => {},
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [active, activeUpdated, loadedSession])
+
   /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
   const submit = (text: string): boolean => {
     const parsed = parseCommand(text)
@@ -545,6 +571,12 @@ export function ChatPage() {
 }
 
 type Loaded = { session: number; messages: Message[] | null; error: string | null }
+
+/** The messages of both lists, once each, in the order they were stored. */
+function mergeMessages(shown: Message[], fetched: Message[]): Message[] {
+  const known = new Set(fetched.map((message) => message.id))
+  return [...fetched, ...shown.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id)
+}
 
 /** A run followed on this page. */
 type Live = {

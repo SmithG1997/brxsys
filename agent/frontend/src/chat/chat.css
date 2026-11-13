@@ -416,7 +416,11 @@ body,
 }
 
 .chat-watchdog-label {
+  /* Package names can be long, with nothing to break at (snake_case). */
+  max-width: calc(100% - 12px);
   margin: 0 6px;
+  overflow-wrap: anywhere;
+  text-align: right;
   color: var(--bx-text-3);
   font-size: 12px;
 }

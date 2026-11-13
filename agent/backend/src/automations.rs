@@ -651,6 +651,46 @@ mod tests {
         assert_eq!(messages[0]["content"][0]["watchdog"], "");
     }
 
+    /// A page that opens the session while a package's message runs sees that message first.
+    #[tokio::test]
+    async fn a_page_following_a_run_gets_the_message_that_started_it() {
+        let agent = Agent::new().await;
+        let start = json!({ "user": 1, "title": "step", "text": "end", "model": "Fake 1" });
+        let (_, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        let id = started["id"].as_i64().unwrap();
+        agent.ended(id).await;
+        assert_eq!(agent.send(id, "hang").await, StatusCode::ACCEPTED);
+
+        let request = Request::builder()
+            .uri(format!("/api/sessions/{id}/events"))
+            .header("x-brxsys-user", "1")
+            .body(Body::empty())
+            .unwrap();
+        let response = agent.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = response.into_body().into_data_stream();
+        let mut seen = String::new();
+        // The run hangs after its text, so read until that has come.
+        while !seen.contains("thinking it over") {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("the events go on")
+                .expect("the stream doesn't end")
+                .unwrap();
+            seen.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let message = seen
+            .find("\"watchdog\":\"dev_kanban\"")
+            .expect("the message that started the run");
+        assert!(message < seen.find("thinking it over").unwrap(), "{seen}");
+
+        let path = format!("/automations/sessions/{id}/stop?user=1");
+        agent.call("POST", &path, None, None).await;
+        agent.ended(id).await;
+    }
+
     /// A run a restart cut off ended with an error.
     #[tokio::test]
     async fn a_restart_ends_runs_with_an_error() {
