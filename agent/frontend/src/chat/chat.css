@@ -1053,6 +1053,13 @@ body,
   border-top: 1px solid var(--bx-line);
 }
 
+.chat-compaction-kept {
+  margin: 0;
+  color: var(--bx-text-3);
+  font-size: 12px;
+  text-align: center;
+}
+
 .chat-compaction-summary {
   align-self: center;
   max-width: 85%;
