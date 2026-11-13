@@ -562,7 +562,7 @@ impl Run {
             }
             let due = compact::due(used, window).filter(|_| failures < MAX_AUTO_FAILURES);
             if let Some(percent) = due {
-                match self.compact_by_itself(context, &request, percent).await {
+                match self.compact_by_itself(context, &request, percent, window).await {
                     AutoCompaction::Compacted(stored) => {
                         messages = match provider_messages(&stored) {
                             Ok(messages) => messages,
@@ -695,6 +695,7 @@ impl Run {
         context: &Context,
         request: &Request,
         percent: u64,
+        window: Option<u64>,
     ) -> AutoCompaction {
         let messages = match sessions::load_messages(&context.db, request.session).await {
             Ok(messages) => messages,
@@ -703,8 +704,9 @@ impl Run {
                 return AutoCompaction::NotDone;
             }
         };
-        // The messages the run answers are kept as they are, not summarised.
-        let (summarised, kept) = compact::keep(&messages);
+        // Some messages are kept word for word after the summary; those the run answers aren't
+        // summarised.
+        let (summarised, kept) = compact::keep(&messages, window);
         let summarised = &messages[..summarised];
         // Nothing said since the last summary: another one wouldn't make it smaller.
         if !has_news(summarised) {

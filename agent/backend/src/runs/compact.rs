@@ -7,8 +7,8 @@
 //! A run that answers compacts the session by itself, too, when its context is nearly full (see
 //! [`due`]): before each request to the model, between rounds of tool calls as well. Its summary is
 //! marked with how full the context was ([`AUTO`]), and the run goes on from it. It keeps some
-//! messages word for word after the summary ([`keep`]): the session's first one, and those the run
-//! answers.
+//! messages word for word after the summary ([`keep`]): the session's first one, the one the run
+//! is working on, and those it hasn't answered yet.
 
 use brxsys_provider_api::{ContentBlock, Event, Message as ProviderMessage, MessagesRequest, Role};
 use futures_util::StreamExt;
@@ -29,12 +29,24 @@ const AUTO_PERCENT: u64 = 80;
 /// The window assumed for a model whose provider doesn't say: smaller than the current models',
 /// so it compacts too early rather than too late.
 const DEFAULT_WINDOW: u64 = 128_000;
-/// The field that marks a text block a compaction by itself kept word for word after its summary.
+/// The field that marks a text block a compaction by itself kept word for word after its summary,
+/// with which kind of message it is: [`FIRST`], [`REQUEST`] or [`NEW`].
 const KEPT: &str = "kept";
-/// How much of a kept message's text stays, in characters: its start and its end.
-const MAX_KEPT: usize = 20_000;
+/// The session's first message.
+const FIRST: &str = "first";
+/// A message the run was working on when it compacted: summarised, and kept too.
+const REQUEST: &str = "request";
+/// A message newer than the summarised conversation, which the run answers.
+const NEW: &str = "new";
+/// How much of the model's window the kept messages may take together, in percent: what's left
+/// is for the summary and the work that goes on, well below [`AUTO_PERCENT`].
+const KEPT_PERCENT: u64 = 40;
+/// Characters per token, to turn the window into characters: about right for English and code.
+const CHARS_PER_TOKEN: u64 = 4;
 /// Start the kept messages' blocks, so the model knows what they are.
 const FIRST_LABEL: &str = "[The conversation's first message, as it was:]";
+const REQUEST_LABEL: &str = "[The message you were working on when the conversation was \
+compacted, as it was:]";
 const NEW_LABEL: &str = "[A message that came after the summarised conversation, as it was:]";
 /// How much of a tool call's input, and of its result, the summary is written from, in characters.
 const MAX_INPUT: usize = 2_000;
@@ -60,8 +72,8 @@ stopped:]";
 const AUTO_TASK: &str = "The conversation is cut off in the middle of the agent's work, which goes \
 on from your summary at once. End the summary with what the agent was doing and what it does \
 next, including the user's last request if it isn't done yet. The conversation's first message, \
-and any message newer than this conversation, follow your summary word for word: don't repeat \
-them.";
+the message the agent is working on, and any message newer than this conversation follow your \
+summary word for word: don't repeat them.";
 
 /// Why a run compacts the session.
 #[derive(Clone, Copy)]
@@ -82,13 +94,19 @@ pub(super) fn due(used: Option<u64>, window: Option<u64>) -> Option<u64> {
 }
 
 /// What a compaction by itself summarises, and what it keeps word for word after the summary: how
-/// many of `messages` (the session's) it summarises, and the kept text blocks.
+/// many of `messages` (the session's) it summarises, and the kept text blocks. `window` is the
+/// model's, if known: the kept text takes at most [`KEPT_PERCENT`] of it.
 ///
-/// It keeps the session's first message, which may say what the whole session is for (an
-/// automation step's brief, with the token it reports with, which a summary leaves out), and the
-/// messages the run answers: those after its last reply that someone wrote (a user's, or a
-/// package's in their name), not tool results. These aren't summarised. Only their text stays.
-pub(super) fn keep(messages: &[Message]) -> (usize, Vec<Value>) {
+/// It keeps
+/// - the session's first message, which may say what the whole session is for (an automation
+///   step's brief, with the token it reports with, which a summary leaves out);
+/// - the messages the run is working on: those someone wrote (a user, or a package in their name;
+///   not tool results) since the last finished reply, which a compaction between rounds of tool
+///   calls summarises too, and those an earlier compaction of the same run kept;
+/// - the messages the run answers: those after its last reply. These aren't summarised.
+///
+/// Only their text stays.
+pub(super) fn keep(messages: &[Message], window: Option<u64>) -> (usize, Vec<Value>) {
     let new = messages
         .iter()
         .rev()
@@ -97,21 +115,90 @@ pub(super) fn keep(messages: &[Message]) -> (usize, Vec<Value>) {
         })
         .count();
     let split = messages.len() - new;
-    let mut kept = Vec::new();
+    // The run (or the one a stop cut off) started after the last reply that called no tools.
+    let run = messages[..split]
+        .iter()
+        .rposition(|message| message.role == "assistant" && !calls_tools(message))
+        .map_or(0, |reply| reply + 1);
+    let mut kept: Vec<(&str, &str, String)> = Vec::new();
     // The first message is among the new ones only when nothing is summarised.
     if split > 0
         && let Some(first) = messages
             .first()
             .filter(|first| first.role == "user" && !is_compaction(first))
+        && let Some(text) = text_of(first)
     {
-        kept.extend(kept_block(FIRST_LABEL, first));
+        kept.push((FIRST, FIRST_LABEL, text));
+    }
+    // An earlier compaction in this run kept what it was working on: go on from the last one.
+    let from = messages[run..split]
+        .iter()
+        .rposition(is_compaction)
+        .map_or(run, |last| run + last);
+    for (index, message) in messages.iter().enumerate().take(split).skip(from) {
+        if is_compaction(message) {
+            // What it kept, but the first message: the run is working on it still.
+            let carried = message
+                .content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get(KEPT).is_some_and(|kind| kind != FIRST))
+                .filter_map(|block| block["text"].as_str())
+                .map(|text| text.split_once("\n\n").map_or(text, |(_, text)| text));
+            kept.extend(carried.map(|text| (REQUEST, REQUEST_LABEL, text.to_owned())));
+        } else if index > 0
+            && message.role == "user"
+            && is_written(message)
+            && let Some(text) = text_of(message)
+        {
+            kept.push((REQUEST, REQUEST_LABEL, text));
+        }
     }
     kept.extend(
         messages[split..]
             .iter()
-            .filter_map(|message| kept_block(NEW_LABEL, message)),
+            .filter_map(text_of)
+            .map(|text| (NEW, NEW_LABEL, text)),
     );
+    let budget = window.unwrap_or(DEFAULT_WINDOW) * KEPT_PERCENT / 100 * CHARS_PER_TOKEN;
+    let lengths: Vec<_> = kept
+        .iter()
+        .map(|(_, _, text)| text.chars().count())
+        .collect();
+    let shares = shares(&lengths, usize::try_from(budget).unwrap_or(usize::MAX));
+    let kept = kept
+        .into_iter()
+        .zip(shares)
+        .map(|((kind, label, text), share)| {
+            let text = clip_middle(&text, share);
+            json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: kind })
+        })
+        .collect();
     (split, kept)
+}
+
+/// How many characters each of texts this long keeps of `budget` together: all of it when they
+/// fit, else the short ones whole and the long ones an equal share of what's left.
+fn shares(lengths: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&index| lengths[index]);
+    let mut shares = vec![0; lengths.len()];
+    let mut left = budget;
+    for (done, &index) in order.iter().enumerate() {
+        let share = lengths[index].min(left / (lengths.len() - done));
+        shares[index] = share;
+        left -= share;
+    }
+    shares
+}
+
+/// Whether it's a reply that calls tools, which the run goes on from.
+fn calls_tools(message: &Message) -> bool {
+    message
+        .content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
 }
 
 /// Whether someone wrote it: text, and no tool results.
@@ -125,8 +212,8 @@ fn is_written(message: &Message) -> bool {
         && !blocks.iter().any(|block| block["type"] == "tool_result")
 }
 
-/// The message's text as a kept block, after the label; nothing if it has no text.
-fn kept_block(label: &str, message: &Message) -> Option<Value> {
+/// The message's text, if it has any.
+fn text_of(message: &Message) -> Option<String> {
     let text: Vec<_> = message
         .content
         .as_array()
@@ -136,11 +223,7 @@ fn kept_block(label: &str, message: &Message) -> Option<Value> {
         .filter_map(|block| block["text"].as_str())
         .filter(|text| !text.trim().is_empty())
         .collect();
-    if text.is_empty() {
-        return None;
-    }
-    let text = clip_middle(&text.join("\n\n"), MAX_KEPT);
-    Some(json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: true }))
+    (!text.is_empty()).then(|| text.join("\n\n"))
 }
 
 /// The conversation from the last compaction's summary on: what the model gets.
@@ -423,15 +506,12 @@ mod tests {
             "user",
             json!([{ "type": "tool_result", "tool_use_id": "t", "content": [] }]),
         );
-        let first_kept = json!({
-            "type": "text",
-            "text": format!("{FIRST_LABEL}\n\nStep token: `abc`"),
-            KEPT: true,
-        });
+        let kept = |kind: &str, label: &str, text: &str| json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: kind });
+        let first_kept = kept(FIRST, FIRST_LABEL, "Step token: `abc`");
 
-        // In the middle of a run: everything is summarised, the brief kept.
+        // In the middle of the run the brief started: everything is summarised, the brief kept once.
         let messages = [brief.clone(), call.clone(), results.clone()];
-        assert_eq!(keep(&messages), (3, vec![first_kept.clone()]));
+        assert_eq!(keep(&messages, None), (3, vec![first_kept.clone()]));
 
         // Before a run: the new messages aren't summarised, but kept, after the brief.
         let watchdog = message(
@@ -446,21 +526,97 @@ mod tests {
             text("user", "third"),
             watchdog,
         ];
-        let (split, kept) = keep(&messages);
+        let (split, got) = keep(&messages, None);
         assert_eq!(split, 4);
         assert_eq!(
-            kept,
+            got,
             [
-                first_kept,
-                json!({ "type": "text", "text": format!("{NEW_LABEL}\n\nthird"), KEPT: true }),
-                json!({ "type": "text", "text": format!("{NEW_LABEL}\n\ngo on"), KEPT: true }),
+                first_kept.clone(),
+                kept(NEW, NEW_LABEL, "third"),
+                kept(NEW, NEW_LABEL, "go on"),
             ]
         );
 
         // Only new messages: nothing to summarise, and the first one is kept once.
-        assert_eq!(keep(std::slice::from_ref(&brief)).0, 0);
-        assert_eq!(keep(&[brief]).1.len(), 1);
+        assert_eq!(keep(std::slice::from_ref(&brief), None).0, 0);
+        assert_eq!(keep(std::slice::from_ref(&brief), None).1.len(), 1);
         // Nothing new after a summary.
-        assert_eq!(keep(&[summary()]), (1, vec![]));
+        assert_eq!(keep(&[summary()], None), (1, vec![]));
+    }
+
+    #[test]
+    fn keeps_the_request_a_run_works_on() {
+        let text = |role, text: &str| message(role, json!([{ "type": "text", "text": text }]));
+        let call = message(
+            "assistant",
+            json!([{ "type": "text", "text": "looking" }, { "type": "tool_use", "id": "t", "name": "x", "input": {} }]),
+        );
+        let results = message(
+            "user",
+            json!([{ "type": "tool_result", "tool_use_id": "t", "content": [] }]),
+        );
+        let kept = |kind: &str, label: &str, text: &str| json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: kind });
+        let first = kept(FIRST, FIRST_LABEL, "hi");
+        let request = kept(REQUEST, REQUEST_LABEL, "list it, detail-ZZZ");
+
+        // Between rounds of tool calls: the run's request is summarised, and kept too.
+        let mut messages = vec![
+            text("user", "hi"),
+            text("assistant", "hello"),
+            text("user", "list it, detail-ZZZ"),
+            call.clone(),
+            results.clone(),
+            call.clone(),
+            results.clone(),
+        ];
+        let (split, got) = keep(&messages, None);
+        assert_eq!(split, messages.len());
+        assert_eq!(got, [first.clone(), request.clone()]);
+
+        // Compacted again later in the same run: the request is kept once, from the last summary.
+        let mut stored = summary();
+        stored.content = Value::Array([stored.content.as_array().unwrap().clone(), got].concat());
+        messages.push(stored.clone());
+        messages.extend([call.clone(), results.clone()]);
+        let got = keep(&messages, None).1;
+        assert_eq!(got, [first.clone(), request.clone()]);
+        messages.push(stored);
+        messages.extend([call.clone(), results.clone()]);
+        assert_eq!(keep(&messages, None).1, [first.clone(), request.clone()]);
+
+        // Once the run answered, the next run doesn't keep it any more.
+        messages.extend([text("assistant", "done"), text("user", "next")]);
+        assert_eq!(
+            keep(&messages, None).1,
+            [first, kept(NEW, NEW_LABEL, "next")]
+        );
+    }
+
+    #[test]
+    fn keeps_long_messages_within_a_share_of_the_window() {
+        let text = |role, text: String| message(role, json!([{ "type": "text", "text": text }]));
+        let paste = "line of a log\n".repeat(2500); // 35,000 characters
+        let messages = [
+            text("user", "hi".into()),
+            text("assistant", "hello".into()),
+            text("user", paste.clone()),
+        ];
+        // The default window keeps 204,800 characters: the paste whole.
+        let got = keep(&messages, None).1;
+        assert_eq!(got[1]["text"], format!("{NEW_LABEL}\n\n{paste}"));
+        // A small window: the short message whole, the long one cut to what's left.
+        let got = keep(&messages, Some(5_000)).1;
+        assert_eq!(got[0]["text"], format!("{FIRST_LABEL}\n\nhi"));
+        let cut = got[1]["text"].as_str().unwrap();
+        assert!(cut.contains("characters left out"), "{cut}");
+        assert!(
+            cut.chars().count() < 8_000 + NEW_LABEL.len() + 60,
+            "{}",
+            cut.len()
+        );
+
+        assert_eq!(shares(&[10, 100, 1000], 2000), [10, 100, 1000]);
+        assert_eq!(shares(&[10, 1000, 1000], 610), [10, 300, 300]);
+        assert_eq!(shares(&[], 10), Vec::<usize>::new());
     }
 }

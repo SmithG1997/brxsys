@@ -70,8 +70,9 @@ export type TextBlock = {
   /** Set on a summary the run wrote by itself, as the context was nearly full: how full, in percent. */
   auto?: number
   /** Set on a message's text that a compaction by itself kept word for word after its summary,
-   * in the summary's message: the page shows it where it was said. */
-  kept?: boolean
+   * in the summary's message, with which one it is: the session's first message, one the run was
+   * working on, or one newer than the summary. The page shows it where it was said. */
+  kept?: 'first' | 'request' | 'new'
   /** Set on a message a package (e.g. the kanban's watchdog) sent in the user's name, with the
    * package's name; empty when the call didn't name one. The model sees it as the user's. */
   watchdog?: string

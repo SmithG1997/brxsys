@@ -938,7 +938,7 @@ mod tests {
 
         // The brief is kept word for word after the summary: the model goes on with it.
         let kept = &messages[11]["content"][1];
-        assert_eq!(kept["kept"], true);
+        assert_eq!(kept["kept"], "first");
         assert_eq!(kept["text"], "[The conversation's first message, as it was:]\n\ndig");
         assert!(messages[11]["content"].get(2).is_none(), "nothing else kept");
 
@@ -989,6 +989,8 @@ mod tests {
             last[2]["text"],
             "[A message that came after the summarised conversation, as it was:]\n\nplease\ncount"
         );
+        assert_eq!(last[2]["kept"], "new");
+        assert!(last.get(3).is_none(), "the finished run's request isn't kept");
         assert_eq!(messages[messages.len() - 1]["content"][0]["text"], "counted");
         let summaries: Vec<_> = messages
             .iter()

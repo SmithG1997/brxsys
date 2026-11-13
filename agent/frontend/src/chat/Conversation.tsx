@@ -199,7 +199,14 @@ function Blocks({
         // Already shown where it was said.
         if (block.type === 'text' && block.kept) return null
         if (block.type === 'text' && block.compaction) {
-          return <Compaction key={index} text={block.text} auto={block.auto} />
+          return (
+            <Compaction
+              key={index}
+              text={block.text}
+              auto={block.auto}
+              kept={shown.filter(isKeptAnswered).length}
+            />
+          )
         }
         if (block.type === 'text' && block.watchdog !== undefined) {
           return <Watchdog key={index} from={block.watchdog} text={block.text} />
@@ -248,9 +255,16 @@ function Blocks({
   )
 }
 
+/** Whether it's the text of a message a compaction by itself kept for the run that answers it:
+ * shown above the divider, where it was said, though the model still has it word for word. */
+function isKeptAnswered(block: ContentBlock): boolean {
+  return block.type === 'text' && (block.kept === 'request' || block.kept === 'new')
+}
+
 /** Where the session was compacted: the model sees the conversation from here on, starting with
- * the summary, which unfolds. One the run wrote by itself says so, and how full the context was. */
-function Compaction({ text, auto }: { text: string; auto?: number }) {
+ * the summary, which unfolds. One the run wrote by itself says so, how full the context was, and
+ * whether it kept the messages it was answering. */
+function Compaction({ text, auto, kept }: { text: string; auto?: number; kept: number }) {
   // The bracketed line before the summary tells the model what it is; the divider says it here.
   const summary = text.replace(/^\[[^\]]*\]\s*/, '')
   return (
@@ -261,6 +275,13 @@ function Compaction({ text, auto }: { text: string; auto?: number }) {
           ? 'Conversation compacted'
           : `Compacted automatically (context ${Math.min(auto, 100)}% full)`}
       </p>
+      {kept > 0 && (
+        <p className="chat-compaction-kept">
+          {kept === 1
+            ? 'The message it was answering was kept word for word.'
+            : `The ${kept} messages it was answering were kept word for word.`}
+        </p>
+      )}
       <details className="chat-thinking chat-compaction-summary">
         <summary>Summary</summary>
         <div className="chat-compaction-text">
