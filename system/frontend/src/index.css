@@ -198,8 +198,33 @@ html:has(.shell--full) body {
   flex: none;
   align-items: center;
   gap: 32px;
-  padding-top: 16px;
+  padding-top: max(16px, env(safe-area-inset-top));
   padding-bottom: 16px;
+}
+
+/* Pages that don't fit scroll sideways inside the nav, so the bar never gets wider than the page.
+   The padding (taken back by the margin) leaves room for the active item's shadow. */
+.topbar-nav {
+  min-width: 0;
+  margin: -10px;
+  padding: 10px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.topbar-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.topbar-nav .bx-nav-item {
+  flex: none;
+  white-space: nowrap;
+}
+
+.topbar .bx-brand,
+.topbar-end {
+  flex: none;
 }
 
 .topbar-end {
@@ -207,6 +232,137 @@ html:has(.shell--full) body {
   align-items: center;
   gap: 8px;
   margin-left: auto;
+}
+
+@media (width < 960px) {
+  .topbar {
+    gap: 16px;
+  }
+}
+
+/* Phones: a short bar with the current page's title and the menu button; the rest is in the menu. */
+.topbar--compact {
+  gap: 10px;
+  height: calc(52px + env(safe-area-inset-top));
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: 0;
+}
+
+.topbar-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--bx-text);
+  font-size: var(--bx-text-h3);
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The menu: a drawer from the right, over a backdrop. */
+.system-menu {
+  width: min(320px, calc(100vw - 48px));
+  max-width: none;
+  height: 100vh;
+  height: 100dvh;
+  max-height: none;
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: var(--bx-radius-card) 0 0 var(--bx-radius-card);
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow-overlay);
+}
+
+.system-menu[open] {
+  display: flex;
+  flex-direction: column;
+  animation: system-menu-in 180ms ease-out;
+}
+
+.system-menu::backdrop {
+  background: var(--bx-backdrop);
+}
+
+/* No page scroll behind the open menu. */
+html:has(.system-menu[open]) {
+  overflow: hidden;
+}
+
+@keyframes system-menu-in {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .system-menu[open] {
+    animation: none;
+  }
+}
+
+/* The padding lives on an inner element so a click on the dialog element itself means the backdrop. */
+.system-menu-inner {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.system-menu-user {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding-left: 6px;
+}
+
+.system-menu-username {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-menu-list {
+  flex: none;
+}
+
+/* Touch-sized rows; the active page stands out on the drawer's surface. */
+.system-menu-list .bx-nav-item {
+  height: 44px;
+  border-radius: var(--bx-radius-control);
+}
+
+.system-menu-list .bx-nav-item[aria-current]:not([aria-current='false']) {
+  background: var(--bx-accent-soft);
+  color: var(--bx-accent-text);
+  box-shadow: none;
+}
+
+.system-menu-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.system-menu-divider {
+  flex: none;
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--bx-line);
 }
 
 .page {
