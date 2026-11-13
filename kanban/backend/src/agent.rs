@@ -34,6 +34,16 @@ pub struct Started {
 pub struct Status {
     /// A reply is on the way.
     pub running: bool,
+    /// Its run waits for the user to approve a call.
+    #[serde(default)]
+    pub waiting: bool,
+    /// How its last run ended: `round_limit`, `error`, `end_turn` or `stopped`; none while it
+    /// runs or never ran, and from an agent too old to say.
+    #[serde(default)]
+    pub last_end: Option<String>,
+    /// The error's text, for `error`.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl Agent {
@@ -163,6 +173,21 @@ impl Agent {
                 .map_err(|err| err.to_string()),
             None => Ok(None),
         }
+    }
+
+    /// Sends the session a message as the user, which starts a reply. Fails while a reply is on
+    /// the way, and for a session that's gone.
+    pub async fn message(&self, user: i64, session: i64, text: &str) -> Result<(), String> {
+        let request = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/sessions/{session}/messages"),
+            )?
+            .json(&json!({ "user": user, "text": text }));
+        self.send(request)
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| format!("session {session} is gone"))
     }
 
     /// Stops the session's reply, keeping the session.

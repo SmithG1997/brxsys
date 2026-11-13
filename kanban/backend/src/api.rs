@@ -790,7 +790,7 @@ mod tests {
         assert_eq!(
             nodes[1]["config"],
             json!({ "prompt": "Do Implement", "color": "accent", "icon": "bot", "model": "",
-                    "approvals": "relaxed", "max_rounds": 3 })
+                    "approvals": "relaxed", "max_rounds": 3, "max_nudges": 3 })
         );
         assert_eq!(nodes[5]["config"], json!({ "mode": "all" }));
         assert_eq!(nodes[6]["config"], json!({ "mode": "any" }));
@@ -868,6 +868,8 @@ mod tests {
             json!({ "nodes": [start, { "key": "a", "kind": "robot" }] }),
             json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "approvals": "never" } }] }),
             json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "max_rounds": 0 } }] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "max_nudges": -1 } }] }),
+            json!({ "nodes": [start, { "key": "a", "kind": "agent", "name": "A", "config": { "max_nudges": 11 } }] }),
             json!({ "nodes": [start, { "key": "p", "kind": "parallel" }] }),
             json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": doing }] }),
             json!({ "nodes": [start, { "key": "m", "kind": "move", "target_column_id": others[0] }] }),

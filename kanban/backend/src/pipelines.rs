@@ -42,6 +42,8 @@ const MAX_PROMPT: usize = 20_000;
 const MAX_COORD: f64 = 10_000.0;
 /// How many times one agent step may run in one run, e.g. round a feedback loop.
 const MAX_ROUNDS: i64 = 20;
+/// The most times the watchdog may nudge a step (see `automations.rs`).
+const MAX_NUDGES: i64 = 10;
 
 const KINDS: &[&str] = &["start", "agent", "join", "move", "fail"];
 
@@ -274,6 +276,7 @@ fn config(kind: &str, what: &str, raw: &Value) -> Result<Value, ApiError> {
                 "model": short("model", &string("model", ""), 100)?,
                 "approvals": approvals,
                 "max_rounds": number("max_rounds", 3, 1..=MAX_ROUNDS, "rounds")?,
+                "max_nudges": number("max_nudges", 3, 0..=MAX_NUDGES, "nudges")?,
             })
         }
         "join" => {

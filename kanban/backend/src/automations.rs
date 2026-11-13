@@ -11,8 +11,12 @@
 //! - A step waits in the queue while the limits (see `settings.rs`) don't let it start.
 //! - A step that runs more rounds in one run than its node allows isn't started: the run fails
 //!   there, a hard cutoff the agent never hears of.
-//! - An agent that stops without reporting (e.g. to ask the user something) leaves its step
-//!   waiting; it goes on once the agent reports, whenever that is.
+//! - An agent that stops without reporting leaves its step waiting; it goes on once the agent
+//!   reports, whenever that is. The watchdog nudges it, by why its last run ended: after the
+//!   round limit it tells it to go on at once, after an error once a backoff has passed (30 s,
+//!   2 min, then 10 min), and after it ended its turn it asks it to finish and report. One that
+//!   waits for an approval, or that someone stopped, is left alone. Every message counts toward
+//!   the node's `max_nudges` (0 turns the watchdog off); a stop past it fails the run.
 //! - A failure output that leads nowhere flags the task; a success output that leads nowhere just
 //!   ends that branch. A run whose branches have all ended succeeds.
 //! - A move node ends the run and moves the task, which starts the next column's pipeline; a fail
@@ -62,7 +66,7 @@ use tokio::sync::{Mutex, broadcast::error::RecvError};
 
 use crate::{
     AppState,
-    agent::Agent,
+    agent::{Agent, Status},
     boards,
     error::ApiError,
     events::{Change, Event, NewEvent},
@@ -77,6 +81,17 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 const MAX_TITLE: usize = 200;
 /// What the agent's summary is cut to.
 pub const MAX_SUMMARY: usize = 5_000;
+/// How many times the watchdog nudges a step, unless its node says.
+const DEFAULT_NUDGES: i64 = 3;
+/// How long the watchdog waits after a session's error before it tells it to go on, by how many
+/// times it did already; the last one again after that.
+const ERROR_BACKOFF: [f64; 3] = [30.0, 120.0, 600.0];
+/// The watchdog's message after the round limit or an error.
+const GO_ON: &str = "go on";
+/// The watchdog's message to a session that ended its turn without reporting.
+const NUDGE: &str = "You stopped without reporting how the step went. Finish the step and \
+                     report success or failure as the automation-step skill says. If you need a \
+                     decision from a person, report failure and say what's needed.";
 
 /// The statuses of steps that hold an agent or are about to, as SQL; a macro, so queries stay
 /// `&'static str`.
@@ -113,6 +128,17 @@ struct Step {
     name: String,
     status: String,
     session_id: Option<i64>,
+}
+
+/// A step that runs or waits, with what the watchdog keeps on it.
+#[derive(FromRow)]
+struct Watched {
+    #[sqlx(flatten)]
+    step: Step,
+    nudges: i64,
+    error_nudges: i64,
+    /// Seconds since its session was seen to stop without reporting, if it was.
+    stopped_for: Option<f64>,
 }
 
 /// A queued step, with its task's place on the board.
@@ -198,6 +224,8 @@ pub struct StepView {
     session_id: Option<i64>,
     session_removed: bool,
     summary: String,
+    /// How many times the watchdog nudged it.
+    nudges: i64,
     created_at: String,
     started_at: Option<String>,
     ended_at: Option<String>,
@@ -1047,7 +1075,7 @@ impl Automations {
     }
 
     /// Asks the agent about the sessions of steps that run or wait: one that stopped without
-    /// reporting waits (it's likely asking the user), one that's going again runs, and one
+    /// reporting waits, and the watchdog may nudge it; one that's going again runs, and one
     /// that's gone stops its step.
     async fn check_agents(&self, state: &AppState) {
         let _lock = self.lock.lock().await;
@@ -1058,14 +1086,21 @@ impl Automations {
     }
 
     async fn check(&self, state: &AppState) -> Result<(), ApiError> {
-        let steps: Vec<Step> = sqlx::query_as(
-            "SELECT id, run_id, node_id, name, status, session_id FROM run_steps
+        let steps: Vec<Watched> = sqlx::query_as(
+            "SELECT id, run_id, node_id, name, status, session_id, nudges, error_nudges,
+                 (julianday('now') - julianday(stopped_at)) * 86400.0 AS stopped_for
+             FROM run_steps
              WHERE status IN ('running', 'waiting') AND session_id IS NOT NULL",
         )
         .fetch_all(&state.db)
         .await?;
-        for step in steps {
+        for watched in steps {
+            let step = &watched.step;
             let run = load_run(&state.db, step.run_id).await?;
+            // An earlier step's watchdog may have ended the run.
+            if run.status != "running" {
+                continue;
+            }
             let Some(session) = step.session_id else {
                 continue;
             };
@@ -1076,36 +1111,156 @@ impl Automations {
                     continue;
                 }
             };
-            let (now, said) = match status {
-                None => {
-                    let reason = format!("the session of “{}” was deleted", step.name);
-                    self.end(state, run.id, "stopped", &reason, None).await?;
-                    continue;
-                }
-                Some(status) if status.running && step.status == "waiting" => {
+            let Some(status) = status else {
+                let reason = format!("the session of “{}” was deleted", step.name);
+                self.end(state, run.id, "stopped", &reason, None).await?;
+                continue;
+            };
+            let (now, said) = match step.status.as_str() {
+                "waiting" if status.running => {
                     ("running", format!("“{}” is working again", step.name))
                 }
-                Some(status) if !status.running && step.status == "running" => (
+                "running" if !status.running => (
                     "waiting",
                     format!(
                         "“{}” stopped without reporting; it may wait for an answer",
                         step.name
                     ),
                 ),
-                Some(_) => continue,
+                "waiting" => {
+                    // Seen stopping before the watchdog kept the time: it counts from now.
+                    let stopped_for = match watched.stopped_for {
+                        Some(seconds) => seconds,
+                        None => {
+                            sqlx::query(
+                                "UPDATE run_steps
+                                 SET stopped_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                                 WHERE id = ?",
+                            )
+                            .bind(step.id)
+                            .execute(&state.db)
+                            .await?;
+                            0.0
+                        }
+                    };
+                    self.watchdog(state, &run, &watched, &status, stopped_for)
+                        .await?;
+                    continue;
+                }
+                _ => continue,
             };
             let mut change = Change::begin(state, &run.user()).await?;
             sqlx::query(
-                "UPDATE run_steps SET status = ? WHERE id = ? AND status IN ('running', 'waiting')",
+                "UPDATE run_steps SET status = ?,
+                     stopped_at = CASE WHEN ? = 'waiting'
+                         THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END
+                 WHERE id = ? AND status IN ('running', 'waiting')",
             )
+            .bind(now)
             .bind(now)
             .bind(step.id)
             .execute(change.conn())
             .await?;
-            record_step(&mut change, &run, &step, &said).await?;
+            record_step(&mut change, &run, step, &said).await?;
             change.commit(state).await?;
+            if now == "waiting" {
+                self.watchdog(state, &run, &watched, &status, 0.0).await?;
+            }
         }
         Ok(())
+    }
+
+    /// The watchdog, for a step whose session stopped without reporting `stopped_for` seconds
+    /// ago: sends it a message to go on, by why it stopped, or fails the run once the step has
+    /// had all its nudges (see the module's docs).
+    async fn watchdog(
+        &self,
+        state: &AppState,
+        run: &Run,
+        watched: &Watched,
+        status: &Status,
+        stopped_for: f64,
+    ) -> Result<(), ApiError> {
+        let step = &watched.step;
+        let (Some(session), Some(end)) = (step.session_id, status.last_end.as_deref()) else {
+            return Ok(());
+        };
+        // A person answers an approval.
+        if status.running || status.waiting {
+            return Ok(());
+        }
+        let after = match end {
+            "round_limit" | "end_turn" => 0.0,
+            "error" => error_backoff(watched.error_nudges),
+            // Someone stopped it on purpose.
+            _ => return Ok(()),
+        };
+        let node = run.node(step.node_id)?;
+        let max = node.config["max_nudges"].as_i64().unwrap_or(DEFAULT_NUDGES);
+        if max <= 0 {
+            return Ok(());
+        }
+        if watched.nudges >= max {
+            let stops = watched.nudges + 1;
+            let reason = format!("“{}” stopped {stops} times without reporting", step.name);
+            return self
+                .end(state, run.id, "failed", &reason, Some(&reason))
+                .await;
+        }
+        if stopped_for < after {
+            return Ok(());
+        }
+        let (text, said) = match end {
+            "round_limit" => (
+                GO_ON,
+                format!(
+                    "“{}” hit the round limit; the watchdog told it to go on",
+                    step.name
+                ),
+            ),
+            "error" => {
+                let error: String = status
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("no message")
+                    .chars()
+                    .take(200)
+                    .collect();
+                (
+                    GO_ON,
+                    format!(
+                        "“{}” stopped on an error ({error}); the watchdog told it to go on after {}",
+                        step.name,
+                        duration(after)
+                    ),
+                )
+            }
+            _ => (
+                NUDGE,
+                format!(
+                    "“{}” stopped without reporting; the watchdog asked it to finish and report",
+                    step.name
+                ),
+            ),
+        };
+        // Not sent (e.g. someone wrote to it first, or the agent is away): not counted, and the
+        // next check tries again.
+        if let Err(err) = self.agent.message(run.user_id, session, text).await {
+            tracing::warn!(session, %err, "the watchdog couldn't send its message");
+            return Ok(());
+        }
+        let mut change = Change::begin(state, &run.user()).await?;
+        sqlx::query(
+            "UPDATE run_steps SET status = 'running', stopped_at = NULL, nudges = nudges + 1,
+                 error_nudges = error_nudges + ?
+             WHERE id = ? AND status = 'waiting'",
+        )
+        .bind(i64::from(end == "error"))
+        .bind(step.id)
+        .execute(change.conn())
+        .await?;
+        record_step(&mut change, run, step, &said).await?;
+        change.commit(state).await
     }
 
     /// Stops a run by hand; its sessions stay.
@@ -1158,6 +1313,22 @@ async fn record_step(
             data: json!({ "run_id": run.id, "step_id": step.id }),
         })
         .await
+}
+
+/// How long the watchdog waits after an error, when it told the session to go on `before` times
+/// after one already.
+fn error_backoff(before: i64) -> f64 {
+    let at = usize::try_from(before).unwrap_or(0);
+    ERROR_BACKOFF[at.min(ERROR_BACKOFF.len() - 1)]
+}
+
+/// A wait as people say it: "30 s", "2 min".
+fn duration(seconds: f64) -> String {
+    if seconds >= 60.0 {
+        format!("{} min", (seconds / 60.0).round())
+    } else {
+        format!("{} s", seconds.round())
+    }
 }
 
 fn name_of(pipeline: &Pipeline, id: i64) -> String {
@@ -1216,7 +1387,7 @@ pub async fn runs_of_task(
     .await?;
     let steps: Vec<StepView> = sqlx::query_as(
         "SELECT s.id, s.run_id, s.node_id, s.name, s.round, s.status, s.agent, s.session_id,
-             s.session_removed, s.summary, s.created_at, s.started_at, s.ended_at
+             s.session_removed, s.summary, s.nudges, s.created_at, s.started_at, s.ended_at
          FROM run_steps s JOIN runs r ON r.id = s.run_id
          WHERE r.task_id = ? ORDER BY s.id",
     )
@@ -1337,6 +1508,9 @@ async fn clear_flag(
 
 #[cfg(test)]
 mod queue_tests;
+
+#[cfg(test)]
+mod watchdog_tests;
 
 #[cfg(test)]
 mod tests {

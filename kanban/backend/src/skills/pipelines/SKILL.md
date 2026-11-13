@@ -19,7 +19,7 @@ saved. Edges are `{from, port, to}`, with node ids.
 | kind | outputs | config (defaults) |
 |---|---|---|
 | `start` | `next` | Exactly one per pipeline. Nothing links into it. |
-| `agent` | `success`, `failure` | `prompt`, `model` (`""`), `approvals` (`relaxed`), `max_rounds` (3, 1–20), `color` (`accent`), `icon` (`bot`). It needs a `name`. |
+| `agent` | `success`, `failure` | `prompt`, `model` (`""`), `approvals` (`relaxed`), `max_rounds` (3, 1–20), `max_nudges` (3, 0–10), `color` (`accent`), `icon` (`bot`). It needs a `name`. |
 | `join` | `next` | `mode`: `all` (default) or `any`. |
 | `move` | none | `outcome`: `success` (default) or `failure`. `target_column_id` is a column on the same board, not this one. |
 | `fail` | none | Flags the task where it is. |
@@ -31,6 +31,12 @@ saved. Edges are `{from, port, to}`, with node ids.
     doesn't.
 - **max_rounds** is a hard limit on how often one step can run within a run. Going past it fails
   the run and flags the task. The agent is never told about it.
+- **max_nudges** is how often the watchdog may nudge a step whose session stopped without
+  reporting: after the round limit it sends `go on` at once, after an error `go on` after a
+  backoff (30 s, 2 min, 10 min), and after the agent ended its turn a message asking it to finish
+  and report. A session waiting for an approval, or stopped by someone, is left alone. The next
+  stop past the limit fails the run and flags the task. `0` turns the watchdog off: the step just
+  waits.
 - **join:** where several links meet. A node other than a join takes only one incoming link, so
   several links must go through a join.
   - `all` waits for every link that can arrive first.

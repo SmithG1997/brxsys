@@ -130,7 +130,7 @@ const newKey = () => `new-${Date.now().toString(36)}-${++fresh}`
 
 const DEFAULTS: Record<NodeKind, () => { name: string; config: NodeConfig }> = {
   start: () => ({ name: '', config: {} }),
-  agent: () => ({ name: '', config: { prompt: '', color: 'accent', icon: 'bot', model: '', approvals: 'relaxed', max_rounds: 3 } }),
+  agent: () => ({ name: '', config: { prompt: '', color: 'accent', icon: 'bot', model: '', approvals: 'relaxed', max_rounds: 3, max_nudges: 3 } }),
   join: () => ({ name: '', config: { mode: 'all' } }),
   move: () => ({ name: '', config: { outcome: 'success' } }),
   fail: () => ({ name: 'Flag the task', config: {} }),
