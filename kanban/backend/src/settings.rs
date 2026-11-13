@@ -1,5 +1,7 @@
-//! The kanban's own settings, which hold for every board: for now, how many agent sessions
-//! automations may run at once. Automations read them with [`load`] before starting a session.
+//! The kanban's own settings, which hold for every board: for now, the automations' limits: how
+//! many agent sessions they may run at once, in total and for one task, and how many tasks of one
+//! board they work on at once (tasks in flight, see `automations.rs`). Automations read them with
+//! [`load`] before starting a session.
 
 use axum::{Json, Router, extract::State, routing::get};
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,8 @@ const MAX_LIMIT: i64 = 100;
 pub struct Settings {
     /// How many agent sessions may run at once across all boards; `None` is no limit.
     pub max_agents: Option<i64>,
-    /// How many may run at once for the tasks of any one board.
+    /// How many tasks of any one board automations work on at once (are in flight); the others
+    /// wait until one is done. Not sessions: one task may run several, and they may wait.
     pub max_agents_per_board: Option<i64>,
     /// How many may run at once for any one task, e.g. two first steps of its pipeline.
     pub max_agents_per_task: Option<i64>,
@@ -29,15 +32,21 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Whether another session may start, with these many running: in total, on the task's board,
-    /// and for the task itself. A limit counts only where it's set; the tightest one wins.
-    #[allow(dead_code)] // Automations will call it.
-    pub fn allows_another(&self, total: i64, on_board: i64, on_task: i64) -> bool {
-        let under = |limit: Option<i64>, running: i64| limit.is_none_or(|limit| running < limit);
-        under(self.max_agents, total)
-            && under(self.max_agents_per_board, on_board)
-            && under(self.max_agents_per_task, on_task)
+    /// Whether another session may start, with these many running: in total, and for the task
+    /// itself. A limit counts only where it's set; the tightest one wins.
+    pub fn allows_session(&self, total: i64, on_task: i64) -> bool {
+        under(self.max_agents, total) && under(self.max_agents_per_task, on_task)
     }
+
+    /// Whether another task of a board may get in flight, with these many in flight there.
+    pub fn allows_task(&self, in_flight: i64) -> bool {
+        under(self.max_agents_per_board, in_flight)
+    }
+}
+
+/// Whether there's room under a limit; none is no limit.
+fn under(limit: Option<i64>, count: i64) -> bool {
+    limit.is_none_or(|limit| count < limit)
 }
 
 pub fn router() -> Router<AppState> {
@@ -123,7 +132,12 @@ async fn update(
     .bind(per_task)
     .fetch_one(change.conn())
     .await?;
-    let shown = |limit: Option<i64>| limit.map_or_else(|| "no limit".to_owned(), |n| n.to_string());
+    let shown = |limit: Option<i64>, what: &str| {
+        limit.map_or_else(
+            || "no limit".to_owned(),
+            |n| format!("{n} {what}{}", if n == 1 { "" } else { "s" }),
+        )
+    };
     change
         .record(NewEvent {
             board_id: None,
@@ -131,9 +145,9 @@ async fn update(
             kind: "settings.updated",
             summary: format!(
                 "set the agent limits to {} in total, {} per board and {} per task",
-                shown(total),
-                shown(per_board),
-                shown(per_task)
+                shown(total, "session"),
+                shown(per_board, "task"),
+                shown(per_task, "session")
             ),
             data: json!({
                 "before": {
@@ -169,19 +183,25 @@ mod tests {
     #[test]
     fn the_tightest_limit_wins() {
         let settings = limits(Some(4), Some(2), Some(1));
-        assert!(settings.allows_another(0, 0, 0));
-        assert!(!settings.allows_another(0, 0, 1), "the task has one");
-        assert!(!settings.allows_another(0, 2, 0), "the board has two");
-        assert!(!settings.allows_another(4, 0, 0), "four in total");
-        assert!(settings.allows_another(3, 1, 0));
+        assert!(settings.allows_session(0, 0));
+        assert!(!settings.allows_session(0, 1), "the task has one");
+        assert!(!settings.allows_session(4, 0), "four in total");
+        assert!(settings.allows_session(3, 0));
+        assert!(settings.allows_task(1));
+        assert!(
+            !settings.allows_task(2),
+            "the board has two tasks in flight"
+        );
     }
 
     #[test]
     fn no_limit_is_no_limit() {
         let settings = limits(None, None, None);
-        assert!(settings.allows_another(1_000, 1_000, 1_000));
+        assert!(settings.allows_session(1_000, 1_000));
+        assert!(settings.allows_task(1_000));
         let only_total = limits(Some(1), None, None);
-        assert!(!only_total.allows_another(1, 0, 0));
-        assert!(only_total.allows_another(0, 50, 50));
+        assert!(!only_total.allows_session(1, 0));
+        assert!(only_total.allows_session(0, 50));
+        assert!(only_total.allows_task(50));
     }
 }

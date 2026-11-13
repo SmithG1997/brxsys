@@ -8,7 +8,7 @@
 //! Runs and steps are kept however they end, a step that ran again in a loop as a step of its
 //! own; only the sessions go, when their task is closed (moved to a done column) or deleted.
 //!
-//! - A step waits in the queue while the agent limits (see `settings.rs`) are reached.
+//! - A step waits in the queue while the limits (see `settings.rs`) don't let it start.
 //! - A step that runs more rounds in one run than its node allows isn't started: the run fails
 //!   there, a hard cutoff the agent never hears of.
 //! - An agent that stops without reporting (e.g. to ask the user something) leaves its step
@@ -26,12 +26,26 @@
 //! "any" join goes on at the first and lets the rest arrive without going on again; either then
 //! starts afresh, for a loop around the whole join.
 //!
+//! Tasks in flight: automations finish the tasks they work on before taking up others. A task
+//! gets in flight when its board has fewer in flight than the limit per board and it's next in
+//! the board's line: the columns from right to left, in each the cards from top to bottom. It
+//! stays in while its runs go on, also from column to column as the automation moves it (the run
+//! a move node starts takes it over), and while a step waits for an answer. It's out once its run
+//! ends otherwise: flagged, moved to a column without a pipeline, the pipeline done, or a person
+//! moving or deleting it. Its next run then waits in the line again, at its new place.
+//!
+//! Which queued step starts: on each board, the steps of the tasks in flight first, then the
+//! board's line, each task's steps oldest first. Every one must fit the limits in total and per
+//! task; one that doesn't is skipped for now. The boards take turns by id, from the one after the
+//! board that got the last session (kept in the db, so a restart doesn't reset it); a board with
+//! nothing that can start is passed over.
+//!
 //! The automations read the events (see `events.rs`), from where they left off, so a move made
 //! while they were busy, or before a restart, is still seen. Everything they do runs one at a
 //! time, under one lock.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -99,6 +113,18 @@ struct Step {
     name: String,
     status: String,
     session_id: Option<i64>,
+}
+
+/// A queued step, with its task's place on the board.
+#[derive(FromRow)]
+struct Queued {
+    #[sqlx(flatten)]
+    step: Step,
+    task_id: i64,
+    board_id: i64,
+    column_position: i64,
+    task_position: i64,
+    in_flight: bool,
 }
 
 /// A step being reported, with what the report is checked against.
@@ -227,6 +253,13 @@ impl Automations {
     /// Acts on the events since the last one read, then starts what may start.
     pub async fn catch_up(&self, state: &AppState) {
         let _lock = self.lock.lock().await;
+        self.act(state).await;
+    }
+
+    /// What [`Self::catch_up`] does, under the lock already held. The events come first: a move a
+    /// step just made starts the next column's run, which keeps the task in flight, before the
+    /// queue is looked at.
+    async fn act(&self, state: &AppState) {
         if let Err(err) = self.read_events(state).await {
             tracing::error!(?err, "automations couldn't read the events");
         }
@@ -343,12 +376,25 @@ impl Automations {
             id: Some(user_id),
             name: username,
         };
+        // The automation moved it on: its run's task stays in flight. A person's move puts it
+        // back in the line.
+        let in_flight = match event.data["by_run"].as_i64() {
+            Some(by_run) => {
+                sqlx::query_scalar("SELECT in_flight FROM runs WHERE id = ? AND task_id = ?")
+                    .bind(by_run)
+                    .bind(task_id)
+                    .fetch_optional(&state.db)
+                    .await?
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
 
         let mut change = Change::begin(state, &user).await?;
         let run_id: i64 = sqlx::query_scalar(
             "INSERT INTO runs (task_id, board_id, column_id, column_name, user_id, username,
-                 pipeline)
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                 pipeline, in_flight)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(task_id)
         .bind(column.board_id)
@@ -357,6 +403,7 @@ impl Automations {
         .bind(user_id)
         .bind(&user.name)
         .bind(serde_json::to_string(&pipeline).map_err(ApiError::internal)?)
+        .bind(in_flight)
         .fetch_one(change.conn())
         .await?;
         change
@@ -467,7 +514,8 @@ impl Automations {
                     .await?;
                 if task.column_id == started_in {
                     let by = format!(" (automation, run {})", run.id);
-                    tasks::relocate(&mut change, run.task_id, target.id, None, &by).await?;
+                    tasks::relocate(&mut change, run.task_id, target.id, None, &by, Some(run.id))
+                        .await?;
                     change.commit(state).await?;
                 }
                 Ok(())
@@ -559,36 +607,110 @@ impl Automations {
         Ok(())
     }
 
-    /// Starts the queued steps, oldest first, as far as the agent limits allow.
+    /// Starts the queued steps that may start, in the order the module's docs give.
     async fn schedule(&self, state: &AppState) -> Result<(), ApiError> {
-        let queued: Vec<Step> = sqlx::query_as(
-            "SELECT id, run_id, node_id, name, status, session_id FROM run_steps
-             WHERE status = 'queued' ORDER BY id",
+        let mut conn = state.db.acquire().await?;
+        let limits = settings::load(&mut conn).await?;
+        let queued: Vec<Queued> = sqlx::query_as(
+            "SELECT s.id, s.run_id, s.node_id, s.name, s.status, s.session_id, r.task_id,
+                 t.board_id, c.position AS column_position, t.position AS task_position,
+                 r.in_flight
+             FROM run_steps s JOIN runs r ON r.id = s.run_id
+                 JOIN tasks t ON t.id = r.task_id JOIN columns c ON c.id = t.column_id
+             WHERE s.status = 'queued' AND r.status = 'running'",
         )
-        .fetch_all(&state.db)
+        .fetch_all(&mut *conn)
         .await?;
+        if queued.is_empty() {
+            return Ok(());
+        }
+        // The tasks whose sessions run (or wait), one for each.
+        let sessions: Vec<i64> = sqlx::query_scalar(
+            "SELECT r.task_id FROM run_steps s JOIN runs r ON r.id = s.run_id
+             WHERE s.status IN ('running', 'waiting')",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let flying: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT DISTINCT t.board_id, r.task_id FROM runs r JOIN tasks t ON t.id = r.task_id
+             WHERE r.status = 'running' AND r.in_flight",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut last: Option<i64> =
+            sqlx::query_scalar("SELECT last_board FROM automations WHERE id = 1")
+                .fetch_one(&mut *conn)
+                .await?;
+        drop(conn);
+
+        let mut total = sessions.len() as i64;
+        let mut on_task: HashMap<i64, i64> = HashMap::new();
+        for task in sessions {
+            *on_task.entry(task).or_default() += 1;
+        }
+        let mut in_flight: HashSet<i64> = flying.iter().map(|&(_, task)| task).collect();
+        let mut on_board: HashMap<i64, i64> = HashMap::new();
+        for (board, _) in flying {
+            *on_board.entry(board).or_default() += 1;
+        }
+        let mut boards: BTreeMap<i64, Vec<Queued>> = BTreeMap::new();
         for step in queued {
-            let run = load_run(&state.db, step.run_id).await?;
-            if run.status != "running" {
-                continue;
+            boards.entry(step.board_id).or_default().push(step);
+        }
+
+        loop {
+            // The boards in turn, from the one after the last served, each its first step that
+            // fits.
+            let after = last.unwrap_or(i64::MIN);
+            let turns = boards.range(after + 1..).chain(boards.range(..=after));
+            let mut next = None;
+            for (&board, steps) in turns {
+                let flies = |step: &Queued| step.in_flight || in_flight.contains(&step.task_id);
+                let mut order: Vec<&Queued> = steps.iter().collect();
+                order.sort_by_key(|step| {
+                    (
+                        !flies(step),
+                        -step.column_position,
+                        step.task_position,
+                        step.step.id,
+                    )
+                });
+                let fits = |step: &&Queued| {
+                    limits.allows_session(total, on_task.get(&step.task_id).copied().unwrap_or(0))
+                        && (flies(step)
+                            || limits.allows_task(on_board.get(&board).copied().unwrap_or(0)))
+                };
+                if let Some(step) = order.into_iter().find(fits) {
+                    next = Some((board, step.step.id));
+                    break;
+                }
             }
-            let mut conn = state.db.acquire().await?;
-            let limits = settings::load(&mut conn).await?;
-            let (total, on_board, on_task): (i64, i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*), COALESCE(SUM(r.board_id = ?), 0), COALESCE(SUM(r.task_id = ?), 0)
-                 FROM run_steps s JOIN runs r ON r.id = s.run_id
-                 WHERE s.status IN ('running', 'waiting')",
-            )
-            .bind(run.board_id)
-            .bind(run.task_id)
-            .fetch_one(&mut *conn)
-            .await?;
-            drop(conn);
-            if limits.allows_another(total, on_board, on_task) {
-                self.start_step(state, &run, &step).await?;
+            let Some((board, id)) = next else {
+                return Ok(());
+            };
+            let steps = boards.get_mut(&board).expect("the board has steps");
+            let at = steps.iter().position(|step| step.step.id == id);
+            let step = steps.remove(at.expect("the step is the board's"));
+            if in_flight.insert(step.task_id) {
+                *on_board.entry(board).or_default() += 1;
+            }
+            total += 1;
+            *on_task.entry(step.task_id).or_default() += 1;
+            last = Some(board);
+            sqlx::query("UPDATE automations SET last_board = ? WHERE id = 1")
+                .bind(board)
+                .execute(&state.db)
+                .await?;
+            sqlx::query("UPDATE runs SET in_flight = 1 WHERE id = ?")
+                .bind(step.step.run_id)
+                .execute(&state.db)
+                .await?;
+            let run = load_run(&state.db, step.step.run_id).await?;
+            // Starting an earlier step may have ended its run.
+            if run.status == "running" {
+                self.start_step(state, &run, &step.step).await?;
             }
         }
-        Ok(())
     }
 
     async fn start_step(&self, state: &AppState, run: &Run, step: &Step) -> Result<(), ApiError> {
@@ -711,9 +833,7 @@ impl Automations {
         let result = self
             .finish_step(state, step_id, token, success, summary)
             .await;
-        if let Err(err) = self.schedule(state).await {
-            tracing::error!(?err, "automations couldn't start the queued steps");
-        }
+        self.act(state).await;
         result
     }
 
@@ -934,6 +1054,7 @@ impl Automations {
         if let Err(err) = self.check(state).await {
             tracing::error!(?err, "automations couldn't check on the agents");
         }
+        self.act(state).await;
     }
 
     async fn check(&self, state: &AppState) -> Result<(), ApiError> {
@@ -984,7 +1105,7 @@ impl Automations {
             record_step(&mut change, &run, &step, &said).await?;
             change.commit(state).await?;
         }
-        self.schedule(state).await
+        Ok(())
     }
 
     /// Stops a run by hand; its sessions stay.
@@ -1002,7 +1123,8 @@ impl Automations {
             None,
         )
         .await?;
-        self.schedule(state).await
+        self.act(state).await;
+        Ok(())
     }
 }
 
@@ -1212,6 +1334,9 @@ async fn clear_flag(
     change.commit(&state).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {

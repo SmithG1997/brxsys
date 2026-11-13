@@ -160,7 +160,7 @@ function LimitsForm({ settings, save }: { settings: Settings; save: Save }) {
       />
       <LimitField
         label="Per board"
-        hint={above(settings.max_agents_per_board) ? `The total limit of ${total} comes first.` : 'For the tasks of any one board.'}
+        hint="How many tasks of one board automations work on at once; the others wait until one is done."
         value={settings.max_agents_per_board}
         onSave={(value) => save({ max_agents_per_board: value })}
       />

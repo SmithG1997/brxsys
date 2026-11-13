@@ -70,8 +70,15 @@ The colours (of boards, task types and agent steps) are `accent`, `blue`, `peach
 ## Settings: the agent limits
 
 `GET /settings` and `PATCH /settings` with any of `max_agents`, `max_agents_per_board` and
-`max_agents_per_task`. These cap how many automation steps run at once; `null` means no limit.
-Steps over a limit wait in a queue.
+`max_agents_per_task`; `null` means no limit. `max_agents` and `max_agents_per_task` cap how many
+automation steps (agent sessions) run at once, in total and for one task. `max_agents_per_board`
+caps how many **tasks** of one board are in flight at once: automations finish a task (its runs
+go on from column to column) before taking up the next. Steps over a limit wait in a queue.
+
+Who's next: steps of tasks in flight first; then, when a board has room, the next waiting task in
+its line: columns from right to left, cards from top to bottom (dragging a card changes its
+place). A task leaves flight when its run is flagged, moves it to a column without automation or
+ends without moving it, or when a person moves or deletes it. The boards take turns, by id.
 
 ## Automations
 

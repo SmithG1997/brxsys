@@ -1,0 +1,630 @@
+//! The order the automations take tasks and steps in: tasks in flight, the board's line and the
+//! boards' turns (see the module's docs). Each test is one of the examples of the task that made
+//! it (#90 on the dev board), driven through the API with a fake agent; the steps are reported
+//! with their tokens, as their sessions would.
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::Path,
+    http::{Method, Request},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{AppState, agent::Agent, automations::Automations, events::Events};
+
+/// What the fake agent saw: the sessions started, in order, and those that stopped without
+/// reporting.
+#[derive(Default)]
+struct Seen {
+    started: Vec<String>,
+    idle: HashSet<i64>,
+}
+
+/// An agent package that starts sessions and does nothing in them. Its address.
+async fn fake_agent(seen: Arc<Mutex<Seen>>) -> String {
+    let started = seen.clone();
+    let app = Router::new()
+        .route(
+            "/api/automations/sessions",
+            post(move |body: axum::Json<Value>| async move {
+                let mut seen = started.lock().unwrap();
+                seen.started
+                    .push(body["title"].as_str().unwrap().to_owned());
+                axum::Json(json!({ "id": seen.started.len() }))
+            }),
+        )
+        .route(
+            "/api/automations/sessions/{id}",
+            get(move |Path(id): Path<i64>| async move {
+                let running = !seen.lock().unwrap().idle.contains(&id);
+                axum::Json(json!({ "running": running }))
+            })
+            .delete(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/api/automations/sessions/{id}/stop",
+            post(|| async { axum::Json(json!({})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+struct Kanban {
+    app: Router,
+    state: AppState,
+    seen: Arc<Mutex<Seen>>,
+    agent: String,
+    dir: tempfile::TempDir,
+}
+
+/// The test board's columns.
+struct Columns {
+    todo: i64,
+    doing: i64,
+    review: i64,
+    parked: i64,
+}
+
+impl Kanban {
+    /// A kanban with no limits; each test sets its own.
+    async fn new() -> Self {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let agent = fake_agent(seen.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, state) = Self::open(&agent, dir.path().to_path_buf()).await;
+        let kanban = Self {
+            app,
+            state,
+            seen,
+            agent,
+            dir,
+        };
+        kanban.limits(None, None, None).await;
+        kanban
+    }
+
+    async fn open(agent: &str, dir: PathBuf) -> (Router, AppState) {
+        let db = crate::db::open(&dir.join("board.db")).await.unwrap();
+        let state = AppState {
+            db,
+            events: Events::new(),
+            files: dir.into(),
+            automations: Arc::new(Automations::new(Agent::at(agent), "kanban".into())),
+        };
+        (crate::api::router(state.clone()), state)
+    }
+
+    /// The kanban backend starting again on the same data.
+    async fn restart(self) -> Self {
+        let (app, state) = Self::open(&self.agent, self.dir.path().to_path_buf()).await;
+        Self { app, state, ..self }
+    }
+
+    async fn call(&self, method: Method, path: &str, body: Value) -> Value {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-brxsys-user", "1")
+            .header("x-brxsys-username", "alice")
+            .header("content-type", "application/json")
+            .body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert!(status.is_success(), "{path}: {status} {value}");
+        value
+    }
+
+    /// Lets the automations act on what happened, as the app's loop does.
+    async fn automate(&self) {
+        self.state.automations.catch_up(&self.state).await;
+    }
+
+    async fn limits(&self, total: Option<i64>, board: Option<i64>, task: Option<i64>) {
+        let body = json!({
+            "max_agents": total, "max_agents_per_board": board, "max_agents_per_task": task,
+        });
+        self.call(Method::PATCH, "/settings", body).await;
+        self.automate().await;
+    }
+
+    /// A board with the examples' columns and pipelines: Todo: Triage → In progress; In
+    /// progress: Work → Review; Review: Push; Parked: none.
+    async fn board(&self, name: &str) -> (i64, Columns) {
+        let columns: Vec<Value> = ["Todo", "In progress", "Review", "Parked"]
+            .iter()
+            .map(|name| json!({ "name": name, "done": false }))
+            .collect();
+        let board = self
+            .call(
+                Method::POST,
+                "/boards",
+                json!({ "name": name, "columns": columns }),
+            )
+            .await;
+        let id = board["id"].as_i64().unwrap();
+        let view = self
+            .call(Method::GET, &format!("/boards/{id}"), Value::Null)
+            .await;
+        let ids: Vec<i64> = view["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["id"].as_i64().unwrap())
+            .collect();
+        let columns = Columns {
+            todo: ids[0],
+            doing: ids[1],
+            review: ids[2],
+            parked: ids[3],
+        };
+        self.pipeline(columns.todo, &["Triage"], Some(columns.doing))
+            .await;
+        self.pipeline(columns.doing, &["Work"], Some(columns.review))
+            .await;
+        self.pipeline(columns.review, &["Push"], None).await;
+        (id, columns)
+    }
+
+    /// Sets a column's pipeline: the steps side by side, then (after an "all" join when there
+    /// are several) a move to `then`, or nothing.
+    async fn pipeline(&self, column: i64, steps: &[&str], then: Option<i64>) {
+        let mut nodes = vec![json!({ "key": "start", "kind": "start" })];
+        let mut edges = vec![];
+        let link =
+            |from: &str, port: &str, to: &str| json!({ "from": from, "port": port, "to": to });
+        for step in steps {
+            nodes.push(json!({ "key": step, "kind": "agent", "name": step }));
+            edges.push(link("start", "next", step));
+        }
+        let mut last = steps[0];
+        if steps.len() > 1 {
+            nodes.push(json!({ "key": "join", "kind": "join", "config": { "mode": "all" } }));
+            for step in steps {
+                edges.push(link(step, "success", "join"));
+            }
+            last = "join";
+        }
+        if let Some(target) = then {
+            nodes.push(json!({ "key": "move", "kind": "move", "target_column_id": target }));
+            let port = if last == "join" { "next" } else { "success" };
+            edges.push(link(last, port, "move"));
+        }
+        self.call(
+            Method::PUT,
+            &format!("/columns/{column}/pipeline"),
+            json!({ "nodes": nodes, "edges": edges }),
+        )
+        .await;
+    }
+
+    /// A person puts a task at the bottom of a column; its id.
+    async fn put(&self, board: i64, column: i64, title: &str) -> i64 {
+        let task = self
+            .call(
+                Method::POST,
+                "/tasks",
+                json!({ "board_id": board, "column_id": column, "title": title }),
+            )
+            .await;
+        self.automate().await;
+        task["id"].as_i64().unwrap()
+    }
+
+    /// A person moves a task to a column, at `index`.
+    async fn drag(&self, task: i64, column: i64, index: usize) {
+        self.call(
+            Method::POST,
+            &format!("/tasks/{task}/move"),
+            json!({ "column_id": column, "index": index }),
+        )
+        .await;
+        self.automate().await;
+    }
+
+    /// The steps whose sessions run now, as "Step Task", sorted.
+    async fn running(&self) -> Vec<String> {
+        let mut running: Vec<String> = sqlx::query_scalar(
+            "SELECT s.name || ' ' || COALESCE(t.title, '?') FROM run_steps s
+                 JOIN runs r ON r.id = s.run_id LEFT JOIN tasks t ON t.id = r.task_id
+             WHERE s.status IN ('running', 'waiting')",
+        )
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap();
+        running.sort();
+        running
+    }
+
+    async fn assert_running(&self, expected: &[&str]) {
+        let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(self.running().await, expected);
+    }
+
+    /// The sessions started so far, in order, as "Step Task".
+    fn started(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .started
+            .iter()
+            .map(|title| {
+                // "#<id> <task> · <step>"
+                let (task, step) = title.split_once(" · ").unwrap();
+                let task = task.split_once(' ').unwrap().1;
+                format!("{step} {task}")
+            })
+            .collect()
+    }
+
+    /// The going-on step of that name and task, with its token.
+    async fn step(&self, step: &str, task: &str) -> (i64, String, i64) {
+        sqlx::query_as(
+            "SELECT s.id, s.token, s.session_id FROM run_steps s JOIN runs r ON r.id = s.run_id
+                 JOIN tasks t ON t.id = r.task_id
+             WHERE t.title = ? AND s.name = ? AND s.status IN ('running', 'waiting')",
+        )
+        .bind(task)
+        .bind(step)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap_or_else(|err| panic!("{step} {task} isn't going on: {err}"))
+    }
+
+    /// Reports how a step went, as its session would.
+    async fn report(&self, step: &str, task: &str, outcome: &str) {
+        let (id, token, _) = self.step(step, task).await;
+        self.call(
+            Method::POST,
+            &format!("/steps/{id}/finish"),
+            json!({ "token": token, "outcome": outcome, "summary": outcome }),
+        )
+        .await;
+        self.automate().await;
+    }
+
+    async fn done(&self, step: &str, task: &str) {
+        self.report(step, task, "success").await;
+    }
+
+    /// Reports each step as soon as it starts, until nothing runs.
+    async fn run_through(&self) {
+        while let Some(running) = self.running().await.first().cloned() {
+            let (step, task) = running.split_once(' ').unwrap();
+            assert_eq!(self.running().await.len(), 1, "one at a time");
+            self.done(step, task).await;
+        }
+    }
+}
+
+const NONE: Option<i64> = None;
+
+#[tokio::test]
+async fn ex01_two_at_a_time_one_task_after_another() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(2), NONE).await;
+    let (b, c) = k.board("X").await;
+    for title in ["A", "B", "C"] {
+        k.put(b, c.todo, title).await;
+    }
+    k.assert_running(&["Triage A", "Triage B"]).await;
+    k.done("Triage", "A").await;
+    k.assert_running(&["Work A", "Triage B"]).await;
+    k.done("Triage", "B").await;
+    k.assert_running(&["Work A", "Work B"]).await;
+    k.done("Work", "A").await;
+    k.assert_running(&["Push A", "Work B"]).await;
+    k.done("Work", "B").await;
+    k.assert_running(&["Push A", "Push B"]).await;
+    k.done("Push", "A").await;
+    k.assert_running(&["Triage C", "Push B"]).await;
+    k.done("Push", "B").await;
+    k.assert_running(&["Triage C"]).await;
+    k.done("Triage", "C").await;
+    k.assert_running(&["Work C"]).await;
+    k.done("Work", "C").await;
+    k.assert_running(&["Push C"]).await;
+    k.done("Push", "C").await;
+    k.assert_running(&[]).await;
+}
+
+#[tokio::test]
+async fn ex02_one_task_at_a_time() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    for title in ["A", "B", "C"] {
+        k.put(b, c.todo, title).await;
+    }
+    k.run_through().await;
+    assert_eq!(
+        k.started(),
+        [
+            "Triage A", "Work A", "Push A", "Triage B", "Work B", "Push B", "Triage C", "Work C",
+            "Push C"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ex03_in_total_with_parallel_steps() {
+    let k = Kanban::new().await;
+    k.limits(Some(3), Some(2), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.pipeline(c.doing, &["Build", "Docs"], Some(c.review))
+        .await;
+    k.put(b, c.doing, "A").await;
+    k.put(b, c.doing, "B").await;
+    k.assert_running(&["Build A", "Docs A", "Build B"]).await;
+    k.done("Build", "A").await;
+    k.assert_running(&["Docs A", "Build B", "Docs B"]).await;
+    k.done("Docs", "A").await;
+    k.assert_running(&["Build B", "Docs B", "Push A"]).await;
+}
+
+#[tokio::test]
+async fn ex04_per_task_with_parallel_steps() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(2), Some(2)).await;
+    let (b, c) = k.board("X").await;
+    k.pipeline(c.doing, &["S1", "S2", "S3"], Some(c.review))
+        .await;
+    k.put(b, c.doing, "A").await;
+    k.put(b, c.doing, "B").await;
+    k.assert_running(&["S1 A", "S2 A", "S1 B", "S2 B"]).await;
+    k.done("S1", "A").await;
+    k.assert_running(&["S2 A", "S3 A", "S1 B", "S2 B"]).await;
+    k.done("S1", "B").await;
+    k.assert_running(&["S2 A", "S3 A", "S2 B", "S3 B"]).await;
+}
+
+#[tokio::test]
+async fn ex05_in_total_and_per_task_together() {
+    let k = Kanban::new().await;
+    k.limits(Some(3), Some(2), Some(2)).await;
+    let (b, c) = k.board("X").await;
+    k.pipeline(c.doing, &["S1", "S2", "S3"], Some(c.review))
+        .await;
+    k.put(b, c.doing, "A").await;
+    k.put(b, c.doing, "B").await;
+    k.assert_running(&["S1 A", "S2 A", "S1 B"]).await;
+    k.done("S1", "A").await;
+    k.assert_running(&["S2 A", "S3 A", "S1 B"]).await;
+    k.done("S2", "A").await;
+    k.assert_running(&["S3 A", "S1 B", "S2 B"]).await;
+    k.done("S1", "B").await;
+    k.assert_running(&["S3 A", "S2 B", "S3 B"]).await;
+}
+
+#[tokio::test]
+async fn ex06_tasks_in_flight_also_go_right_to_left() {
+    let k = Kanban::new().await;
+    k.limits(Some(2), Some(2), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.put(b, c.todo, "A").await;
+    k.put(b, c.doing, "B").await;
+    k.assert_running(&["Triage A", "Work B"]).await;
+    k.limits(Some(1), Some(2), NONE).await;
+    k.done("Triage", "A").await;
+    k.assert_running(&["Work B"]).await;
+    k.done("Work", "B").await;
+    k.assert_running(&["Push B"]).await;
+    k.done("Push", "B").await;
+    k.assert_running(&["Work A"]).await;
+}
+
+#[tokio::test]
+async fn ex07_the_line_goes_right_to_left_and_top_to_bottom() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.put(b, c.todo, "A").await;
+    k.assert_running(&["Triage A"]).await;
+    k.put(b, c.todo, "C").await;
+    k.put(b, c.doing, "E").await;
+    k.put(b, c.review, "D1").await;
+    k.put(b, c.review, "D2").await;
+    k.run_through().await;
+    assert_eq!(
+        k.started(),
+        [
+            "Triage A", "Work A", "Push A", "Push D1", "Push D2", "Work E", "Push E", "Triage C",
+            "Work C", "Push C"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ex08_reordering_a_waiting_card() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "C").await;
+    let d = k.put(b, c.todo, "D").await;
+    k.assert_running(&["Triage A"]).await;
+    k.drag(d, c.todo, 1).await;
+    k.done("Triage", "A").await;
+    k.done("Work", "A").await;
+    k.done("Push", "A").await;
+    k.assert_running(&["Triage D"]).await;
+}
+
+#[tokio::test]
+async fn ex09_a_flagged_task_frees_its_slot() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    let a = k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "C").await;
+    k.report("Triage", "A", "failure").await;
+    k.assert_running(&["Triage C"]).await;
+    let task = k
+        .call(Method::GET, &format!("/tasks/{a}"), Value::Null)
+        .await;
+    assert!(task["flag"].is_string());
+    assert_eq!(task["column_id"], c.todo);
+}
+
+#[tokio::test]
+async fn ex10_a_column_without_automation_frees_the_slot() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.pipeline(c.todo, &["Triage"], Some(c.parked)).await;
+    let a = k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "C").await;
+    k.done("Triage", "A").await;
+    k.assert_running(&["Triage C"]).await;
+    let task = k
+        .call(Method::GET, &format!("/tasks/{a}"), Value::Null)
+        .await;
+    assert_eq!(task["column_id"], c.parked);
+}
+
+#[tokio::test]
+async fn ex11_a_step_waiting_for_an_answer_keeps_the_slot() {
+    let k = Kanban::new().await;
+    k.limits(NONE, Some(1), NONE).await;
+    let (b, c) = k.board("X").await;
+    k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "C").await;
+    let (_, _, session) = k.step("Triage", "A").await;
+    k.seen.lock().unwrap().idle.insert(session);
+    for _ in 0..3 {
+        k.state.automations.check_agents(&k.state).await;
+        k.automate().await;
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM run_steps WHERE session_id = ?")
+        .bind(session)
+        .fetch_one(&k.state.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "waiting");
+    k.assert_running(&["Triage A"]).await;
+    k.done("Triage", "A").await;
+    k.assert_running(&["Work A"]).await;
+}
+
+#[tokio::test]
+async fn ex12_a_person_moving_a_task_in_flight_puts_it_back_in_the_line() {
+    for above in [false, true] {
+        let k = Kanban::new().await;
+        k.limits(NONE, Some(1), NONE).await;
+        let (b, c) = k.board("X").await;
+        let a = k.put(b, c.review, "A").await;
+        k.put(b, c.doing, "E").await;
+        k.assert_running(&["Push A"]).await;
+        k.drag(a, c.doing, if above { 0 } else { 1 }).await;
+        if above {
+            k.assert_running(&["Work A"]).await;
+            continue;
+        }
+        k.assert_running(&["Work E"]).await;
+        k.done("Work", "E").await;
+        k.assert_running(&["Push E"]).await;
+        k.done("Push", "E").await;
+        k.assert_running(&["Work A"]).await;
+    }
+}
+
+#[tokio::test]
+async fn ex13_deleting_or_moving_a_task_off_the_board_frees_the_slot() {
+    for delete in [true, false] {
+        let k = Kanban::new().await;
+        k.limits(NONE, Some(1), NONE).await;
+        let (b, c) = k.board("X").await;
+        let (_, other) = k.board("Y").await;
+        k.pipeline(other.parked, &["Elsewhere"], None).await;
+        let a = k.put(b, c.todo, "A").await;
+        k.put(b, c.todo, "C").await;
+        k.assert_running(&["Triage A"]).await;
+        if delete {
+            k.call(Method::DELETE, &format!("/tasks/{a}"), Value::Null)
+                .await;
+            k.automate().await;
+            k.assert_running(&["Triage C"]).await;
+        } else {
+            // On its new board it waits in that board's line: alone there, it gets in.
+            k.drag(a, other.parked, 0).await;
+            k.assert_running(&["Elsewhere A", "Triage C"]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ex14_boards_take_turns() {
+    let k = Kanban::new().await;
+    k.limits(Some(1), NONE, NONE).await;
+    let (x, cx) = k.board("X").await;
+    let (y, cy) = k.board("Y").await;
+    assert!(x < y);
+    for c in [&cx, &cy] {
+        k.pipeline(c.todo, &["Triage"], None).await;
+    }
+    for title in ["A1", "A2", "A3"] {
+        k.put(x, cx.todo, title).await;
+    }
+    k.put(y, cy.todo, "B1").await;
+    k.run_through().await;
+    assert_eq!(
+        k.started(),
+        ["Triage A1", "Triage B1", "Triage A2", "Triage A3"]
+    );
+}
+
+#[tokio::test]
+async fn ex15_the_turn_survives_a_restart() {
+    let k = Kanban::new().await;
+    k.limits(Some(1), NONE, NONE).await;
+    let (x, cx) = k.board("X").await;
+    let (y, cy) = k.board("Y").await;
+    for c in [&cx, &cy] {
+        k.pipeline(c.todo, &["Triage"], None).await;
+    }
+    k.put(x, cx.todo, "A1").await;
+    k.put(x, cx.todo, "A2").await;
+    k.put(y, cy.todo, "B1").await;
+    k.put(y, cy.todo, "B2").await;
+    k.assert_running(&["Triage A1"]).await;
+    let k = k.restart().await;
+    k.done("Triage", "A1").await;
+    k.assert_running(&["Triage B1"]).await;
+}
+
+#[tokio::test]
+async fn ex16_the_limit_per_board_counts_tasks() {
+    let k = Kanban::new().await;
+    k.limits(Some(1), Some(2), NONE).await;
+    let events = k.call(Method::GET, "/events", Value::Null).await;
+    assert_eq!(
+        events[0]["summary"],
+        "set the agent limits to 1 session in total, 2 tasks per board and no limit per task"
+    );
+    let (b, c) = k.board("X").await;
+    k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "B").await;
+    k.put(b, c.todo, "C").await;
+    k.assert_running(&["Triage A"]).await;
+    k.done("Triage", "A").await;
+    // A's next step comes first: it's in flight, B only waits for a slot.
+    k.assert_running(&["Work A"]).await;
+}
