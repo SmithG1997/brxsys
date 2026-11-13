@@ -20,21 +20,24 @@ export function ContextMeter({ context }: { context: ContextSize | null }) {
   }
   const share = used / window
   const percent = Math.round(share * 100)
+  // A provider's absurd count mustn't squeeze the composer.
+  const label = percent > 999 ? '>999%' : `${percent}%`
   const tone: Tone = share >= FULL ? 'rose' : share >= WARN ? 'peach' : 'accent'
   const title = `Context: ${tokens(used)} of ${tokens(window)} tokens (${percent}%)`
   return (
     <span className={cx('chat-context', share >= WARN && 'chat-context--full')} title={title}>
       <Meter className="chat-context-meter" value={share} tone={tone} label={title} />
-      <span aria-hidden>{percent}%</span>
+      <span aria-hidden>{label}</span>
     </span>
   )
 }
 
 const tokens = (n: number) => n.toLocaleString('en-US')
 
-/** A count for the composer: 950, 12.3k, 1.2M. */
+/** A count for the composer: 950, 12.3k, 1.2M, capped at >999M. */
 function short(n: number) {
   if (n < 1000) return `${n}`
   if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`
-  return `${(n / 1_000_000).toFixed(1)}M`
+  if (n < 999_950_000) return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 1 : 0)}M`
+  return '>999M'
 }

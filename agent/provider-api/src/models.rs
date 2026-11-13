@@ -1,6 +1,6 @@
 //! `GET /ai/v1/models`: what a provider can use now.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ModelList {
@@ -26,9 +26,19 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub small: bool,
     /// How many tokens the model's context holds: the prompt (system prompt, tools and messages)
-    /// and the reply together. `None` when the provider doesn't say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// and the reply together. `None` when the provider doesn't say, or says something that isn't a
+    /// token count: an odd value mustn't make the provider's whole list unreadable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_count"
+    )]
     pub context_window: Option<u64>,
+}
+
+/// A count, or `None` for anything else (a string, a negative or fractional number, null).
+fn lenient_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_u64())
 }
 
 /// How hard a model works on an answer: more effort, deeper thinking and more tokens. Providers
@@ -92,6 +102,17 @@ mod tests {
         let written = serde_json::to_value(&list.models[1]).unwrap();
         assert!(written.get("context_window").is_none(), "{written}");
         assert_eq!(Effort::parse("xhigh"), Some(Effort::Xhigh));
+
+        let odd: ModelList = serde_json::from_str(
+            r#"{"name": "P", "models": [
+                {"id": "a", "name": "A", "context_window": "200k"},
+                {"id": "b", "name": "B", "context_window": -1},
+                {"id": "c", "name": "C", "context_window": 1.5},
+                {"id": "d", "name": "D", "context_window": null}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(odd.models.iter().all(|model| model.context_window.is_none()));
         assert_eq!(Effort::parse("unknown"), None);
     }
 }
