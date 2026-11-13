@@ -7,6 +7,7 @@ mod packages;
 mod pages;
 mod proxy;
 mod settings;
+mod spa;
 mod tunnels;
 mod users;
 
@@ -22,10 +23,7 @@ use db::BuildSqlite;
 use sea_query::{Expr, Query};
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Serialize)]
@@ -78,10 +76,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/pkg/{*path}", any(proxy::handle).with_state(state));
 
     let router = match static_dir {
-        Some(dir) => {
-            let spa = ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")));
-            router.fallback_service(spa)
-        }
+        Some(dir) => router.fallback_service(spa::router(&dir)),
         None => router,
     };
 

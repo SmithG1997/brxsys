@@ -2,12 +2,18 @@ mod brx;
 mod error;
 mod incus;
 mod shells;
+mod spa;
 mod system;
 mod tools;
 mod user;
 mod vms;
 
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    env,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -108,21 +114,30 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
-        Some(dir) => {
-            let page = std::fs::read_to_string(dir.join("index.html"))
-                .map(Arc::new)
-                .expect("STATIC_DIR must have an index.html");
-            let page = move |headers| index(Arc::clone(&page), headers);
-            // Directories (e.g. /) aren't served as their index.html, which needs its <base> too.
-            let files = ServeDir::new(&dir)
-                .append_index_html_on_directories(false)
-                .fallback(get(page.clone()));
-            router.route("/", get(page)).fallback_service(files)
-        }
+        Some(dir) => router.fallback_service(frontend(&dir)),
         None => router,
     };
 
     router.layer(TraceLayer::new_for_http())
+}
+
+/// The built frontend in `dir`: the page for `/` and client-side routes, and the build's files,
+/// with `Cache-Control` set (see `spa`).
+fn frontend(dir: &Path) -> Router {
+    let page = std::fs::read_to_string(dir.join("index.html"))
+        .map(Arc::new)
+        .expect("STATIC_DIR must have an index.html");
+    let page = move |headers| index(Arc::clone(&page), headers);
+    // Directories (e.g. /) aren't served as their index.html, which needs its <base> too.
+    let files = ServeDir::new(dir)
+        .append_index_html_on_directories(false)
+        .fallback(get(page.clone()));
+    spa::with_cache_control(
+        Router::new()
+            .route("/", get(page))
+            .nest_service("/assets", spa::assets(dir))
+            .fallback_service(files),
+    )
 }
 
 async fn shutdown_signal() {

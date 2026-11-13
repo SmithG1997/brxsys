@@ -1,13 +1,11 @@
+mod spa;
 mod system;
 
 use std::{env, net::SocketAddr, path::PathBuf};
 
 use axum::{Json, Router, http::HeaderMap, routing::get};
 use serde::Serialize;
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Serialize)]
@@ -61,10 +59,7 @@ fn app(static_dir: Option<PathBuf>) -> Router {
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {
-        Some(dir) => {
-            let spa = ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")));
-            router.fallback_service(spa)
-        }
+        Some(dir) => router.fallback_service(spa::router(&dir)),
         None => router,
     };
 
