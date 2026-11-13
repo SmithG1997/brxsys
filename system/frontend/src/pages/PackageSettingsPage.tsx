@@ -196,8 +196,9 @@ export function PackageSettingsPage({ name, view }: { name: string; view: Packag
                     icon={<Settings2 />}
                     active={'page' in view && view.page === page.name}
                     onClick={() => go({ page: page.name!, rest: '' })}
+                    title={page.title}
                   >
-                    {page.title}
+                    <span className="settings-tab-label">{page.title}</span>
                   </NavItem>
                 ))}
               </>

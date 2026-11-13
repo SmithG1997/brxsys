@@ -82,7 +82,20 @@
   }
 
   .login-intro {
-    margin-bottom: 16px;
+    margin-bottom: 12px;
+  }
+
+  /* Tighter, so the Sign in button stays in view even with the error banner. */
+  .login-card {
+    padding: 16px;
+  }
+
+  .login-card form {
+    gap: 12px;
+  }
+
+  .login-card .bx-button {
+    margin-top: 4px;
   }
 
   .login-intro .bx-brand-mark,
@@ -328,9 +341,27 @@ html:has(.shell--full) body {
 
   .settings-tabs .bx-nav-item {
     flex: none;
+    max-width: min(100%, 240px);
     height: 36px;
     white-space: nowrap;
   }
+}
+
+/* A package's own settings page title can be long: it's cut short (the tab's title shows it
+   whole) rather than widening the menu or the row of tabs. */
+.settings-tabs .bx-nav-item {
+  min-width: 0;
+}
+
+.settings-tabs .bx-nav-item .lucide {
+  flex: none;
+}
+
+.settings-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-loading {
@@ -420,6 +451,15 @@ html:has(.shell--full) body {
   overflow-wrap: anywhere;
 }
 
+/* A long pill (e.g. a version) wraps inside the row too. */
+.settings-content .bx-list-item-title .bx-pill {
+  max-width: 100%;
+  height: auto;
+  min-height: 26px;
+  padding-block: 4px;
+  white-space: normal;
+}
+
 @media (width < 640px) {
   .settings-content .bx-list-item-description {
     white-space: normal;
@@ -464,6 +504,8 @@ html:has(.shell--full) body {
 .package-menu-name span {
   color: var(--bx-text-3);
   font-size: var(--bx-text-caption);
+  /* A long version breaks anywhere rather than widening the menu. */
+  overflow-wrap: anywhere;
 }
 
 .package-icon--empty {
