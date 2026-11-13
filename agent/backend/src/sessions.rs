@@ -339,7 +339,8 @@ async fn messages(
     Ok(Json(load_messages(&state.db, id).await?))
 }
 
-async fn load_messages<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Vec<Message>, ApiError> {
+/// The session's messages, oldest first.
+pub async fn load_messages<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Vec<Message>, ApiError> {
     let rows: Vec<MessageRow> = sqlx::query_as(
         "SELECT id, role, content, usage, created_at FROM messages WHERE session_id = ? ORDER BY id",
     )

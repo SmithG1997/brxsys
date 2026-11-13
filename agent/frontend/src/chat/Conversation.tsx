@@ -29,6 +29,8 @@ export type ConversationProps = {
   running: boolean
   /** Whether the run compacts the session rather than answering (or, with `runError`, did). */
   compacting: boolean
+  /** Why the run's compaction by itself failed: it went on without it, and tries again. */
+  compactError: string | null
   /** The tool call that waits for the user's approval. Sending a message declines it. */
   approval: Approval | null
   /** Results of the run's calls that finished, by call id, until they're stored. */
@@ -56,6 +58,7 @@ export function Conversation({
   runError,
   running,
   compacting,
+  compactError,
   approval,
   liveResults,
   current,
@@ -76,7 +79,7 @@ export function Conversation({
   useLayoutEffect(() => {
     const element = scroller.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending, reply, runError, approval, liveResults, compacting])
+  }, [messages, pending, reply, runError, approval, liveResults, compacting, compactError])
 
   const empty = messages?.length === 0 && pending === null && reply === null
   const results = useMemo(() => {
@@ -120,6 +123,11 @@ export function Conversation({
             <span className="bx-spinner" aria-hidden />
             Compacting the conversation…
           </p>
+        )}
+        {compactError && !compacting && (
+          <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
+            {compactError}. It went on without it, and tries again before the next request.
+          </Banner>
         )}
         {reply && !compacting && (reply.length > 0 || !waiting) && (
           <Blocks
@@ -189,7 +197,7 @@ function Blocks({
       {shown.map((block, index) => {
         const last = writing && index === shown.length - 1
         if (block.type === 'text' && block.compaction) {
-          return <Compaction key={index} text={block.text} />
+          return <Compaction key={index} text={block.text} auto={block.auto} />
         }
         if (block.type === 'text' && block.watchdog !== undefined) {
           return <Watchdog key={index} from={block.watchdog} text={block.text} />
@@ -239,13 +247,15 @@ function Blocks({
 }
 
 /** Where the session was compacted: the model sees the conversation from here on, starting with
- * the summary, which unfolds. */
-function Compaction({ text }: { text: string }) {
+ * the summary, which unfolds. One the run wrote by itself says so, and how full the context was. */
+function Compaction({ text, auto }: { text: string; auto?: number }) {
   // The bracketed line before the summary tells the model what it is; the divider says it here.
   const summary = text.replace(/^\[[^\]]*\]\s*/, '')
   return (
     <div className="chat-compaction">
-      <p className="chat-compaction-rule">Conversation compacted</p>
+      <p className="chat-compaction-rule">
+        {auto === undefined ? 'Conversation compacted' : `Compacted automatically (context ${auto}% full)`}
+      </p>
       <details className="chat-thinking chat-compaction-summary">
         <summary>Summary</summary>
         <div className="chat-compaction-text">

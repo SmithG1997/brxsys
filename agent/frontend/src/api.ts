@@ -67,6 +67,8 @@ export type TextBlock = {
   /** Set on the summary a compaction stored, as the user's message: the model sees the
    * conversation from it on. */
   compaction?: boolean
+  /** Set on a summary the run wrote by itself, as the context was nearly full: how full, in percent. */
+  auto?: number
   /** Set on a message a package (e.g. the kanban's watchdog) sent in the user's name, with the
    * package's name; empty when the call didn't name one. The model sees it as the user's. */
   watchdog?: string
@@ -103,8 +105,11 @@ export type Message = {
 
 /** What a run sends while it answers (see `runs.rs`). */
 export type RunEvent =
-  /** The run compacts the session rather than answering: it ends with the stored summary. */
+  /** The run compacts the session rather than answering: it ends with the stored summary. A run
+   * that answers sends it too when it compacts by itself, and `compacted` once that's over. */
   | { type: 'compacting' }
+  /** A run's compaction by itself is over, with why it failed if it did; it answers again. */
+  | { type: 'compacted'; error: string | null }
   | { type: 'message'; message: Message }
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string }

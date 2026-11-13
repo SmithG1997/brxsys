@@ -243,6 +243,8 @@ export function ChatPage() {
         for await (const event of await start()) {
           if (event.type === 'compacting') {
             updateRun(session, (run) => ({ ...run, compacting: true }))
+          } else if (event.type === 'compacted') {
+            updateRun(session, (run) => ({ ...run, compacting: false, compactError: event.error }))
           } else if (event.type === 'message') {
             newest = Math.max(newest, event.message.id)
             append(session, event.message)
@@ -291,6 +293,7 @@ export function ChatPage() {
           ...IDLE,
           error: run.error,
           compacting: run.error !== null && run.compacting,
+          compactError: run.compactError,
           newest,
         }))
         setPending((current) => (current?.session === session ? null : current))
@@ -551,6 +554,7 @@ export function ChatPage() {
             runError={outdated ? null : (activeRun?.error ?? null)}
             running={activeRun?.running ?? false}
             compacting={!outdated && (activeRun?.compacting ?? false)}
+            compactError={outdated ? null : (activeRun?.compactError ?? null)}
             approval={activeRun?.running ? activeRun.approval : null}
             liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
             current={activeRun?.running ? activeRun.current : null}
@@ -612,6 +616,8 @@ type Live = {
   reply: ContentBlock[]
   /** Why the last run failed. */
   error: string | null
+  /** Why the run's last compaction by itself failed (the run went on without it). */
+  compactError: string | null
   /** The tool call that waits for the user's approval. */
   approval: Approval | null
   /** The call that runs now; the reply's later calls wait their turn. */
@@ -634,6 +640,7 @@ const IDLE: Live = {
   compacting: false,
   reply: [],
   error: null,
+  compactError: null,
   approval: null,
   current: null,
   results: NO_RESULTS,

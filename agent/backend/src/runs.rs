@@ -12,7 +12,8 @@
 //! results as theirs.
 //!
 //! A run may compact the session instead of answering (see `compact.rs`): the model sees the
-//! conversation from the last summary on.
+//! conversation from the last summary on. A run that answers compacts it by itself before a
+//! request when the context is nearly full, and goes on from the summary.
 //!
 //! Each reply is stored with the tokens it took, as the provider reports them, and that's what
 //! the session's context size comes from (see `sessions::ContextSize`).
@@ -20,6 +21,8 @@
 mod compact;
 
 pub use compact::has_news;
+
+use compact::Trigger;
 
 use std::{
     collections::HashMap,
@@ -141,6 +144,8 @@ struct Progress {
     results: Vec<(String, Vec<ContentBlock>, bool)>,
     /// How full the session's context is, once the run has changed it.
     context: Option<ContextSize>,
+    /// Why the run's last compaction by itself failed, until one succeeds.
+    auto_failed: Option<String>,
 }
 
 /// The user's answer to a call that waits for approval.
@@ -154,8 +159,12 @@ pub enum Decision {
 #[derive(Clone, Debug)]
 pub enum RunEvent {
     /// The run compacts the session; the first event of such a run. It ends with the stored
-    /// summary, or an error.
+    /// summary, or an error. A run that answers sends it too when it compacts by itself, followed
+    /// by the stored summary and `Compacted`.
     Compacting,
+    /// A compaction by itself is over: the run answers again. With why it failed, if it did; the
+    /// run then goes on as it was, and tries again before its next request.
+    Compacted { error: Option<String> },
     Text(String),
     Thinking(String),
     /// A complete tool call of the reply. It runs once the reply is stored.
@@ -183,6 +192,7 @@ impl RunEvent {
     fn sse(&self) -> SseEvent {
         let (name, data) = match self {
             Self::Compacting => ("compacting", json!({})),
+            Self::Compacted { error } => ("compacted", json!({ "error": error })),
             Self::Text(text) => ("text", json!({ "text": text })),
             Self::Thinking(thinking) => ("thinking", json!({ "thinking": thinking })),
             Self::ToolUse { id, name, input } => (
@@ -344,6 +354,11 @@ impl Runs {
         if let Some(size) = progress.context {
             catch_up.push(RunEvent::Usage(size));
         }
+        if let Some(error) = &progress.auto_failed {
+            catch_up.push(RunEvent::Compacted {
+                error: Some(error.clone()),
+            });
+        }
         if let Some((id, reason)) = &progress.approval {
             catch_up.push(RunEvent::Approval {
                 id: id.clone(),
@@ -397,6 +412,16 @@ impl Outcome {
     }
 }
 
+/// How a compaction in the middle of a run that answers went.
+enum AutoCompaction {
+    /// With the session's messages, ending with the summary.
+    Compacted(Vec<Message>),
+    /// It failed, or there was nothing to compact: the run goes on as it was.
+    NotDone,
+    /// The run was stopped meanwhile.
+    Stopped,
+}
+
 /// How one answer of the provider ended.
 enum Ending {
     Stopped(StopReason),
@@ -448,6 +473,10 @@ impl Run {
             }
             RunEvent::Usage(size) => progress.context = Some(*size),
             RunEvent::Compacting => progress.compacting = true,
+            RunEvent::Compacted { error } => {
+                progress.compacting = false;
+                progress.auto_failed = error.clone();
+            }
             RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
@@ -463,8 +492,11 @@ impl Run {
         let end = match request.kind.clone() {
             Kind::Reply => self.answer_rounds(context, request).await,
             Kind::Compact { instructions } => {
+                let trigger = Trigger::Command {
+                    instructions: instructions.as_deref(),
+                };
                 match self
-                    .compact(context, &request, instructions.as_deref())
+                    .compact(context, &request, &request.messages, trigger)
                     .await
                 {
                     Some(error) => Outcome::Error(error),
@@ -508,10 +540,34 @@ impl Run {
         let skills = context.tools.skills().prompt(&toolset.package_skills()).await;
         let system = request.approvals.system_prompt(&skills);
         let session = request.session;
+        // How many tokens the model saw last time, as the last measured reply left it: what decides
+        // when to compact.
+        let mut used = sessions::context_size(&context.db, session)
+            .await
+            .ok()
+            .and_then(|size| size.used)
+            .and_then(|used| u64::try_from(used).ok());
 
         for round in 0.. {
             if round == MAX_ROUNDS {
                 return Outcome::RoundLimit;
+            }
+            if let Some(percent) = compact::due(used, window) {
+                match self.compact_by_itself(context, &request, percent).await {
+                    AutoCompaction::Compacted(stored) => {
+                        messages = match provider_messages(&stored) {
+                            Ok(messages) => messages,
+                            Err(err) => {
+                                return Outcome::Error(format!(
+                                    "a stored message couldn't be read: {err}"
+                                ));
+                            }
+                        };
+                        used = None;
+                    }
+                    AutoCompaction::NotDone => {}
+                    AutoCompaction::Stopped => return Outcome::Stopped,
+                }
             }
             let body = MessagesRequest {
                 model: request.model.clone(),
@@ -534,7 +590,10 @@ impl Run {
                 content: reply,
             };
             let measured = match usage {
-                Some(usage) => ContextChange::Measured { usage, window },
+                Some(usage) => {
+                    used = Some(usage.context());
+                    ContextChange::Measured { usage, window }
+                }
                 None => ContextChange::Keep,
             };
             if let Err(err) = self.store(&context.db, session, &reply, measured).await {
@@ -617,6 +676,51 @@ impl Run {
             messages.push(results_message);
         }
         unreachable!("the rounds end at the limit")
+    }
+
+    /// Compacts the session in the middle of a run that answers, as its context is `percent` full.
+    /// A failure is shown and the run goes on as it was; it tries again before the next request.
+    async fn compact_by_itself(
+        &self,
+        context: &Context,
+        request: &Request,
+        percent: u64,
+    ) -> AutoCompaction {
+        let messages = match sessions::load_messages(&context.db, request.session).await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::error!(?err, "couldn't read the messages to compact");
+                return AutoCompaction::NotDone;
+            }
+        };
+        // Nothing said since the last summary: another one wouldn't make it smaller.
+        if !has_news(&messages) {
+            return AutoCompaction::NotDone;
+        }
+        self.send(RunEvent::Compacting);
+        let trigger = Trigger::Auto { percent };
+        let failed = self.compact(context, request, &messages, trigger).await;
+        if *self.stopped.borrow() {
+            return AutoCompaction::Stopped;
+        }
+        if let Some(error) = failed {
+            tracing::warn!(session = request.session, %error, "an automatic compaction failed");
+            self.send(RunEvent::Compacted { error: Some(error) });
+            return AutoCompaction::NotDone;
+        }
+        let messages = match sessions::load_messages(&context.db, request.session).await {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::error!(?err, "couldn't read the messages after compacting");
+                let error = "the summary is stored, but the messages couldn't be read again";
+                self.send(RunEvent::Compacted {
+                    error: Some(error.into()),
+                });
+                return AutoCompaction::NotDone;
+            }
+        };
+        self.send(RunEvent::Compacted { error: None });
+        AutoCompaction::Compacted(messages)
     }
 
     /// Runs the calls one after another, in the reply's order, as a later one may depend on an

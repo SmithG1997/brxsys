@@ -340,7 +340,9 @@ mod tests {
     /// finishes its turn, `fail` fails, `tools` calls a tool every time, and `hang` writes and
     /// never finishes. `count` and `count tools` say what they took (the prompt grows by 1000
     /// tokens a message), the latter calling a tool first; `count` with `fake-2`, a model of no
-    /// known window. The others say nothing.
+    /// known window. `dig` counts too, calling a tool every round until the conversation was
+    /// compacted. The others say nothing. Asked for a summary, it writes one that ends with the
+    /// user's last line, so the conversation goes on with it; for `count, no summary` it fails.
     async fn fake_system() -> String {
         let fake = Router::new()
             .route(
@@ -403,7 +405,45 @@ mod tests {
                         .messages
                         .last()
                         .is_some_and(|message| message.tool_results().next().is_some());
+                    let summarizing = request
+                        .system
+                        .as_deref()
+                        .is_some_and(|system| system.starts_with("You write the summary"));
+                    let compacted = request.messages.first().is_some_and(|message| {
+                        message
+                            .text()
+                            .starts_with("[This conversation was compacted")
+                    });
+                    let user = said
+                        .lines()
+                        .rev()
+                        .find_map(|line| line.strip_prefix("User: "));
                     let events = match said.rsplit('\n').next().unwrap_or_default() {
+                        _ if summarizing => match user.unwrap_or_default() {
+                            "count, no summary" => vec![Event::Error {
+                                message: "no summary today".into(),
+                                retryable: false,
+                            }],
+                            last => vec![
+                                Event::Text {
+                                    text: format!("summary\n{last}"),
+                                },
+                                Event::Stop {
+                                    reason: StopReason::EndTurn,
+                                },
+                            ],
+                        },
+                        "dig" if !compacted => vec![
+                            Event::ToolUse {
+                                id: format!("call-{}", request.messages.len()),
+                                name: "no_such_tool".into(),
+                                input: json!({}),
+                            },
+                            usage.clone(),
+                            Event::Stop {
+                                reason: StopReason::ToolUse,
+                            },
+                        ],
                         "count tools" if !answered_tools => vec![
                             Event::Text {
                                 text: "let me look".into(),
@@ -418,7 +458,7 @@ mod tests {
                                 reason: StopReason::ToolUse,
                             },
                         ],
-                        "count" | "count tools" => vec![
+                        "count" | "count tools" | "count, no summary" | "dig" => vec![
                             Event::Text {
                                 text: "counted".into(),
                             },
@@ -842,6 +882,92 @@ mod tests {
         let (used, window) = context(&agent.ended(id).await);
         assert!(used.as_i64().unwrap() > 0);
         assert_eq!(window, Value::Null);
+    }
+
+    /// A run whose context gets past 80% of the window compacts the session before its next
+    /// request and goes on from the summary, between rounds of tool calls too. A failed summary is
+    /// shown, the run goes on as it was, and the next run tries again.
+    #[tokio::test]
+    async fn compacts_by_itself_when_the_context_is_nearly_full() {
+        let agent = Agent::new().await;
+        let used = |status: &Value| status["context"]["used"].as_i64();
+        let start = json!({ "user": 1, "title": "long", "text": "dig", "model": "Fake 1" });
+        let (_, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        let id = started["id"].as_i64().unwrap();
+        // Rounds of 1, 3, 5, 7 and 9 messages: 9115 of 10000 tokens before the 6th request.
+        let status = agent.ended(id).await;
+        assert_eq!(ending(&status), (Some("end_turn"), None));
+        // The model saw the summary alone: 1000 + 115.
+        assert_eq!(used(&status), Some(1115));
+
+        let messages = agent.messages(id).await;
+        let kinds: Vec<&str> = messages
+            .iter()
+            .map(|message| {
+                let block = &message["content"][0];
+                match (message["role"].as_str().unwrap(), block["type"].as_str().unwrap()) {
+                    _ if block["compaction"] == true => "summary",
+                    ("assistant", "tool_use") => "call",
+                    ("user", "tool_result") => "results",
+                    ("user", _) => "user",
+                    (_, _) => "reply",
+                }
+            })
+            .collect();
+        let rounds = ["call", "results"].repeat(5);
+        let expected = [&["user"][..], &rounds, &["summary", "reply"]].concat();
+        assert_eq!(kinds, expected);
+        let summary = &messages[11]["content"][0];
+        assert_eq!(summary["auto"], 91, "how full the context was");
+        let text = summary["text"].as_str().unwrap();
+        assert!(text.starts_with("[This conversation was compacted automatically"), "{text}");
+        assert!(text.ends_with("summary\ndig"), "{text}");
+        assert_eq!(messages[12]["content"][0]["text"], "counted");
+
+        // Back over 80%: 3, 5, 7, then 9 messages since the summary.
+        for _ in 0..4 {
+            assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+            agent.ended(id).await;
+        }
+        assert_eq!(used(&agent.status(id).await), Some(9115));
+
+        // The summary fails: the page hears of it, and the run answers all the same.
+        let body = json!({ "text": "count, no summary", "provider": "fake", "model": "fake-1" });
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/messages"))
+            .header("x-brxsys-user", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = agent.router.clone().oneshot(request).await.unwrap();
+        let events = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        let compacting = events.find("event: compacting").expect(events);
+        let failed = events
+            .find("event: compacted\ndata: {\"error\":\"the summary failed: no summary today\"}")
+            .expect(events);
+        let counted = events.find("counted").expect(events);
+        assert!(compacting < failed && failed < counted, "{events}");
+        assert!(!events.contains("event: error"), "{events}");
+        let status = agent.ended(id).await;
+        assert_eq!(ending(&status), (Some("end_turn"), None));
+        assert_eq!(used(&status), Some(11_115), "nothing compacted");
+
+        // The next run tries again.
+        assert_eq!(agent.send(id, "count").await, StatusCode::ACCEPTED);
+        let status = agent.ended(id).await;
+        assert_eq!(ending(&status), (Some("end_turn"), None));
+        assert_eq!(used(&status), Some(1115));
+        let messages = agent.messages(id).await;
+        let summaries: Vec<_> = messages
+            .iter()
+            .filter(|message| message["content"][0]["compaction"] == true)
+            .map(|message| message["content"][0]["auto"].clone())
+            .collect();
+        assert_eq!(summaries, [json!(91), json!(111)]);
     }
 
     /// A run a restart cut off ended with an error.
