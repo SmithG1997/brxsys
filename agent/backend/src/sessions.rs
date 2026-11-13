@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, SqliteExecutor};
 
-use brxsys_provider_api::Effort;
+use brxsys_provider_api::{Effort, Usage};
 
 use crate::{
     AppState,
@@ -38,7 +38,8 @@ const RUNNING: &str = "running";
 /// marked safe).
 macro_rules! session_columns {
     () => {
-        "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at"
+        "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
+         context_used, context_window"
     };
 }
 
@@ -56,6 +57,9 @@ pub struct Session {
     approvals: String,
     created_at: String,
     updated_at: String,
+    /// How full its context is, as its last measured reply left it.
+    #[sqlx(flatten)]
+    context: ContextSize,
     /// Whether a reply is on the way.
     #[sqlx(skip)]
     running: bool,
@@ -71,11 +75,51 @@ pub struct ModelChoice {
     pub effort: Option<String>,
 }
 
+/// How full a session's context is, in tokens: the prompt of its last measured request (system
+/// prompt and tools included) and that reply, and the window of the model that answered it. `used`
+/// is null until a reply reports what it took, and again after a compaction; `window` is null also
+/// when the provider doesn't say.
+#[derive(Serialize, FromRow, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextSize {
+    #[sqlx(rename = "context_used")]
+    pub used: Option<i64>,
+    #[sqlx(rename = "context_window")]
+    pub window: Option<i64>,
+}
+
+/// What a stored message changes about its session's [`ContextSize`].
+#[derive(Clone, Copy, Debug)]
+pub enum ContextChange {
+    /// Nothing, e.g. tool results, or a reply whose provider reported no usage: the last known
+    /// size stays.
+    Keep,
+    /// A reply, with the tokens it took and the window of the model that wrote it.
+    Measured { usage: Usage, window: Option<u64> },
+    /// A compaction's summary: the model sees less now, and how much isn't known until it answers.
+    Cleared,
+}
+
+impl ContextChange {
+    /// The session's size after it; `None` when it stays as it was.
+    pub fn size(self) -> Option<ContextSize> {
+        let tokens = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        match self {
+            Self::Keep => None,
+            Self::Measured { usage, window } => Some(ContextSize {
+                used: Some(tokens(usage.context())),
+                window: window.map(tokens),
+            }),
+            Self::Cleared => Some(ContextSize::default()),
+        }
+    }
+}
+
 #[derive(FromRow)]
 struct MessageRow {
     id: i64,
     role: String,
     content: String,
+    usage: Option<String>,
     created_at: String,
 }
 
@@ -88,6 +132,9 @@ pub struct Message {
     /// may have `thinking` and `tool_use` blocks, and a user message may hold only the
     /// `tool_result`s of the reply before it.
     pub content: Value,
+    /// The tokens a reply took, when its provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
     created_at: String,
 }
 
@@ -99,6 +146,10 @@ impl TryFrom<MessageRow> for Message {
             id: row.id,
             role: row.role,
             content: serde_json::from_str(&row.content).map_err(ApiError::internal)?,
+            usage: match row.usage {
+                Some(usage) => Some(serde_json::from_str(&usage).map_err(ApiError::internal)?),
+                None => None,
+            },
             created_at: row.created_at,
         })
     }
@@ -290,7 +341,7 @@ async fn messages(
 
 async fn load_messages<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Vec<Message>, ApiError> {
     let rows: Vec<MessageRow> = sqlx::query_as(
-        "SELECT id, role, content, created_at FROM messages WHERE session_id = ? ORDER BY id",
+        "SELECT id, role, content, usage, created_at FROM messages WHERE session_id = ? ORDER BY id",
     )
     .bind(id)
     .fetch_all(db)
@@ -365,7 +416,7 @@ pub async fn start_turn(
     if approvals_in_effect(&earlier) != approvals {
         content.insert(0, approvals_note(&approvals));
     }
-    let sent = insert_message(&mut *tx, id, "user", &Value::Array(content)).await?;
+    let sent = insert_message(&mut *tx, id, "user", &Value::Array(content), None).await?;
     touch(&mut *tx, id, &sent.created_at).await?;
     tx.commit().await?;
     let messages = [earlier, vec![sent.clone()]].concat();
@@ -609,18 +660,41 @@ fn already_running() -> ApiError {
     ApiError::Conflict("a reply is still on the way".into())
 }
 
-/// Stores a message of a run (a reply, or tool results) and marks the session's activity.
+/// Stores a message of a run (a reply, tool results or a summary) and marks the session's activity
+/// and how full its context is.
 pub async fn store_message(
     db: &sqlx::SqlitePool,
     session: i64,
     role: &str,
     content: &Value,
+    context: ContextChange,
 ) -> Result<Message, ApiError> {
+    let usage = match context {
+        ContextChange::Measured { usage, .. } => Some(usage),
+        ContextChange::Keep | ContextChange::Cleared => None,
+    };
     let mut tx = db.begin().await?;
-    let reply = insert_message(&mut *tx, session, role, content).await?;
+    let reply = insert_message(&mut *tx, session, role, content, usage.as_ref()).await?;
     touch(&mut *tx, session, &reply.created_at).await?;
+    if let Some(size) = context.size() {
+        sqlx::query("UPDATE sessions SET context_used = ?, context_window = ? WHERE id = ?")
+            .bind(size.used)
+            .bind(size.window)
+            .bind(session)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(reply)
+}
+
+/// How full the session's context is (see [`ContextSize`]).
+pub async fn context_size(db: &sqlx::SqlitePool, id: i64) -> Result<ContextSize, ApiError> {
+    sqlx::query_as("SELECT context_used, context_window FROM sessions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(ApiError::NotFound)
 }
 
 /// The session's last activity, which orders the list.
@@ -638,15 +712,18 @@ async fn insert_message<'e>(
     session: i64,
     role: &str,
     content: &Value,
+    usage: Option<&Usage>,
 ) -> Result<Message, ApiError> {
     let content = content.to_string();
+    let usage = usage.map(|usage| serde_json::to_string(usage).expect("usage serializes"));
     let row: MessageRow = sqlx::query_as(
-        "INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)
-         RETURNING id, role, content, created_at",
+        "INSERT INTO messages (session_id, role, content, usage) VALUES (?, ?, ?, ?)
+         RETURNING id, role, content, usage, created_at",
     )
     .bind(session)
     .bind(role)
     .bind(content)
+    .bind(usage)
     .fetch_one(db)
     .await?;
     row.try_into()
@@ -758,6 +835,7 @@ mod tests {
             id: 0,
             role: "user".into(),
             content,
+            usage: None,
             created_at: String::new(),
         }
     }

@@ -509,6 +509,30 @@ body,
   height: 16px;
 }
 
+/* How full the session's context is: a small meter and the share used, beside the settings button. */
+
+.chat-context {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-self: center;
+  align-items: center;
+  gap: 6px;
+  color: var(--bx-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.chat-context--full {
+  color: var(--bx-text-2);
+}
+
+.chat-context-meter {
+  width: 40px;
+  height: 5px;
+}
+
 /* Settings: the composer's settings button opens a bar above it, as wide, with a dropdown per
    setting (provider, model, effort), aligned to the right, where the button is. */
 
@@ -1191,6 +1215,15 @@ body,
 
   .dropdown-button {
     max-width: 100%;
+  }
+
+  /* The share is enough where the composer is narrow; the bar stays for screen readers. */
+  .chat-context-meter {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
 
   .dropdown-value {

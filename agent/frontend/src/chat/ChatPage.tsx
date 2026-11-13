@@ -274,6 +274,10 @@ export function ChatPage() {
             }))
           } else if (event.type === 'answered') {
             updateRun(session, (run) => (run.approval?.id === event.id ? { ...run, approval: null } : run))
+          } else if (event.type === 'usage') {
+            // Shown at once; the list says the same once it's asked again.
+            const context = { used: event.used, window: event.window }
+            setSessions((current) => current && current.map((s) => (s.id === session ? { ...s, context } : s)))
           } else if (event.type === 'error') {
             updateRun(session, (run) => ({ ...run, error: event.message }))
           }
@@ -553,6 +557,7 @@ export function ChatPage() {
             onSend={submit}
             onStop={stop}
             onAnswer={answer}
+            context={activeSession?.context ?? null}
             settings={
               <>
                 <ModelPicker providers={providers} choice={choice} onChoose={choose} />

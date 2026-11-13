@@ -25,6 +25,10 @@ pub struct Model {
     /// list. A provider marks at most one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub small: bool,
+    /// How many tokens the model's context holds: the prompt (system prompt, tools and messages)
+    /// and the reply together. `None` when the provider doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// How hard a model works on an answer: more effort, deeper thinking and more tokens. Providers
@@ -71,7 +75,8 @@ mod tests {
     fn reads_a_model_list() {
         let list: ModelList = serde_json::from_str(
             r#"{"name": "P", "models": [
-                {"id": "a", "name": "A", "efforts": ["low", "ultra", "max"], "default_effort": "max"},
+                {"id": "a", "name": "A", "efforts": ["low", "ultra", "max"], "default_effort": "max",
+                 "context_window": 200000},
                 {"id": "b", "name": "B"}
             ]}"#,
         )
@@ -82,6 +87,10 @@ mod tests {
         );
         assert_eq!(list.models[0].default_effort, Some(Effort::Max));
         assert!(list.models[1].efforts.is_empty());
+        assert_eq!(list.models[0].context_window, Some(200_000));
+        assert_eq!(list.models[1].context_window, None);
+        let written = serde_json::to_value(&list.models[1]).unwrap();
+        assert!(written.get("context_window").is_none(), "{written}");
         assert_eq!(Effort::parse("xhigh"), Some(Effort::Xhigh));
         assert_eq!(Effort::parse("unknown"), None);
     }

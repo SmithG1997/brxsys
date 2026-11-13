@@ -24,10 +24,17 @@ export type Model = {
   /** Lowest first; empty when the model has none. */
   efforts: Effort[]
   default_effort: Effort | null
+  /** How many tokens its context holds; left out when the provider doesn't say. */
+  context_window?: number
 }
 
 /** What a session talks to. */
 export type ModelChoice = { provider: string; model: string; effort: Effort | null }
+
+/** How full a session's context is, in tokens, as its last measured reply left it: the whole prompt
+ * (system prompt and tools included) and that reply. `used` is null until a reply reports it, and
+ * again after a compaction; `window` is that model's, null when its provider doesn't say. */
+export type ContextSize = { used: number | null; window: number | null }
 
 /** How readily a session's agent asks for approval before a tool call. */
 export type Approvals = 'normal' | 'relaxed'
@@ -49,6 +56,7 @@ export type Session = {
   running: boolean
   /** Whether its run waits for the user to approve a tool call. */
   waiting: boolean
+  context: ContextSize
 }
 
 export type TextBlock = {
@@ -81,10 +89,15 @@ export type ContentBlock =
   | ToolResultBlock
   | { type: 'unknown'; [key: string]: unknown }
 
+/** The tokens a reply took, as its provider reported them. */
+export type Usage = { input: number; output: number; cache_read: number; cache_write: number }
+
 export type Message = {
   id: number
   role: 'user' | 'assistant'
   content: ContentBlock[]
+  /** On replies whose provider said what they took. */
+  usage?: Usage
   created_at: string
 }
 
@@ -104,6 +117,8 @@ export type RunEvent =
   | { type: 'tool_start'; id: string }
   /** A call's result as soon as it has one; stored with the others when the reply's calls are done. */
   | { type: 'tool_result'; id: string; content: TextBlock[]; is_error: boolean }
+  /** How full the context is now: after a reply that said what it took, or a compaction. */
+  | ({ type: 'usage' } & ContextSize)
   | { type: 'error'; message: string }
   | { type: 'done' }
 
