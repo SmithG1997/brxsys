@@ -152,6 +152,16 @@ body,
   min-height: 0;
 }
 
+/* The board, and on phones the column tabs above it. */
+.board-area {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--bx-space-3);
+  min-width: 0;
+  min-height: 0;
+}
+
 /* The board scrolls sideways; each column scrolls its own tasks. */
 .board {
   display: flex;
@@ -414,6 +424,81 @@ body,
 .activity-empty {
   font-size: var(--bx-text-tiny);
   color: var(--bx-text-3);
+}
+
+/* Only on narrow frames or touch screens (see the end of this file). */
+.drawer-button,
+.board-more,
+.column-tabs,
+.card-more {
+  display: none;
+}
+
+/* A card's "⋯": over its top right corner, so the card keeps its layout. */
+.card-more.bx-icon-button {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 28px;
+  height: 28px;
+}
+
+.card-move .bx-modal-description {
+  overflow-wrap: anywhere;
+}
+
+.card-move .tree-menu-option .lucide {
+  color: var(--bx-accent-text);
+}
+
+/* The columns as tabs above the board, on phones. */
+.column-tabs {
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.column-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  max-width: 70%;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--bx-surface-2);
+  color: var(--bx-text-2);
+  font: inherit;
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.column-tab--on {
+  background: var(--bx-accent-soft);
+  color: var(--bx-accent-text);
+}
+
+.column-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.column-tab-count {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+  font-variant-numeric: tabular-nums;
+}
+
+.column-tab--on .column-tab-count {
+  color: inherit;
 }
 
 /* Task page: a task in place of the board, as the T1–T3 designs in Penpot. */
@@ -2413,4 +2498,252 @@ body,
   color: var(--bx-text-2);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* Touch screens have no hover or drag and drop: each card has a "⋯" that moves it to another column. */
+@media (hover: none), (pointer: coarse) {
+  .card-more {
+    display: inline-flex;
+  }
+
+  .card-open {
+    padding-right: 38px;
+  }
+}
+
+/*
+ * Tablets and narrow frames: the sidebar is a drawer from the left, opened by the board header's
+ * button. Nothing but the board's own scroller is wider than the frame.
+ */
+@media (width < 960px) {
+  .app {
+    padding: 12px;
+  }
+
+  .main {
+    padding: 0;
+  }
+
+  .drawer-button {
+    display: inline-flex;
+    flex: none;
+  }
+
+  /* The actions go under the name when they'd squeeze it. */
+  .board-header {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .board-heading {
+    flex-basis: 160px;
+  }
+
+  .board-actions {
+    margin-left: auto;
+  }
+
+  .board-header--empty {
+    flex: none;
+  }
+
+  .kb-sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    width: min(300px, 85vw);
+    padding: max(14px, env(safe-area-inset-top)) 8px max(14px, env(safe-area-inset-bottom))
+      max(8px, env(safe-area-inset-left));
+    border-radius: 0;
+    box-shadow: var(--bx-shadow-overlay);
+    transform: translateX(-100%);
+    /* Hidden when closed, so its rows aren't reached with Tab; after the slide, when closing. */
+    visibility: hidden;
+    transition:
+      transform 200ms ease-out,
+      visibility 0s 200ms;
+  }
+
+  .kb-sidebar--open {
+    transform: none;
+    visibility: visible;
+    transition: transform 200ms ease-out;
+  }
+
+  .kb-sidebar:focus {
+    outline: 0;
+  }
+
+  /* When the frame is too short for the column's header and add form (a phone in landscape, an
+     open keyboard), the whole column scrolls, so the form can always be reached. */
+  .column {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 19;
+    background: var(--bx-backdrop);
+  }
+}
+
+@media (width < 960px) and (prefers-reduced-motion: reduce) {
+  .kb-sidebar,
+  .kb-sidebar--open {
+    transition: none;
+  }
+}
+
+/*
+ * Phones: one column nearly the screen's width at a time, snapping into place as the board scrolls
+ * sideways, with the columns as tabs above it. The header keeps the board's name and "New task";
+ * its other actions are in a "⋯" menu.
+ */
+@media (width < 640px) {
+  .app {
+    padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom))
+      max(8px, env(safe-area-inset-left));
+  }
+
+  .main {
+    gap: var(--bx-space-3);
+  }
+
+  .board-header {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .board-heading {
+    flex-basis: 0;
+  }
+
+  .board-header .board-tile--large {
+    display: none;
+  }
+
+  .board-heading h1 {
+    overflow: hidden;
+    font-size: var(--bx-text-h3);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .board-heading p {
+    display: none;
+  }
+
+  .board-actions {
+    gap: 6px;
+  }
+
+  .board-actions > .bx-pill {
+    display: none;
+  }
+
+  .board-action-wide {
+    display: none;
+  }
+
+  .board-more {
+    display: inline-flex;
+  }
+
+  .column-tabs {
+    display: flex;
+  }
+
+  .board {
+    scroll-snap-type: x mandatory;
+    padding-bottom: 0;
+    align-items: stretch;
+  }
+
+  /* No wider than that, whatever a card holds (a long word or link wraps or is cut off). */
+  .column {
+    flex-basis: calc(100% - 28px);
+    min-width: 0;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+  }
+
+  /* The column's tasks scroll, its add form stays under them (also with the keyboard open). */
+  .column-cards {
+    flex: 0 1 auto;
+  }
+
+  .column-add,
+  .new-card {
+    flex: none;
+  }
+
+  /* The activity panel takes the board's place rather than squeezing it. */
+  .workspace:has(.activity) .board-area {
+    display: none;
+  }
+
+  .activity {
+    flex: 1;
+  }
+}
+
+/*
+ * Short frames (a phone in landscape, an open on-screen keyboard): a column's cards don't get a
+ * scroller of their own squeezed to a few pixels. The column scrolls as a whole, header, cards and
+ * add form, and the column tabs make room while a task is being added. The board header stays on
+ * one line, with its actions in the "⋯" menu as on phones, and the add form's field is shorter.
+ */
+@media (width < 960px) and (height < 480px) {
+  .board-header {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .board-heading {
+    flex-basis: 0;
+  }
+
+  .board-header .board-tile--large,
+  .board-heading p,
+  .board-actions > .bx-pill,
+  .board-action-wide {
+    display: none;
+  }
+
+  .board-heading h1 {
+    overflow: hidden;
+    font-size: var(--bx-text-h3);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .board-more {
+    display: inline-flex;
+  }
+
+  .board {
+    padding-bottom: 0;
+  }
+
+  .new-card textarea.bx-textarea {
+    min-height: 0;
+  }
+
+  .column-cards {
+    flex: none;
+    overflow-y: visible;
+  }
+
+  .column-add,
+  .new-card {
+    flex: none;
+  }
+
+  .board-area:has(.new-card) .column-tabs {
+    display: none;
+  }
 }

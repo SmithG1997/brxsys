@@ -160,32 +160,123 @@
   font-size: var(--bx-text-tiny);
 }
 
-/* The row's actions take the place of its meta while it's hovered or focused from the keyboard. */
-.tree-actions {
+/* The row's actions take the place of its meta while it's hovered or focused from the keyboard.
+   Touch screens have no hover: a "⋯" button, always there, opens them as a menu instead. */
+.tree-actions,
+.tree-more {
   display: none;
   flex-shrink: 0;
 }
 
-.tree-row:hover .tree-actions,
 .tree-row:has(:focus-visible) .tree-actions,
 .tree-row:focus-visible .tree-actions {
   display: inline-flex;
 }
 
-.tree-row:hover .tree-meta,
 .tree-row:has(:focus-visible) .tree-meta,
 .tree-row:focus-visible .tree-meta {
   display: none;
 }
 
-.tree-actions .bx-icon-button {
+@media (hover: hover) {
+  .tree-row:hover .tree-actions {
+    display: inline-flex;
+  }
+
+  .tree-row:hover .tree-meta {
+    display: none;
+  }
+}
+
+/* The same devices as the cards' "⋯" (index.css). */
+@media (hover: none), (pointer: coarse) {
+  .tree-more {
+    display: inline-flex;
+  }
+
+  .tree-row:has(:focus-visible) .tree-more,
+  .tree-row:focus-visible .tree-more {
+    display: none;
+  }
+
+  /* Dragging needs a mouse: the menu's "Move to…" moves things here. */
+  .kb-sidebar-hint {
+    display: none;
+  }
+}
+
+.tree-actions .bx-icon-button,
+.tree-more .bx-icon-button {
   width: 24px;
   height: 24px;
 }
 
-.tree-actions .bx-icon-button .lucide {
+.tree-actions .bx-icon-button .lucide,
+.tree-more .bx-icon-button .lucide {
   width: 13px;
   height: 13px;
+}
+
+/* The menus of a row: its actions, and the folders to move it to. */
+.tree-menu-list {
+  display: grid;
+  /* Long or deeply nested names shrink to an ellipsis instead of widening the sheet. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tree-menu-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--bx-text);
+  font: inherit;
+  font-size: var(--bx-text-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-menu-option:hover:not(:disabled) {
+  background: var(--bx-surface-2);
+}
+
+.tree-menu-option:disabled {
+  color: var(--bx-text-3);
+  cursor: default;
+}
+
+.tree-menu-option .lucide {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-text-2);
+}
+
+.tree-menu-option--danger,
+.tree-menu-option--danger .lucide {
+  color: var(--bx-rose);
+}
+
+.tree-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tree-menu .bx-modal-title,
+.tree-move .bx-modal-description {
+  overflow-wrap: anywhere;
 }
 
 .tree-input {
@@ -224,3 +315,10 @@
   background: var(--bx-accent-soft);
 }
 
+
+/* iOS zooms in on a focused field under 16px. */
+@media (width < 640px), (pointer: coarse) {
+  .tree-input {
+    font-size: 16px;
+  }
+}
