@@ -44,6 +44,8 @@ export type SessionTreeProps = {
   onDelete: (item: Item) => void
   /** Moves an item into a folder, or to the top of the tree (`null`). */
   onMove: (item: Item, folder: number | null) => void
+  /** Whether the tree is open as a drawer (narrow frames). Closing it closes its menus too. */
+  drawerOpen?: boolean
   id?: string
   className?: string
 }
@@ -62,6 +64,17 @@ export function SessionTree(props: SessionTreeProps) {
   /** The item a folder is being picked for, without dragging it. */
   const [moving, setMoving] = useState<Item | null>(null)
   const now = useNow()
+
+  // The menus are dialogs above the drawer: when the drawer goes (Back, the backdrop), they go
+  // with it, so nothing acts on a tree that isn't shown.
+  const [wasOpen, setWasOpen] = useState(props.drawerOpen)
+  if (wasOpen !== props.drawerOpen) {
+    setWasOpen(props.drawerOpen)
+    if (!props.drawerOpen) {
+      setMenu(null)
+      setMoving(null)
+    }
+  }
 
   const tree = useMemo(() => buildTree(folders, sessions), [folders, sessions])
 
@@ -304,6 +317,7 @@ export function SessionTree(props: SessionTreeProps) {
       <Modal
         open={moving !== null}
         onClose={() => setMoving(null)}
+        className="tree-move"
         icon={<FolderInput />}
         title="Move to…"
         description={nameOf(moving)}

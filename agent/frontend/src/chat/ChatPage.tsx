@@ -442,6 +442,7 @@ export function ChatPage() {
         <SessionTree
           id={drawerId}
           className={cx(drawerOpen && 'chat-sidebar--open')}
+          drawerOpen={drawerOpen}
           folders={folders}
           sessions={sessions}
           selected={active}

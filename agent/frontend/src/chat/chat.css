@@ -267,6 +267,8 @@ body,
 /* The menus of a row: its actions, and the folders to move it to. */
 .tree-menu-list {
   display: grid;
+  /* Long or deeply nested names shrink to an ellipsis instead of widening the sheet. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 0;
   padding: 0;
@@ -316,7 +318,8 @@ body,
   text-overflow: ellipsis;
 }
 
-.tree-menu .bx-modal-title {
+.tree-menu .bx-modal-title,
+.tree-move .bx-modal-description {
   overflow-wrap: anywhere;
 }
 
