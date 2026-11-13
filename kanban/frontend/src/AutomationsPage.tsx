@@ -314,12 +314,18 @@ function LinkSettings({ draft, columns, onChange, onSelect, id }: ConfigProps & 
   )
 }
 
+/** A whole number in [min, max], or null. An empty field is not 0 (`Number('')` is). */
+function parseWhole(text: string, min: number, max: number): number | null {
+  if (!text.trim()) return null
+  const n = Number(text)
+  return Number.isInteger(n) && n >= min && n <= max ? n : null
+}
+
 /** A whole number field, kept while typing and set when it's in range. */
 function NumberField({ label, value, min, max, onSet }: { label: string; value: number; min: number; max: number; onSet: (n: number) => void }) {
   const [text, setText] = useState(String(value))
   useEffect(() => setText(String(value)), [value])
-  const n = Number(text)
-  const valid = Number.isInteger(n) && n >= min && n <= max
+  const valid = parseWhole(text, min, max) !== null
   return (
     <Field label={label} error={valid ? undefined : `A whole number from ${min} to ${max}.`}>
       <Input
@@ -331,8 +337,8 @@ function NumberField({ label, value, min, max, onSet }: { label: string; value: 
         invalid={!valid}
         onChange={(event) => {
           setText(event.target.value)
-          const next = Number(event.target.value)
-          if (Number.isInteger(next) && next >= min && next <= max) onSet(next)
+          const next = parseWhole(event.target.value, min, max)
+          if (next !== null) onSet(next)
         }}
         onBlur={() => setText(String(value))}
       />
