@@ -295,6 +295,11 @@ export function ChatPage() {
   // them, so both are kept.
   const activeUpdated = activeSession?.updated_at
   const seenUpdate = useRef<{ session: number; at: string } | null>(null)
+  /** The messages shown, for telling which ones a fetch brings that weren't. */
+  const shownMessages = useRef(loaded)
+  useEffect(() => {
+    shownMessages.current = loaded
+  }, [loaded])
   useEffect(() => {
     if (active === null || activeUpdated === undefined || loadedSession !== active) return
     const seen = seenUpdate.current
@@ -302,19 +307,27 @@ export function ChatPage() {
     if (seen?.session !== active || seen.at === activeUpdated) return
     let cancelled = false
     api.messages(active).then(
-      (fetched) =>
-        !cancelled &&
+      (fetched) => {
+        if (cancelled) return
+        const shown = shownMessages.current
+        const known = new Set(shown?.session === active ? (shown.messages ?? []).map((message) => message.id) : [])
         setLoaded((current) =>
           current?.session === active && current.messages
             ? { ...current, messages: mergeMessages(current.messages, fetched) }
             : current,
-        ),
+        )
+        // Messages this page didn't follow came with a run of their own, newer than the one whose
+        // state is kept: e.g. a package's run that answered after this page's reply failed.
+        if (fetched.some((message) => !known.has(message.id))) {
+          updateRun(active, (run) => (run.running ? run : IDLE))
+        }
+      },
       () => {},
     )
     return () => {
       cancelled = true
     }
-  }, [active, activeUpdated, loadedSession])
+  }, [active, activeUpdated, loadedSession, updateRun])
 
   /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
   const submit = (text: string): boolean => {
