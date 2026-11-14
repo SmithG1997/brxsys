@@ -1,0 +1,175 @@
+import { Banner, Button, Card, CardHeader, EmptyState, Field, Input, useToast } from '@brxsys/ui-kit'
+import { LockKeyhole } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useState, useSyncExternalStore, type FormEvent } from 'react'
+import { api, type Settings } from './api'
+import { session } from './session'
+
+type Limit = keyof Settings
+
+/** The limits in the page's order, with the default an empty field stands for (the backend's). */
+const LIMITS: readonly { key: Limit; label: string; fallback: number }[] = [
+  { key: 'max_subagents_per_session', label: 'Subagents per session', fallback: 3 },
+  { key: 'max_subagents', label: 'Subagents in total', fallback: 6 },
+]
+
+const DESCRIPTION =
+  'How many subagents may run at once. A session that would go over a limit is told to wait until one of its subagents finishes. Leave a field empty for the default.'
+
+type Drafts = Record<Limit, string>
+
+const draftsOf = (settings: Settings): Drafts => ({
+  max_subagents_per_session: String(settings.max_subagents_per_session),
+  max_subagents: String(settings.max_subagents),
+})
+
+/** A field's value: its default when empty, null when it isn't a whole number of at least 1. */
+function parse(draft: string, fallback: number): number | null {
+  const trimmed = draft.trim()
+  if (trimmed === '') return fallback
+  if (!/^\d+$/.test(trimmed)) return null
+  const value = Number(trimmed)
+  return Number.isSafeInteger(value) && value >= 1 ? value : null
+}
+
+/** The settings page the system shows in the agent's settings (`/settings`): the subagent limits. */
+export function SettingsPage() {
+  const state = useSyncExternalStore(session.subscribe, session.getState)
+  const anonymous = state.status === 'anonymous'
+
+  if (anonymous) {
+    return (
+      <main className="page-message">
+        <EmptyState
+          icon={<LockKeyhole />}
+          title="Open the settings in brxsys"
+          description="They need to know who you are, which the system tells them."
+        />
+      </main>
+    )
+  }
+  return (
+    <div className="settings">
+      <Card>
+        <CardHeader title="Subagents" description={DESCRIPTION} />
+        <LimitsForm />
+      </Card>
+    </div>
+  )
+}
+
+function LimitsForm() {
+  const toast = useToast()
+  const [settings, setSettings] = useState<Settings | null>(null)
+  const [drafts, setDrafts] = useState<Drafts | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    let current = true
+    api
+      .settings()
+      .then((loaded) => {
+        if (!current) return
+        setSettings(loaded)
+        setDrafts(draftsOf(loaded))
+      })
+      .catch((err: unknown) => current && setLoadError(err instanceof Error ? err.message : String(err)))
+    return () => {
+      current = false
+    }
+  }, [attempt])
+
+  const retry = useCallback(() => {
+    setLoadError(null)
+    setAttempt((n) => n + 1)
+  }, [])
+
+  if (loadError) {
+    return (
+      <Banner
+        className="settings-banner"
+        title="Couldn't load the settings"
+        actions={<Button onClick={retry}>Try again</Button>}
+      >
+        {loadError}
+      </Banner>
+    )
+  }
+  if (!settings || !drafts) return null
+
+  const values = Object.fromEntries(LIMITS.map(({ key, fallback }) => [key, parse(drafts[key], fallback)])) as Record<
+    Limit,
+    number | null
+  >
+  const valid = LIMITS.every(({ key }) => values[key] !== null)
+  const changed = LIMITS.some(({ key }) => values[key] !== settings[key])
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!valid || !changed || saving) return
+    setSaving(true)
+    try {
+      const saved = await api.updateSettings(values as Settings)
+      setSettings(saved)
+      setDrafts(draftsOf(saved))
+      setSaveError(null)
+      toast({ tone: 'green', message: 'Saved' })
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const perSession = values.max_subagents_per_session
+  const total = values.max_subagents
+  const hints: Record<Limit, string> = {
+    max_subagents_per_session:
+      perSession !== null && total !== null && perSession > total
+        ? `The total limit of ${total} comes first.`
+        : 'Running at once in one session.',
+    max_subagents: 'Running at once across all sessions.',
+  }
+
+  return (
+    <form className="settings-form" noValidate onSubmit={(event) => void submit(event)}>
+      {LIMITS.map(({ key, label, fallback }) => {
+        const value = values[key]
+        return (
+          <Field
+            key={key}
+            label={label}
+            hint={hints[key]}
+            error={value === null ? `A whole number of at least 1, or empty for the default (${fallback}).` : undefined}
+          >
+            <Input
+              // Text rather than a number input: a number input reports what it can't parse as empty,
+              // which would read as "the default" instead of showing the error.
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              aria-label={label}
+              placeholder={`Default: ${fallback}`}
+              value={drafts[key]}
+              invalid={value === null}
+              trailing={drafts[key].trim() === '' || value === null ? undefined : value === 1 ? 'agent' : 'agents'}
+              onChange={(event) => setDrafts({ ...drafts, [key]: event.target.value })}
+            />
+          </Field>
+        )
+      })}
+      {saveError && (
+        <Banner className="settings-banner" title="Couldn't save the settings">
+          {saveError}
+        </Banner>
+      )}
+      <div className="settings-actions">
+        <Button type="submit" variant="primary" loading={saving} disabled={!valid || !changed || saving}>
+          Save
+        </Button>
+      </div>
+    </form>
+  )
+}

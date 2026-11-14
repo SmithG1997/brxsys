@@ -79,3 +79,40 @@ async fn update(
     .await?;
     Ok(Json(load(&state.db).await?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    /// Changed limits outlast a restart: opening the db again (and running the migrations) keeps
+    /// them rather than going back to the defaults.
+    #[tokio::test]
+    async fn survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let pool = db::open(&path).await.unwrap();
+        assert_eq!(
+            load(&pool).await.unwrap(),
+            Settings {
+                max_subagents_per_session: 3,
+                max_subagents: 6
+            }
+        );
+        sqlx::query("UPDATE settings SET max_subagents_per_session = 1, max_subagents = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let pool = db::open(&path).await.unwrap();
+        assert_eq!(
+            load(&pool).await.unwrap(),
+            Settings {
+                max_subagents_per_session: 1,
+                max_subagents: 9
+            }
+        );
+        pool.close().await;
+    }
+}
