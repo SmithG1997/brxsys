@@ -373,6 +373,7 @@ mod tests {
                                 default_effort: None,
                                 small: false,
                                 context_window: Some(10_000),
+                                hint: None,
                             },
                             Model {
                                 id: "fake-2".into(),
@@ -381,6 +382,7 @@ mod tests {
                                 default_effort: None,
                                 small: false,
                                 context_window: None,
+                                hint: None,
                             },
                         ],
                     })
@@ -1055,6 +1057,7 @@ mod tests {
                     default_effort: None,
                     small: false,
                     context_window: None,
+                    hint: None,
                 })
                 .collect(),
         }

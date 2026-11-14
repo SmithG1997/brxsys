@@ -34,7 +34,11 @@ export function ModelPicker({ providers, choice, onChoose }: ModelPickerProps) {
       <Dropdown
         label="Model"
         value={model.id}
-        options={provider.models.map((model) => ({ value: model.id, label: model.name }))}
+        options={provider.models.map((model) => ({
+          value: model.id,
+          label: model.name,
+          title: model.hint,
+        }))}
         onChange={(id) => {
           const next = provider.models.find((model) => model.id === id)
           if (next) onChoose(withEffort(provider.id, next, choice.effort))

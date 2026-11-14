@@ -34,11 +34,30 @@ pub struct Model {
         deserialize_with = "lenient_count"
     )]
     pub context_window: Option<u64>,
+    /// One short sentence on what the model is good for, for a model choosing between models,
+    /// e.g. "Strongest; slow and costly. For hard reasoning, design and tricky bugs." `None` when
+    /// the provider doesn't say, or sends an empty or odd value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_hint"
+    )]
+    pub hint: Option<String>,
 }
 
 /// A count, or `None` for anything else (a string, a negative or fractional number, null).
 fn lenient_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)?.as_u64())
+}
+
+/// A text with something in it, trimmed, or `None` for anything else (an empty or blank string, a
+/// number, null).
+fn lenient_hint<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_owned))
 }
 
 /// How hard a model works on an answer: more effort, deeper thinking and more tokens. Providers
@@ -114,5 +133,27 @@ mod tests {
         .unwrap();
         assert!(odd.models.iter().all(|model| model.context_window.is_none()));
         assert_eq!(Effort::parse("unknown"), None);
+    }
+
+    #[test]
+    fn reads_hints_and_lists_without_them() {
+        let list: ModelList = serde_json::from_str(
+            r#"{"name": "P", "models": [
+                {"id": "a", "name": "A", "hint": " Strongest; slow and costly. "},
+                {"id": "b", "name": "B", "small": true},
+                {"id": "c", "name": "C", "hint": ""},
+                {"id": "d", "name": "D", "hint": 3},
+                {"id": "e", "name": "E", "hint": null}
+            ]}"#,
+        )
+        .unwrap();
+        let hints: Vec<_> = list.models.iter().map(|m| m.hint.as_deref()).collect();
+        assert_eq!(hints, [Some("Strongest; slow and costly."), None, None, None, None]);
+        assert!(list.models[1].small);
+
+        let written = serde_json::to_value(&list.models[0]).unwrap();
+        assert_eq!(written["hint"], "Strongest; slow and costly.");
+        let written = serde_json::to_value(&list.models[1]).unwrap();
+        assert!(written.get("hint").is_none(), "{written}");
     }
 }

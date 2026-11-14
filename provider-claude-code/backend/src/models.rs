@@ -8,12 +8,37 @@ use brxsys_provider_api::{Effort, MODELS_PATH, Model, ModelList};
 use crate::AppState;
 
 /// Every current model takes all five levels; the defaults are the models' own. The context
-/// windows are the standard ones, in tokens.
-const MODELS: [(&str, &str, Effort, u64); 4] = [
-    ("claude-opus-5-5", "Claude Opus 5.5", Effort::Medium, 200_000),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5", Effort::High, 200_000),
-    ("claude-fable-5-1", "Claude Fable 5.1", Effort::High, 200_000),
-    ("claude-haiku-5-5", "Claude Haiku 5.5", Effort::Medium, 200_000),
+/// windows are the standard ones, in tokens. The hints tell a model choosing between models (e.g.
+/// for a subagent) what each is good for.
+const MODELS: [(&str, &str, Effort, u64, &str); 4] = [
+    (
+        "claude-opus-5-5",
+        "Claude Opus 5.5",
+        Effort::Medium,
+        200_000,
+        "Strongest; slowest and costliest. For hard reasoning, design and tricky bugs.",
+    ),
+    (
+        "claude-sonnet-5-5",
+        "Claude Sonnet 5.5",
+        Effort::High,
+        200_000,
+        "Strong all-rounder, faster and cheaper than Opus. For most coding and everyday work.",
+    ),
+    (
+        "claude-fable-5-1",
+        "Claude Fable 5.1",
+        Effort::High,
+        200_000,
+        "Made for writing. For stories, prose and text with a voice of its own.",
+    ),
+    (
+        "claude-haiku-5-5",
+        "Claude Haiku 5.5",
+        Effort::Medium,
+        200_000,
+        "Quick and cheap. For simple, well-defined jobs such as lookups, summaries and sorting.",
+    ),
 ];
 /// The one marked small.
 const SMALL: &str = "claude-haiku-5-5";
@@ -31,23 +56,46 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn list(State(state): State<AppState>) -> Json<ModelList> {
-    let models = if state.account.signed_in() {
+    Json(model_list(state.account.signed_in()))
+}
+
+fn model_list(signed_in: bool) -> ModelList {
+    let models = if signed_in {
         MODELS
             .iter()
-            .map(|&(id, name, default_effort, context_window)| Model {
+            .map(|&(id, name, default_effort, context_window, hint)| Model {
                 id: id.into(),
                 name: name.into(),
                 efforts: Effort::ALL.to_vec(),
                 default_effort: Some(default_effort),
                 small: id == SMALL,
                 context_window: Some(context_window),
+                hint: Some(hint.into()),
             })
             .collect()
     } else {
         Vec::new()
     };
-    Json(ModelList {
+    ModelList {
         name: "Claude Code".into(),
         models,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_every_model_with_a_hint() {
+        let list = model_list(true);
+        assert_eq!(list.models.len(), MODELS.len());
+        for model in &list.models {
+            let hint = model.hint.as_deref().unwrap_or_default();
+            assert!(!hint.trim().is_empty(), "{} has no hint", model.id);
+        }
+        let written = serde_json::to_value(&list).unwrap();
+        assert!(written["models"][0]["hint"].is_string(), "{written}");
+        assert!(model_list(false).models.is_empty());
+    }
 }
