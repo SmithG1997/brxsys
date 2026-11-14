@@ -12,6 +12,7 @@ import { SettingsPage } from './pages/SettingsPage'
 import { parsePackageSettingsPath } from './pages/settings/package/sections'
 import { SETTINGS_SECTIONS } from './pages/settings/sections'
 import { usePath, useUrl } from './router'
+import { useThemeColor } from './themeColor'
 
 function Page({ path, url }: { path: string; url: string }) {
   if (path === '/') return <HomePage />
@@ -30,6 +31,7 @@ function App() {
   const { status } = useAuth()
   const path = usePath()
   const url = useUrl()
+  useThemeColor()
 
   switch (status) {
     case 'loading':

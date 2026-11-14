@@ -7,6 +7,18 @@
       name="viewport"
       content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"
     />
+    <!-- Installable as an app ("Add to Home Screen" / "Install app"), opening without browser bars. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="brxsys" />
+    <!-- iOS: the standard status bar (dark text on light, light on dark) above the page. The
+         translucent style would put white text over the light theme's top bar. -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <!-- The page background (--bx-bg) of each theme; themeColor.ts follows a theme picked in the app. -->
+    <meta name="theme-color" content="#f6f2ec" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#17151c" media="(prefers-color-scheme: dark)" />
     <title>brxsys</title>
   </head>
   <body>
