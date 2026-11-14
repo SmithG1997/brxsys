@@ -17,6 +17,16 @@ const DESCRIPTION =
 
 type Drafts = Record<Limit, string>
 
+/**
+ * The fields' text, and for each field how often the user edited it since it was loaded or saved (0: not
+ * edited). Save sends the edited fields, even one whose value equals what the page loaded: another tab
+ * may have changed it since, and the user wants their value back. The count tells edits made while a
+ * save was on its way from the ones it sent.
+ */
+type Form = { drafts: Drafts; edits: Record<Limit, number> }
+
+const NO_EDITS: Record<Limit, number> = { max_subagents_per_session: 0, max_subagents: 0 }
+
 const draftsOf = (settings: Settings): Drafts => ({
   max_subagents_per_session: String(settings.max_subagents_per_session),
   max_subagents: String(settings.max_subagents),
@@ -59,8 +69,7 @@ export function SettingsPage() {
 
 function LimitsForm() {
   const toast = useToast()
-  const [settings, setSettings] = useState<Settings | null>(null)
-  const [drafts, setDrafts] = useState<Drafts | null>(null)
+  const [form, setForm] = useState<Form | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -72,8 +81,7 @@ function LimitsForm() {
       .settings()
       .then((loaded) => {
         if (!current) return
-        setSettings(loaded)
-        setDrafts(draftsOf(loaded))
+        setForm({ drafts: draftsOf(loaded), edits: NO_EDITS })
       })
       .catch((err: unknown) => current && setLoadError(err instanceof Error ? err.message : String(err)))
     return () => {
@@ -97,34 +105,40 @@ function LimitsForm() {
       </Banner>
     )
   }
-  if (!settings || !drafts) return null
+  if (!form) return null
+  const { drafts, edits } = form
 
   const values = Object.fromEntries(LIMITS.map(({ key, fallback }) => [key, parse(drafts[key], fallback)])) as Record<
     Limit,
     number | null
   >
   const valid = LIMITS.every(({ key }) => values[key] !== null)
-  const changed = LIMITS.some(({ key }) => values[key] !== settings[key])
+  const changed = LIMITS.some(({ key }) => edits[key] > 0)
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!valid || !changed || saving) return
-    // Only the limits the user changed: another tab may have changed the others since this page loaded.
+    // Only the limits the user edited: another tab may have changed the others since this page loaded.
     const changes: Partial<Settings> = {}
     for (const { key } of LIMITS) {
       const value = values[key]
-      if (value !== null && value !== settings[key]) changes[key] = value
+      if (value !== null && edits[key] > 0) changes[key] = value
     }
-    const sent = drafts
+    const sent = edits
     setSaving(true)
     try {
       const saved = await api.updateSettings(changes)
-      setSettings(saved)
-      // Show the saved values, but keep what the user typed while the save was on its way.
+      // Show the saved values, but keep what the user typed while the save was on its way (unless it's
+      // what was saved).
       const fresh = draftsOf(saved)
-      setDrafts((current) => {
-        const next = { ...fresh }
-        if (current) for (const { key } of LIMITS) if (current[key] !== sent[key]) next[key] = current[key]
+      setForm((current) => {
+        const next: Form = { drafts: { ...fresh }, edits: { ...NO_EDITS } }
+        if (current)
+          for (const { key } of LIMITS)
+            if (current.edits[key] !== sent[key] && current.drafts[key] !== fresh[key]) {
+              next.drafts[key] = current.drafts[key]
+              next.edits[key] = current.edits[key]
+            }
         return next
       })
       setSaveError(null)
@@ -170,8 +184,13 @@ function LimitsForm() {
               trailing={drafts[key].trim() === '' || value === null ? undefined : value === 1 ? 'agent' : 'agents'}
               onChange={(event) => {
                 const text = event.target.value
-                setDrafts((current) => current && { ...current, [key]: text })
+                setForm((current) => current && { ...current, drafts: { ...current.drafts, [key]: text } })
               }}
+              // Count every edit, also one that types over the value with the same text (React's onChange
+              // skips those): it's how a stale page sets a limit back to the value it loaded.
+              onInput={() =>
+                setForm((current) => current && { ...current, edits: { ...current.edits, [key]: current.edits[key] + 1 } })
+              }
             />
           </Field>
         )
