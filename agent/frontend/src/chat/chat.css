@@ -1332,3 +1332,17 @@ body,
     height: 40px;
   }
 }
+
+/* Very short screens (a small phone with its keyboard open): the text box gives the conversation
+   more of the little room there is. */
+@media (height < 360px) {
+  .chat-input {
+    margin-top: 4px;
+  }
+
+  .chat-composer-input {
+    max-height: min(200px, 25vh);
+    max-height: min(200px, 25dvh);
+    margin: 4px 0;
+  }
+}

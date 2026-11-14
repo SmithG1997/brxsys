@@ -65,6 +65,12 @@ const SETTLE_WINDOW = 500
 /** Keys that scroll the list when it (or something in it) has the focus. */
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
 
+/** Whether keys pressed in this element edit text rather than scroll the page. */
+function editable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return target.isContentEditable || target.matches('textarea, input, select')
+}
+
 /** Whether the list was scrolled up from where it was last, and not just pulled back to its end
  * because it got shorter or taller. */
 function scrolledUp(element: HTMLElement, lastTop: number): boolean {
@@ -103,12 +109,16 @@ export function Conversation({
   const stuck = useRef(true)
   /** Where the list was scrolled last, to tell the user scrolling up from the list growing. */
   const lastTop = useRef(0)
+  /** How tall the list was then: when it changed since, so did the scroll, by the browser. */
+  const lastHeight = useRef(0)
   /** When the user last wheeled, touched or clicked the list, or pressed a key that scrolls. */
   const lastInput = useRef(-Infinity)
   /** When the list last followed its end. */
   const lastFollow = useRef(-Infinity)
   /** A finger is on the list: following now would fight it. */
   const touching = useRef(false)
+  /** A mouse button is down on the list, e.g. holding its scrollbar's thumb: a scroll is theirs. */
+  const pressing = useRef(false)
   /** A fold in the list was opened or closed by the user: its growth isn't followed. */
   const toggled = useRef(false)
   /** Shows the button that jumps to the end. */
@@ -116,9 +126,16 @@ export function Conversation({
 
   /** Whether a scroll now is the user's. Right after following, only with their input: the
    * browser may scroll the list on its own then, and that mustn't stop it following. */
-  const byUser = useCallback(() => {
+  const byUser = useCallback((element: HTMLElement) => {
     const now = performance.now()
-    return touching.current || now - lastInput.current < INPUT_WINDOW || now - lastFollow.current > SETTLE_WINDOW
+    return (
+      touching.current ||
+      pressing.current ||
+      now - lastInput.current < INPUT_WINDOW ||
+      // Without input, a scroll as the list gets shorter or taller is the browser's (WebKit
+      // scrolls it up when the composer grows a line), not the user's.
+      (now - lastFollow.current > SETTLE_WINDOW && element.clientHeight === lastHeight.current)
+    )
   }, [])
 
   /** The user left the end to read: stop following, and offer the way back. */
@@ -134,10 +151,11 @@ export function Conversation({
     if (!element || touching.current) return
     // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
     // the list may have grown in between, so this is the last moment to leave them there.
-    if (byUser() && scrolledUp(element, lastTop.current)) leave()
+    if (byUser(element) && scrolledUp(element, lastTop.current)) leave()
     if (!stuck.current) return
     element.scrollTop = element.scrollHeight
     lastTop.current = element.scrollTop
+    lastHeight.current = element.clientHeight
     lastFollow.current = performance.now()
   }, [byUser, leave])
 
@@ -151,11 +169,20 @@ export function Conversation({
   const onScroll = () => {
     const element = scroller.current
     if (!element) return
-    const user = byUser()
+    const user = byUser(element)
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight
     if (user && scrolledUp(element, lastTop.current)) stuck.current = false
-    else if (distance <= STICK_DISTANCE) stuck.current = true
+    // Back near the end: follow again, once the list moved down to it (or can't scroll at all). A
+    // late scroll event from an earlier follow, near the end, mustn't undo the user leaving it.
+    else if (
+      distance <= STICK_DISTANCE &&
+      (stuck.current ||
+        element.scrollTop > lastTop.current + 1 ||
+        element.scrollHeight - element.clientHeight <= 1)
+    )
+      stuck.current = true
     lastTop.current = element.scrollTop
+    lastHeight.current = element.clientHeight
     setBehind(!stuck.current)
     // Scrolled away from the end by the browser rather than the user: back to it.
     if (stuck.current && !user && distance > 1) follow()
@@ -168,6 +195,8 @@ export function Conversation({
     if (!element) return
     const input = () => (lastInput.current = performance.now())
     const onWheel = (event: WheelEvent) => {
+      // A pinch on a trackpad (ctrl+wheel) zooms; it doesn't scroll.
+      if (event.ctrlKey) return
       input()
       if (event.deltaY < 0 && element.scrollTop > 0) leave()
     }
@@ -182,16 +211,45 @@ export function Conversation({
       // Catch up with what came while the finger was down, unless it scrolled up.
       follow()
     }
+    // Keys typed into the composer (Space, arrows) don't scroll the list: when the composer grows
+    // a line, WebKit scrolls the list up, and that mustn't count as the user's.
     const onKey = (event: KeyboardEvent) => {
-      if (SCROLL_KEYS.has(event.key)) input()
+      if (!SCROLL_KEYS.has(event.key) || editable(event.target)) return
+      input()
+      // A key that scrolls the list up leaves the end at once, like the wheel: WebKit's smooth
+      // scroll would be cancelled by the next chunk's follow.
+      const up = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
+      const target = event.target
+      const onList = target === document.body || (target instanceof Node && element.contains(target))
+      if (up && onList && element.scrollTop > 0) leave()
+    }
+    // A button held down (the scrollbar's thumb, maybe for a while before dragging) is input until
+    // it's let go. Some browsers send no pointerup after a scrollbar drag: a move with no button
+    // down ends it too.
+    const onPointerDown = (event: PointerEvent) => {
+      input()
+      if (event.pointerType === 'mouse') pressing.current = true
+    }
+    const onPointerUp = () => {
+      if (!pressing.current) return
+      pressing.current = false
+      input()
+    }
+    const onPointerMove = (event: PointerEvent) => {
+      if (pressing.current && event.buttons === 0) onPointerUp()
     }
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
     element.addEventListener('touchmove', input, { passive: true })
     element.addEventListener('touchend', onTouchEnd)
     element.addEventListener('touchcancel', onTouchEnd)
-    // The scrollbar dragged with the mouse; keys scroll the list from anywhere in the page.
-    element.addEventListener('pointerdown', input)
+    // The scrollbar or the list pressed with the mouse; keys scroll the list from anywhere in the
+    // page but a text field.
+    element.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('pointerup', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerUp, true)
+    window.addEventListener('pointermove', onPointerMove, true)
+    window.addEventListener('blur', onPointerUp)
     window.addEventListener('keydown', onKey, true)
     return () => {
       element.removeEventListener('wheel', onWheel)
@@ -199,7 +257,11 @@ export function Conversation({
       element.removeEventListener('touchmove', input)
       element.removeEventListener('touchend', onTouchEnd)
       element.removeEventListener('touchcancel', onTouchEnd)
-      element.removeEventListener('pointerdown', input)
+      element.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerUp, true)
+      window.removeEventListener('pointermove', onPointerMove, true)
+      window.removeEventListener('blur', onPointerUp)
       window.removeEventListener('keydown', onKey, true)
     }
   }, [follow, leave])
