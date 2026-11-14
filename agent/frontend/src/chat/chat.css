@@ -1123,6 +1123,333 @@ body,
   color: var(--bx-text-2);
 }
 
+/* A subagent a reply started, in place of its start call: a card that says how it goes. Yellow
+   while it waits for approval, like a call that does. */
+.chat-subagent {
+  display: grid;
+  gap: 6px;
+  align-self: flex-start;
+  width: min(100%, 520px);
+  max-width: 85%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--bx-line);
+  border-radius: 10px;
+  background: var(--bx-surface);
+  font-size: var(--bx-text-small);
+}
+
+.chat-subagent--waiting {
+  border-color: var(--bx-peach);
+  background: var(--bx-peach-soft);
+}
+
+.chat-subagent--failed {
+  border-color: var(--bx-rose);
+}
+
+.chat-subagent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-subagent-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-text-3);
+}
+
+.chat-subagent--waiting .chat-subagent-icon {
+  color: var(--bx-peach);
+}
+
+.chat-subagent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-subagent-status {
+  flex: none;
+}
+
+.chat-subagent :is(.chat-subagent-meta, .chat-subagent-activity, .chat-subagent-note, .chat-subagent-error) {
+  margin: 0;
+  min-width: 0;
+}
+
+.chat-subagent-meta {
+  color: var(--bx-text-3);
+  overflow-wrap: anywhere;
+}
+
+.chat-subagent-activity {
+  overflow: hidden;
+  color: var(--bx-text-2);
+  font-family: var(--bx-font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-subagent-error {
+  color: var(--bx-rose);
+  overflow-wrap: anywhere;
+}
+
+/* The answer's first lines until it's opened. */
+.chat-subagent-answer {
+  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--bx-text-2);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.chat-subagent-answer--open {
+  display: block;
+  max-height: 480px;
+  overflow: auto;
+  color: var(--bx-text);
+  white-space: normal;
+}
+
+.chat-subagent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* A call that waits for subagents: a line, with a chip for each. */
+.chat-subagent-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  align-self: flex-start;
+  max-width: 85%;
+  min-width: 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.chat-subagent-wait-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-subagent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chat-subagent-chips li {
+  min-width: 0;
+}
+
+.chat-subagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--bx-tone-soft);
+  color: var(--bx-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-subagent-chip:hover:not(:disabled) {
+  border-color: var(--bx-tone);
+}
+
+.chat-subagent-chip:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.chat-subagent-chip-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-subagent-chip-status {
+  flex: none;
+  color: var(--bx-tone);
+  font-weight: 600;
+}
+
+/* A subagent's session opened by itself: no composer, a line saying why. */
+.chat-read-only {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bx-surface-2);
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+/* A subagent's conversation beside its parent's, in the same card. */
+.chat-panel {
+  display: flex;
+  flex: 0 0 clamp(340px, 44%, 600px);
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin-left: 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--bx-line);
+}
+
+.chat-panel:focus {
+  outline: 0;
+}
+
+/* In the panel's column, its conversation takes the room under the header and no more: only the
+   message list scrolls. */
+.chat-panel .chat-main {
+  min-height: 0;
+}
+
+.chat-panel .chat-messages {
+  padding: 12px 8px;
+}
+
+.chat-panel-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--bx-line);
+}
+
+.chat-panel-back {
+  display: none;
+}
+
+.chat-panel-heading {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+
+.chat-panel-heading p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+
+.chat-panel-path .lucide {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--bx-text-3);
+}
+
+.chat-panel-parent,
+.chat-panel-title,
+.chat-panel-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-panel-parent {
+  flex: 0 1 auto;
+  max-width: 40%;
+  color: var(--bx-text-2);
+}
+
+.chat-panel-title {
+  font-weight: 600;
+}
+
+.chat-panel-model {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-small);
+}
+
+.chat-panel-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+/* A session with subagents: its count, and the chevron that shows them. */
+.tree-count {
+  display: inline-block;
+  min-width: 18px;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bx-surface-2);
+  color: var(--bx-text-2);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+
+.tree-chevron--button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tree-chevron--button:hover {
+  background: var(--bx-surface-2);
+}
+
+/* Touch screens and phones: the chevron is tapped on the row's whole height, without moving it. */
+@media (width < 640px), (pointer: coarse) {
+  .tree-chevron--button {
+    position: relative;
+  }
+
+  .tree-chevron--button::after {
+    position: absolute;
+    inset: -12px -8px;
+    content: '';
+  }
+}
+
 /* The conversation's header, on narrow frames only: the button that opens the sessions drawer. */
 .chat-header {
   display: none;
@@ -1237,6 +1564,26 @@ body,
   .chat-messages {
     padding: 16px 8px;
   }
+
+  /* The panel is a screen of its own, over the page, with Back. */
+  .chat-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 18;
+    margin: 0;
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    border: 0;
+    background: var(--bx-surface);
+  }
+
+  .chat-panel-back {
+    display: inline-flex;
+  }
+
+  .chat-panel-close {
+    display: none;
+  }
 }
 
 /* Phones: no margins, no card edges; messages use most of the width. */
@@ -1259,6 +1606,8 @@ body,
   .chat-bubble,
   .chat-thinking,
   .chat-tool,
+  .chat-subagent,
+  .chat-subagent-wait,
   .chat-approval,
   .chat-compaction-summary {
     max-width: 90%;

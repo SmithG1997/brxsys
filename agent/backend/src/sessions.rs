@@ -39,7 +39,7 @@ const RUNNING: &str = "running";
 macro_rules! session_columns {
     () => {
         "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
-         context_used, context_window, parent_id, parent_call"
+         context_used, context_window, parent_id, parent_call, last_end, last_error, last_end_at"
     };
 }
 
@@ -70,6 +70,12 @@ pub struct Session {
     /// did.
     pub parent_id: Option<i64>,
     parent_call: Option<String>,
+    /// How its last run ended (`end_turn`, `stopped`, `error`, `round_limit`; `running` while one
+    /// goes on), and with what error: how a subagent's card shows it once it's over.
+    last_end: Option<String>,
+    last_error: Option<String>,
+    /// When that run started (while it goes on) or ended.
+    last_end_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default, Clone, Debug, PartialEq)]
@@ -566,7 +572,10 @@ pub async fn record_end(db: &sqlx::SqlitePool, session: i64, end: &runs::Outcome
 }
 
 async fn set_last_end(db: &sqlx::SqlitePool, session: i64, end: &str, error: Option<&str>) {
-    let result = sqlx::query("UPDATE sessions SET last_end = ?, last_error = ? WHERE id = ?")
+    let result = sqlx::query(
+        "UPDATE sessions SET last_end = ?, last_error = ?, \
+         last_end_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+    )
         .bind(end)
         .bind(error)
         .bind(session)
@@ -580,7 +589,10 @@ async fn set_last_end(db: &sqlx::SqlitePool, session: i64, end: &str, error: Opt
 /// Runs are kept in memory, so the ones that went on when the agent stopped were cut off: they
 /// ended with an error.
 pub async fn mark_cut_off(db: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE sessions SET last_end = 'error', last_error = ? WHERE last_end = ?")
+    sqlx::query(
+        "UPDATE sessions SET last_end = 'error', last_error = ?, \
+         last_end_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE last_end = ?",
+    )
         .bind("the agent restarted while it ran")
         .bind(RUNNING)
         .execute(db)

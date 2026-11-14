@@ -1,6 +1,16 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
 import { ArrowDown, ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   isToolResults,
   toolResults,
@@ -13,6 +23,16 @@ import { matchCommands } from './commands'
 import { ContextMeter } from './ContextMeter'
 import { Markdown } from './Markdown'
 import { APPROVALS_LABELS } from './models'
+import { SubagentCard, SubagentWait } from './Subagents'
+import {
+  START_TOOL,
+  SubagentsContext,
+  WAIT_TOOL,
+  startTitles,
+  waitIds,
+  waitReports,
+  type SubagentsInfo,
+} from './subagentState'
 import { ToolCall, type CallState } from './ToolCall'
 import { useTouchOnly } from './touch'
 
@@ -47,6 +67,14 @@ export type ConversationProps = {
   settings?: ReactNode
   /** How full the session's context is, shown in the composer; null for a new session. */
   context: ContextSize | null
+  /** No composer: the user only reads it (a subagent's), and answers its approvals. `footer`
+   * shows in the composer's place. */
+  readOnly?: boolean
+  footer?: ReactNode
+  /** The subagents its runs start, shown as cards; their calls show as tool calls without it. */
+  subagents?: SubagentsInfo
+  /** Scrolls to the call that waits for approval when one does (a subagent opened to answer it). */
+  revealApproval?: boolean
 }
 
 export type Approval = { id: string; reason: string }
@@ -119,6 +147,10 @@ export function Conversation({
   onAnswer,
   settings,
   context,
+  readOnly = false,
+  footer,
+  subagents,
+  revealApproval = false,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -426,13 +458,35 @@ export function Conversation({
     for (const [id, result] of Object.entries(liveResults)) results.set(id, result)
     return results
   }, [messages, liveResults])
+  // What the wait calls told of each subagent, for their cards.
+  const subagentsContext = useMemo(() => {
+    if (!subagents) return null
+    const said = reply ? [...(messages ?? []), { content: reply }] : (messages ?? [])
+    return { ...subagents, reports: waitReports(said, results), titles: startTitles(said, results) }
+  }, [subagents, messages, reply, results])
+
+  // A call that comes to wait for approval while the user reads elsewhere in the list is scrolled
+  // to, when that's what the conversation was opened for.
+  const approvalId = approval?.id
+  useEffect(() => {
+    const element = scroller.current
+    if (!revealApproval || !approvalId || !element) return
+    const waiting = element.querySelector('.chat-tool--waiting')
+    if (!waiting) return
+    const box = waiting.getBoundingClientRect()
+    const view = element.getBoundingClientRect()
+    if (box.top >= view.top && box.bottom <= view.bottom) return
+    waiting.scrollIntoView({ block: 'center' })
+  }, [revealApproval, approvalId, messages])
+
   // Calls of the run that haven't given a result yet: they're running.
   const waiting = running && (messages ?? []).some((message) =>
     message.content.some((block) => block.type === 'tool_use' && !results.has(block.id)),
   )
 
   return (
-    <section className="chat-main">
+    <SubagentsContext.Provider value={subagentsContext}>
+    <section className={cx('chat-main', readOnly && 'chat-main--read-only')}>
       <div
         className="chat-messages"
         ref={scroller}
@@ -520,18 +574,23 @@ export function Conversation({
           )}
           {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
         </div>
-        <Composer
-          busy={pending !== null || (running && !approval)}
-          running={running}
-          answering={approval !== null}
-          onSend={send}
-          onStop={onStop}
-          settingsOpen={settings ? settingsOpen : undefined}
-          onToggleSettings={toggleSettings}
-          context={context}
-        />
+        {readOnly ? (
+          footer
+        ) : (
+          <Composer
+            busy={pending !== null || (running && !approval)}
+            running={running}
+            answering={approval !== null}
+            onSend={send}
+            onStop={onStop}
+            settingsOpen={settings ? settingsOpen : undefined}
+            onToggleSettings={toggleSettings}
+            context={context}
+          />
+        )}
       </div>
     </section>
+    </SubagentsContext.Provider>
   )
 }
 
@@ -557,6 +616,7 @@ function Blocks({
   /** Still coming: the last text ends in a caret, or there are dots before the first block. */
   writing?: boolean
 }) {
+  const subagents = useContext(SubagentsContext)
   const shown = blocks.filter((block) => block.type !== 'tool_result')
   if (writing && shown.length === 0) return <Bubble role={role} text="" writing />
   return (
@@ -604,6 +664,16 @@ function Blocks({
                   : current === block.id
                     ? 'running'
                     : 'queued'
+          // A subagent's start and the waits for them, unless they need an answer, failed, or
+          // won't run: those show as the calls they are.
+          const plain = state === 'waiting' || state === 'not-run' || !!result?.is_error
+          if (subagents && !plain && block.name === START_TOOL) {
+            return <SubagentCard key={block.id} call={block.id} input={block.input} result={result} />
+          }
+          const ids = block.name === WAIT_TOOL ? waitIds(block.input) : null
+          if (subagents && !plain && ids) {
+            return <SubagentWait key={block.id} ids={ids} state={state} />
+          }
           return (
             <ToolCall
               key={block.id}

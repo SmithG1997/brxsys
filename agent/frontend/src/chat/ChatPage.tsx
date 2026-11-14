@@ -1,26 +1,16 @@
 import { Banner, Button, EmptyState, Modal, cx, useToast } from '@brxsys/ui-kit'
 import { ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import {
-  addToReply,
-  api,
-  isToolResults,
-  type Approvals,
-  type ContentBlock,
-  type Folder,
-  type Message,
-  type ModelChoice,
-  type Provider,
-  type RunEvent,
-  type Session,
-  type ToolResultBlock,
-} from '../api'
+import { api, type Approvals, type ContentBlock, type Folder, type ModelChoice, type Provider, type Session } from '../api'
 import { parseCommand } from './commands'
-import { Conversation, type Approval } from './Conversation'
+import { Conversation } from './Conversation'
 import { Dropdown } from './Dropdown'
 import { ModelPicker } from './ModelPicker'
 import { APPROVALS_LABELS, rememberChoice, resolveChoice, sessionChoice } from './models'
 import { SessionTree, type Item } from './SessionTree'
+import { SubagentPanel } from './SubagentPanel'
+import { isOver, liveState, type SubagentsInfo } from './subagentState'
+import { NO_RESULTS, useSessionRun } from './useSessionRun'
 import './chat.css'
 
 const COLLAPSED_KEY = 'agent.collapsed-folders'
@@ -38,8 +28,6 @@ export function ChatPage() {
   const [sessions, setSessions] = useState<Session[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selected, setSelected] = useState<number | null>(readSelected)
-  /** The messages of the session they were loaded for. */
-  const [loaded, setLoaded] = useState<Loaded | null>(null)
   const [pending, setPending] = useState<{ session: number | null; text: string } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<number>>(readCollapsed)
   const [deleting, setDeleting] = useState<Session | null>(null)
@@ -49,10 +37,6 @@ export function ChatPage() {
   const [draft, setDraft] = useState<ModelChoice | null>(null)
   /** The approvals of the next new session: every one starts at normal. */
   const [draftApprovals, setDraftApprovals] = useState<Approvals>('normal')
-  /** Runs followed here, by session: the reply so far, and how the last one ended. */
-  const [runs, setRuns] = useState<Record<number, Live>>({})
-  /** Sessions whose run is being followed, so it's followed once. */
-  const following = useRef(new Set<number>())
   const [drawerOpen, setDrawerOpen] = useState(false)
   /** Whether the open drawer has a history entry of its own, which the browser's Back removes. */
   const drawerEntry = useRef(false)
@@ -62,6 +46,12 @@ export function ChatPage() {
   const drawerClosing = useRef(false)
   const drawerButton = useRef<HTMLButtonElement>(null)
   const drawerId = useId()
+  /** The subagent shown beside its parent's conversation, and that parent. */
+  const [panel, setPanel] = useState<{ parent: number; id: number } | null>(null)
+  /** Like the drawer's: the panel is a screen of its own on narrow frames, which Back closes. */
+  const panelEntry = useRef(false)
+  const afterPanel = useRef<(() => void) | null>(null)
+  const panelClosing = useRef(false)
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -97,9 +87,40 @@ export function ChatPage() {
     then?.()
   }, [])
 
+  /** Shows a subagent of the session shown beside it, or over it on narrow frames. */
+  const openPanel = useCallback((parent: number, id: number) => {
+    setPanel({ parent, id })
+    if (panelEntry.current || !window.matchMedia(DRAWER_MEDIA).matches) return
+    history.pushState(history.state, '', location.href)
+    panelEntry.current = true
+  }, [])
+
+  /** Closes the panel, then runs `then`: with its history entry, once Back has removed it. */
+  const closePanel = useCallback((then?: () => void) => {
+    if (panelEntry.current) {
+      afterPanel.current = then ?? null
+      if (!panelClosing.current) {
+        panelClosing.current = true
+        history.back()
+      }
+      return
+    }
+    setPanel(null)
+    then?.()
+  }, [])
+
   useEffect(() => {
     const onPopState = () => {
-      if (!drawerEntry.current) return
+      if (!drawerEntry.current) {
+        if (!panelEntry.current) return
+        panelEntry.current = false
+        panelClosing.current = false
+        setPanel(null)
+        const then = afterPanel.current
+        afterPanel.current = null
+        then?.()
+        return
+      }
       drawerEntry.current = false
       drawerClosing.current = false
       setDrawerOpen(false)
@@ -133,6 +154,30 @@ export function ChatPage() {
     }
   }, [drawerOpen, drawerId, closeDrawer])
 
+  // Escape closes the panel, unless it's for a field, a dialog or a menu.
+  const panelOpen = panel !== null
+  useEffect(() => {
+    if (!panelOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.target instanceof Element && event.target.closest('input, textarea, dialog, [role="menu"]')) return
+      closePanel()
+    }
+    // A frame narrowed past the breakpoint shows it over the conversation: Back closes it from then on.
+    const media = window.matchMedia(DRAWER_MEDIA)
+    const onMedia = () => {
+      if (!media.matches || panelEntry.current) return
+      history.pushState(history.state, '', location.href)
+      panelEntry.current = true
+    }
+    document.addEventListener('keydown', onKeyDown)
+    media.addEventListener('change', onMedia)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      media.removeEventListener('change', onMedia)
+    }
+  }, [panelOpen, closePanel])
+
   useEffect(() => {
     Promise.all([api.folders(), api.sessions()]).then(
       ([folders, sessions]) => {
@@ -164,28 +209,36 @@ export function ChatPage() {
   // A selected session that doesn't exist (deleted elsewhere, a stale link) shows as a new one.
   const active =
     sessions && selected !== null && !sessions.some((session) => session.id === selected) ? null : selected
-  const current = active !== null && loaded?.session === active ? loaded : null
-  const messages = active === null ? [] : (current?.messages ?? null)
-
-  // Loads the messages of a session opened from the tree. Sending keeps `loaded` up to date, and a
-  // session created here starts out loaded (empty), so neither fetches.
-  const loadedSession = loaded?.session
-  useEffect(() => {
-    if (active === null || active === loadedSession) return
-    let cancelled = false
-    api.messages(active).then(
-      (messages) => !cancelled && setLoaded({ session: active, messages, error: null }),
-      (err: unknown) =>
-        !cancelled &&
-        setLoaded({ session: active, messages: null, error: err instanceof Error ? err.message : String(err) }),
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [active, loadedSession])
+  const activeSession = sessions?.find((session) => session.id === active)
+  const refreshSessions = useCallback(
+    () => api.sessions().then((list) => setSessions(sortSessions(list)), () => {}),
+    [],
+  )
+  const {
+    messages,
+    error: loadMessagesError,
+    run: activeRun,
+    runs,
+    outdated,
+    follow,
+    markLoaded,
+  } = useSessionRun(
+    active,
+    { running: activeSession?.running ?? false, updatedAt: activeSession?.updated_at },
+    {
+      onUserMessage: () => setPending(null),
+      // Shown at once; the list says the same once it's asked again.
+      onUsage: (session, context) =>
+        setSessions((current) => current && current.map((s) => (s.id === session ? { ...s, context } : s))),
+      onEnd: (session) => {
+        setPending((current) => (current?.session === session ? null : current))
+        // Its activity time and running mark changed, and so may its subagents'.
+        void refreshSessions()
+      },
+    },
+  )
 
   // The session's model, or what it falls back to among the providers there are now.
-  const activeSession = sessions?.find((session) => session.id === active)
   const choice =
     providers && resolveChoice(providers, active === null ? draft : sessionChoice(activeSession))
 
@@ -211,131 +264,6 @@ export function ChatPage() {
 
   const updateSession = (session: Session) =>
     setSessions((current) => sortSessions((current ?? []).map((s) => (s.id === session.id ? session : s))))
-
-  const updateRun = useCallback((session: number, change: (run: Live) => Live) => {
-    setRuns((current) => ({ ...current, [session]: change(current[session] ?? IDLE) }))
-  }, [])
-
-  /** Adds a stored message to the session's, if they're the ones shown (and it isn't there yet). */
-  const append = useCallback((session: number, message: Message) => {
-    setLoaded((current) =>
-      current?.session === session && current.messages && !current.messages.some((m) => m.id === message.id)
-        ? { ...current, messages: [...current.messages, message] }
-        : current,
-    )
-  }, [])
-
-  /** The messages shown, for telling which ones a run knew about. */
-  const shownMessages = useRef(loaded)
-  useEffect(() => {
-    shownMessages.current = loaded
-  }, [loaded])
-
-  /** Follows a run of the session to its end: the stored messages, and the reply as it comes. */
-  const follow = useCallback(
-    async (session: number, start: () => Promise<AsyncGenerator<RunEvent>>) => {
-      if (following.current.has(session)) return
-      following.current.add(session)
-      const shown = shownMessages.current
-      let newest = newestId(shown?.session === session ? (shown.messages ?? []) : [])
-      updateRun(session, () => ({ ...IDLE, running: true }))
-      try {
-        for await (const event of await start()) {
-          if (event.type === 'compacting') {
-            updateRun(session, (run) => ({ ...run, compacting: true }))
-          } else if (event.type === 'compacted') {
-            updateRun(session, (run) => ({ ...run, compacting: false, compactError: event.error }))
-          } else if (event.type === 'message') {
-            newest = Math.max(newest, event.message.id)
-            append(session, event.message)
-            if (event.message.role === 'assistant') {
-              // The reply is stored: it shows as a message now.
-              updateRun(session, (run) => ({ ...run, reply: [] }))
-            } else {
-              // Stored results are in the messages now.
-              updateRun(session, (run) => ({ ...run, results: NO_RESULTS, current: null }))
-              if (!isToolResults(event.message)) setPending(null)
-            }
-          } else if (event.type === 'text' || event.type === 'thinking' || event.type === 'tool_use') {
-            updateRun(session, (run) => ({ ...run, reply: addToReply(run.reply, event) }))
-          } else if (event.type === 'approval') {
-            updateRun(session, (run) => ({ ...run, approval: { id: event.id, reason: event.reason } }))
-          } else if (event.type === 'tool_start') {
-            updateRun(session, (run) => ({ ...run, current: event.id }))
-          } else if (event.type === 'tool_result') {
-            const result: ToolResultBlock = {
-              type: 'tool_result',
-              tool_use_id: event.id,
-              content: event.content,
-              is_error: event.is_error,
-            }
-            updateRun(session, (run) => ({
-              ...run,
-              current: run.current === event.id ? null : run.current,
-              results: { ...run.results, [event.id]: result },
-            }))
-          } else if (event.type === 'answered') {
-            updateRun(session, (run) => (run.approval?.id === event.id ? { ...run, approval: null } : run))
-          } else if (event.type === 'usage') {
-            // Shown at once; the list says the same once it's asked again.
-            const context = { used: event.used, window: event.window }
-            setSessions((current) => current && current.map((s) => (s.id === session ? { ...s, context } : s)))
-          } else if (event.type === 'error') {
-            updateRun(session, (run) => ({ ...run, error: event.message }))
-          }
-        }
-      } catch (err) {
-        updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
-      } finally {
-        following.current.delete(session)
-        // What failed stays known, for how its error is shown, until a later run adds messages.
-        updateRun(session, (run) => ({
-          ...IDLE,
-          error: run.error,
-          compacting: run.error !== null && run.compacting,
-          compactError: run.compactError,
-          newest,
-        }))
-        setPending((current) => (current?.session === session ? null : current))
-        // Its activity time and running mark changed.
-        api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
-      }
-    },
-    [append, updateRun],
-  )
-
-  // A session opened while its run goes on (started elsewhere, or before the page was reloaded)
-  // follows it from where it is.
-  const activeRunning = activeSession?.running ?? false
-  useEffect(() => {
-    if (active !== null && activeRunning) void follow(active, () => api.follow(active))
-  }, [active, activeRunning, follow])
-
-  // A session open here that changed elsewhere loads its messages again, e.g. for a package's message
-  // whose run was over before the list could show it running. A run followed meanwhile appends to
-  // them, so both are kept.
-  const activeUpdated = activeSession?.updated_at
-  const seenUpdate = useRef<{ session: number; at: string } | null>(null)
-  useEffect(() => {
-    if (active === null || activeUpdated === undefined || loadedSession !== active) return
-    const seen = seenUpdate.current
-    seenUpdate.current = { session: active, at: activeUpdated }
-    if (seen?.session !== active || seen.at === activeUpdated) return
-    let cancelled = false
-    api.messages(active).then(
-      (fetched) =>
-        !cancelled &&
-        setLoaded((current) =>
-          current?.session === active && current.messages
-            ? { ...current, messages: mergeMessages(current.messages, fetched) }
-            : current,
-        ),
-      () => {},
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [active, activeUpdated, loadedSession])
 
   /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
   const submit = (text: string): boolean => {
@@ -385,7 +313,7 @@ export function ChatPage() {
       if (session === null) {
         const created = await api.createSession(titleFrom(text), null, choice, draftApprovals)
         setDraftApprovals('normal')
-        setLoaded({ session: created.id, messages: [], error: null })
+        markLoaded(created.id, [])
         setSessions((current) => sortSessions([created, ...(current ?? [])]))
         session = created.id
         select(session)
@@ -407,11 +335,6 @@ export function ChatPage() {
     if (active !== null) api.approve(active, call, approve).catch(fail)
   }
 
-  const activeRun = active === null ? null : runs[active]
-  // A failed run's error is out of date once a newer message is there: a later run, e.g. a package's
-  // started while this page was elsewhere or before it could follow it, answered since.
-  const outdated =
-    !!activeRun && !activeRun.running && (messages ?? []).some((message) => message.id > activeRun.newest)
   const busy = new Set([
     ...(sessions ?? []).filter((session) => session.running).map((session) => session.id),
     ...Object.entries(runs)
@@ -424,6 +347,45 @@ export function ChatPage() {
       .filter((session) => (runs[session.id]?.running ? runs[session.id].approval : session.waiting))
       .map((session) => session.id),
   )
+
+  // A subagent the run tells of that the list doesn't have yet: it was just started.
+  const unlisted =
+    !!sessions && Object.keys(activeRun?.subagents ?? {}).some((id) => !sessions.some((s) => s.id === Number(id)))
+  useEffect(() => {
+    if (unlisted) void refreshSessions()
+  }, [unlisted, refreshSessions])
+  // A subagent the run says ended: the list then tells when, and how.
+  const ended = Object.values(activeRun?.subagents ?? {})
+    .filter((state) => isOver(state.status))
+    .map((state) => state.id)
+    .join(',')
+  useEffect(() => {
+    if (ended) void refreshSessions()
+  }, [ended, refreshSessions])
+
+  // The subagent shown beside the session, while that session is the one shown.
+  const panelSession =
+    panel && panel.parent === active ? sessions?.find((session) => session.id === panel.id) : undefined
+  // Its subagent deleted (elsewhere, or with a folder): the panel goes, with its history entry.
+  const panelGone = !!panel && panel.parent === active && !!sessions && panelSession === undefined
+  useEffect(() => {
+    if (panelGone) closePanel()
+  }, [panelGone, closePanel])
+  const subagentsInfo: SubagentsInfo | undefined =
+    active === null || !sessions
+      ? undefined
+      : {
+          sessions,
+          live: activeRun?.subagents ?? NO_SUBAGENTS,
+          running: activeRun?.running ?? activeSession?.running ?? false,
+          // Only one the list has: a deleted one has nothing to show.
+          onOpen: (id) => {
+            if (sessions.some((session) => session.id === id)) openPanel(active, id)
+          },
+        }
+  // A subagent opened as a session is read only: its parent's run gives it its work.
+  const parentOfActive =
+    activeSession?.parent_id != null ? sessions?.find((session) => session.id === activeSession.parent_id) : undefined
 
   const toggle = (folder: number) =>
     setCollapsed((current) => {
@@ -503,8 +465,8 @@ export function ChatPage() {
           waiting={waiting}
           collapsed={collapsed}
           onToggle={toggle}
-          onSelect={(id) => closeDrawer(() => select(id))}
-          onNewSession={() => closeDrawer(() => select(null))}
+          onSelect={(id) => closePanel(() => closeDrawer(() => select(id)))}
+          onNewSession={() => closePanel(() => closeDrawer(() => select(null)))}
           onCreateFolder={createFolder}
           onRename={rename}
           onDelete={remove}
@@ -512,7 +474,7 @@ export function ChatPage() {
         />
       )}
       {drawerOpen && <div className="chat-drawer-backdrop" aria-hidden onClick={() => closeDrawer()} />}
-      <div className="chat-card">
+      <div className={cx('chat-card', panelSession && 'chat-card--panel')}>
         {/* On narrow frames only: opens the sessions drawer, named after the session shown. */}
         <header className="chat-header">
           <button
@@ -548,7 +510,7 @@ export function ChatPage() {
           <Conversation
             key={active ?? 'new'}
             messages={messages}
-            error={current?.error ?? null}
+            error={loadMessagesError}
             pending={pending && pending.session === active ? pending.text : null}
             reply={activeRun?.running ? activeRun.reply : null}
             runError={outdated ? null : (activeRun?.error ?? null)}
@@ -562,6 +524,18 @@ export function ChatPage() {
             onStop={stop}
             onAnswer={answer}
             context={activeSession?.context ?? null}
+            subagents={subagentsInfo}
+            readOnly={activeSession?.parent_id != null}
+            footer={
+              <p className="chat-read-only">
+                A subagent’s session: its parent gives it its work.
+                {parentOfActive && (
+                  <Button size="sm" variant="ghost" onClick={() => select(parentOfActive.id)}>
+                    Open {parentOfActive.title}
+                  </Button>
+                )}
+              </p>
+            }
             settings={
               <>
                 <ModelPicker providers={providers} choice={choice} onChoose={choose} />
@@ -573,6 +547,16 @@ export function ChatPage() {
                 />
               </>
             }
+          />
+        )}
+        {panelSession && providers && providers.length > 0 && (
+          <SubagentPanel
+            session={panelSession}
+            parent={activeSession}
+            live={liveState(activeRun?.subagents ?? NO_SUBAGENTS, activeRun?.running ?? false, panelSession.id)}
+            onClose={() => closePanel()}
+            onOpenAsSession={() => closePanel(() => select(panelSession.id))}
+            onFail={fail}
           />
         )}
       </div>
@@ -597,55 +581,12 @@ export function ChatPage() {
   )
 }
 
-type Loaded = { session: number; messages: Message[] | null; error: string | null }
-
-/** The messages of both lists, once each, in the order they were stored. */
-function mergeMessages(shown: Message[], fetched: Message[]): Message[] {
-  const known = new Set(fetched.map((message) => message.id))
-  return [...fetched, ...shown.filter((message) => !known.has(message.id))].sort((a, b) => a.id - b.id)
-}
-
-const newestId = (messages: Message[]) => messages.reduce((newest, message) => Math.max(newest, message.id), 0)
-
-/** A run followed on this page. */
-type Live = {
-  running: boolean
-  /** The run compacts the session rather than answering; kept after it when it failed. */
-  compacting: boolean
-  /** The reply until it's stored; each reply of the run in turn. */
-  reply: ContentBlock[]
-  /** Why the last run failed. */
-  error: string | null
-  /** Why the run's last compaction by itself failed (the run went on without it). */
-  compactError: string | null
-  /** The tool call that waits for the user's approval. */
-  approval: Approval | null
-  /** The call that runs now; the reply's later calls wait their turn. */
-  current: string | null
-  /** Results of the reply's calls that finished, by call id, until they're stored. */
-  results: Record<string, ToolResultBlock>
-  /** The newest message the last run knew of; a newer one makes its error out of date. */
-  newest: number
-}
-
-const NO_RESULTS: Record<string, ToolResultBlock> = {}
+const NO_SUBAGENTS: SubagentsInfo['live'] = {}
 
 const APPROVALS = (['normal', 'relaxed'] as const).map((value) => ({
   value,
   label: APPROVALS_LABELS[value],
 }))
-
-const IDLE: Live = {
-  running: false,
-  compacting: false,
-  reply: [],
-  error: null,
-  compactError: null,
-  approval: null,
-  current: null,
-  results: NO_RESULTS,
-  newest: 0,
-}
 
 const isCompaction = (block: ContentBlock) => block.type === 'text' && block.compaction === true
 

@@ -629,6 +629,9 @@ mod tests {
         assert_eq!(subagent["parent_call"], "call-agents");
         assert_eq!(subagent["folder_id"], parent_session["folder_id"]);
         assert_eq!(subagent["approvals"], parent_session["approvals"]);
+        // How it ended, for its card once the parent's run is over.
+        assert_eq!(subagent["last_end"], "end_turn");
+        assert!(subagent["last_end_at"].as_str().is_some_and(|at| at >= subagent["created_at"].as_str().unwrap()));
         assert_eq!(parent_session["parent_id"], Value::Null);
         let messages = agent.messages(id).await;
         assert_eq!(messages[0]["content"][0]["text"], "do the job");

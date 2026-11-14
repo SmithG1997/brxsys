@@ -63,6 +63,8 @@ export function SessionTree(props: SessionTreeProps) {
   const [menu, setMenu] = useState<Item | null>(null)
   /** The item a folder is being picked for, without dragging it. */
   const [moving, setMoving] = useState<Item | null>(null)
+  /** Sessions whose subagents are shown under them: none at first. */
+  const [unfolded, setUnfolded] = useState<Set<number>>(() => new Set())
   const now = useNow()
 
   // The menus are dialogs above the drawer: when the drawer goes (Back, the backdrop), they go
@@ -163,52 +165,101 @@ export function SessionTree(props: SessionTreeProps) {
           </li>
         )
       })}
-      {(tree.sessions.get(parent) ?? []).map((session) => {
-        const item: Item = { kind: 'session', id: session.id }
-        const selected = props.selected === session.id
-        return (
-          <li key={`s${session.id}`} role="treeitem" aria-selected={selected}>
-            <Row
-              depth={depth}
-              className={cx('tree-session', selected && 'tree-session--selected')}
-              onClick={() => props.onSelect(session.id)}
-              leading={
-                <>
-                  <span className="tree-chevron" />
-                  <span className="tree-icon">
-                    <span
-                      className={cx(
-                        'tree-dot',
-                        props.busy.has(session.id) && 'tree-dot--working',
-                        props.waiting.has(session.id) && 'tree-dot--waiting',
-                      )}
-                    />
-                  </span>
-                </>
-              }
-              label={session.title}
-              editing={isSame(editing, item)}
-              onRename={(title) => {
-                setEditing(null)
-                if (title && title !== session.title) props.onRename(item, title)
-              }}
-              meta={formatSessionTime(session.updated_at, now)}
-              actions={
-                <RowActions
-                  label={session.title}
-                  onRename={() => setEditing(item)}
-                  onMove={() => setMoving(item)}
-                  onDelete={() => props.onDelete(item)}
-                  onMenu={() => setMenu(item)}
-                />
-              }
-              {...dragProps(item)}
-            />
-          </li>
-        )
-      })}
+      {(tree.sessions.get(parent) ?? []).map((session) => renderSession(session, depth))}
     </>
   )
+
+  /** A session's row, and under it its subagents' when they're unfolded. */
+  const renderSession = (session: Session, depth: number): ReactNode => {
+    const item: Item = { kind: 'session', id: session.id }
+    const selected = props.selected === session.id
+    const subagents = tree.subagents.get(session.id) ?? []
+    // The selected subagent's parent shows it.
+    const open =
+      subagents.length > 0 &&
+      (unfolded.has(session.id) || subagents.some((subagent) => subagent.id === props.selected))
+    const toggle = (event: MouseEvent) => {
+      event.stopPropagation()
+      setUnfolded((current) => {
+        const next = new Set(current)
+        if (!next.delete(session.id)) next.add(session.id)
+        return next
+      })
+    }
+    const isSubagent = tree.isSubagent(session)
+    return (
+      <li
+        key={`s${session.id}`}
+        role="treeitem"
+        aria-selected={selected}
+        aria-expanded={subagents.length > 0 ? open : undefined}
+      >
+        <Row
+          depth={depth}
+          className={cx('tree-session', selected && 'tree-session--selected', isSubagent && 'tree-subagent')}
+          onClick={() => props.onSelect(session.id)}
+          leading={
+            <>
+              {subagents.length > 0 ? (
+                <button
+                  type="button"
+                  className="tree-chevron tree-chevron--button"
+                  aria-label={`${open ? 'Hide' : 'Show'} ${subagents.length} ${subagents.length === 1 ? 'subagent' : 'subagents'}`}
+                  onClick={toggle}
+                  onKeyDown={(event) => event.stopPropagation()}
+                >
+                  {open ? <ChevronDown /> : <ChevronRight />}
+                </button>
+              ) : (
+                <span className="tree-chevron" />
+              )}
+              <span className="tree-icon">
+                <span
+                  className={cx(
+                    'tree-dot',
+                    props.busy.has(session.id) && 'tree-dot--working',
+                    props.waiting.has(session.id) && 'tree-dot--waiting',
+                  )}
+                />
+              </span>
+            </>
+          }
+          label={session.title}
+          editing={isSame(editing, item)}
+          onRename={(title) => {
+            setEditing(null)
+            if (title && title !== session.title) props.onRename(item, title)
+          }}
+          meta={
+            subagents.length > 0 ? (
+              <>
+                <span className="tree-count" title={`${subagents.length} subagents`}>
+                  {subagents.length}
+                </span>
+                {formatSessionTime(session.updated_at, now)}
+              </>
+            ) : (
+              formatSessionTime(session.updated_at, now)
+            )
+          }
+          actions={
+            <RowActions
+              label={session.title}
+              onRename={() => setEditing(item)}
+              // A subagent stays under its parent: it has no folder of its own.
+              onMove={isSubagent ? undefined : () => setMoving(item)}
+              onDelete={() => props.onDelete(item)}
+              onMenu={() => setMenu(item)}
+            />
+          }
+          {...(isSubagent ? {} : dragProps(item))}
+        />
+        {open && (
+          <ul role="group">{subagents.map((subagent) => renderSession(subagent, depth + 1))}</ul>
+        )}
+      </li>
+    )
+  }
 
   const draggedParent =
     dragging?.kind === 'session'
@@ -220,6 +271,11 @@ export function SessionTree(props: SessionTreeProps) {
     item?.kind === 'folder'
       ? folders.find((folder) => folder.id === item.id)?.name
       : sessions.find((session) => session.id === item?.id)?.title
+
+  const isSubagentItem = (item: Item) => {
+    const session = item.kind === 'session' ? sessions.find((s) => s.id === item.id) : undefined
+    return !!session && tree.isSubagent(session)
+  }
 
   /** Runs one of the menu's actions once the menu is closed, so the dialog's focus going back to
    * the "⋯" button doesn't end what the action starts (the rename field takes the focus). */
@@ -294,12 +350,14 @@ export function SessionTree(props: SessionTreeProps) {
                 Rename
               </button>
             </li>
-            <li>
-              <button type="button" className="tree-menu-option" onClick={fromMenu(() => setMoving(menu))}>
-                <FolderInput aria-hidden />
-                Move to…
-              </button>
-            </li>
+            {!isSubagentItem(menu) && (
+              <li>
+                <button type="button" className="tree-menu-option" onClick={fromMenu(() => setMoving(menu))}>
+                  <FolderInput aria-hidden />
+                  Move to…
+                </button>
+              </li>
+            )}
             <li>
               <button
                 type="button"
@@ -413,7 +471,8 @@ function RowActions({
 }: {
   label: string
   onRename: () => void
-  onMove: () => void
+  /** Left out for what can't move. */
+  onMove?: () => void
   onDelete: () => void
   onMenu: () => void
 }) {
@@ -421,7 +480,7 @@ function RowActions({
     <>
       <span className="tree-actions" onClick={(event) => event.stopPropagation()}>
         <IconButton variant="ghost" size="sm" label="Rename" icon={<Pencil />} onClick={onRename} />
-        <IconButton variant="ghost" size="sm" label="Move to…" icon={<FolderInput />} onClick={onMove} />
+        {onMove && <IconButton variant="ghost" size="sm" label="Move to…" icon={<FolderInput />} onClick={onMove} />}
         <IconButton variant="ghost" size="sm" label="Delete" icon={<Trash2 />} onClick={onDelete} />
       </span>
       <span className="tree-more" onClick={(event) => event.stopPropagation()}>
@@ -471,12 +530,24 @@ function buildTree(folders: Folder[], sessions: Session[]) {
     list.push(folder)
     childFolders.set(folder.parent_id, list)
   }
+  // Subagents go under their parent, when it's there; the others by folder.
+  const ids = new Set(sessions.map((session) => session.id))
+  const isSubagent = (session: Session) => session.parent_id !== null && ids.has(session.parent_id)
   const childSessions = new Map<number | null, Session[]>()
+  const subagents = new Map<number, Session[]>()
   for (const session of sessions) {
+    if (isSubagent(session)) {
+      const list = subagents.get(session.parent_id!) ?? []
+      list.push(session)
+      subagents.set(session.parent_id!, list)
+      continue
+    }
     const list = childSessions.get(session.folder_id) ?? []
     list.push(session)
     childSessions.set(session.folder_id, list)
   }
+  // In the order they were started.
+  for (const list of subagents.values()) list.sort((a, b) => a.id - b.id)
   const parents = new Map(folders.map((folder) => [folder.id, folder.parent_id]))
 
   const counts = new Map<number, number>()
@@ -511,7 +582,7 @@ function buildTree(folders: Folder[], sessions: Session[]) {
     return list
   }
 
-  return { folders: childFolders, sessions: childSessions, count, isWithin, flat }
+  return { folders: childFolders, sessions: childSessions, subagents, isSubagent, count, isWithin, flat }
 }
 
 /** The current time, updated every minute, for relative times. */
