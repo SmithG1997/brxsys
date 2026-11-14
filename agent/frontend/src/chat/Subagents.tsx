@@ -1,7 +1,7 @@
 import { Button, Pill, cx } from '@brxsys/ui-kit'
 import { Bot, Hourglass, ShieldAlert } from '@brxsys/ui-kit/icons'
 import { useContext, useEffect, useState } from 'react'
-import { api, subagentStatus, type Message, type SubagentStatus, type ToolResultBlock } from '../api'
+import { ApiError, api, subagentStatus, type Message, type SubagentStatus, type ToolResultBlock } from '../api'
 import { Markdown } from './Markdown'
 import { SubagentsContext, isOver, liveState, parseStart, statusLabel, statusTone, type Context } from './subagentState'
 import type { CallState } from './ToolCall'
@@ -37,33 +37,50 @@ function useSubagent(context: Context, id: number | null, call?: string) {
   const live = liveState(context.live, context.running, sessionId)
   const report = sessionId === null ? undefined : context.reports.get(sessionId)
   const listed = session ? subagentStatus(session) : null
+  // Its messages answered that it's gone.
+  const [gone, setGone] = useState<number | null>(null)
   const status: SubagentStatus =
-    live?.status ??
-    // A session's end only shows in the list once it's asked again: a wait's report may know it first.
-    (listed && listed !== 'running' && listed !== 'starting'
-      ? listed
-      : report && isOver(report.status)
-        ? report.status
-        : (listed ??
-          (sessionId === null || context.running ? 'starting' : (report?.status ?? 'deleted'))))
+    sessionId !== null && gone === sessionId
+      ? 'deleted'
+      : (live?.status ??
+        // A session's end only shows in the list once it's asked again: a wait's report may know it first.
+        (listed && listed !== 'running' && listed !== 'starting'
+          ? listed
+          : report && isOver(report.status)
+            ? // Not in a list that's had the time to show it (the parent's run is over): deleted since.
+              session || context.running
+              ? report.status
+              : 'deleted'
+            : (listed ??
+              (sessionId === null || context.running ? 'starting' : 'deleted'))))
 
-  // Without the parent's run to tell how it goes, its own messages do: loaded again when it
-  // changes.
+  // Without the parent's run to tell how it goes, or once it told the end, its own messages do:
+  // loaded again when it changes. They also tell an answer the wait hasn't returned yet.
   const [transcript, setTranscript] = useState<{ key: string; value: Transcript } | null>(null)
   const key = `${sessionId}:${status}:${session?.updated_at ?? ''}`
-  const needed = sessionId !== null && !live && status !== 'deleted' && status !== 'starting'
+  const needed =
+    sessionId !== null && (!live || isOver(live.status)) && status !== 'deleted' && status !== 'starting'
   useEffect(() => {
     if (!needed || sessionId === null) return
     let cancelled = false
     api.messages(sessionId).then(
       (messages) => !cancelled && setTranscript({ key, value: readTranscript(messages) }),
-      () => {},
+      (err: unknown) => !cancelled && err instanceof ApiError && err.status === 404 && setGone(sessionId),
     )
     return () => {
       cancelled = true
     }
   }, [needed, sessionId, key])
   const known = transcript?.value
+
+  // When it ended: the list's time once it shows the end, or when the parent's run told it.
+  const listedEnd =
+    session && session.last_end !== null && session.last_end !== 'running' ? Date.parse(session.last_end_at ?? '') : NaN
+  const endedAt = Number.isFinite(listedEnd)
+    ? listedEnd
+    : live && isOver(live.status) && live.heard_at !== undefined
+      ? live.heard_at
+      : Date.parse(known?.lastAt ?? session?.updated_at ?? '')
 
   return {
     session,
@@ -73,7 +90,7 @@ function useSubagent(context: Context, id: number | null, call?: string) {
     activity: live?.activity ?? known?.activity ?? null,
     answer: report?.report || known?.answer || '',
     error: report?.error ?? session?.last_error ?? null,
-    lastAt: known?.lastAt ?? null,
+    endedAt,
   }
 }
 
@@ -128,8 +145,8 @@ export function SubagentCard({
     started?.model ?? subagent.session?.model ?? (typeof input.model === 'string' ? input.model : null)
   const effort = started?.effort ?? subagent.session?.effort ?? null
   const from = subagent.session ? Date.parse(subagent.session.created_at) : NaN
-  // Once it's over, until its last message.
-  const to = running ? now : Date.parse(subagent.lastAt ?? subagent.session?.updated_at ?? '')
+  // Once it's over, until it ended.
+  const to = running ? now : subagent.endedAt
   const elapsed = Number.isFinite(from) && Number.isFinite(to) ? formatElapsed(to - from) : null
   const waiting = status === 'waiting_for_approval'
   const answer = isOver(status) ? subagent.answer.trim() : ''

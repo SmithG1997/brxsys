@@ -9,7 +9,7 @@ import { ModelPicker } from './ModelPicker'
 import { APPROVALS_LABELS, rememberChoice, resolveChoice, sessionChoice } from './models'
 import { SessionTree, type Item } from './SessionTree'
 import { SubagentPanel } from './SubagentPanel'
-import { liveState, type SubagentsInfo } from './subagentState'
+import { isOver, liveState, type SubagentsInfo } from './subagentState'
 import { NO_RESULTS, useSessionRun } from './useSessionRun'
 import './chat.css'
 
@@ -163,8 +163,19 @@ export function ChatPage() {
       if (event.target instanceof Element && event.target.closest('input, textarea, dialog, [role="menu"]')) return
       closePanel()
     }
+    // A frame narrowed past the breakpoint shows it over the conversation: Back closes it from then on.
+    const media = window.matchMedia(DRAWER_MEDIA)
+    const onMedia = () => {
+      if (!media.matches || panelEntry.current) return
+      history.pushState(history.state, '', location.href)
+      panelEntry.current = true
+    }
     document.addEventListener('keydown', onKeyDown)
-    return () => document.removeEventListener('keydown', onKeyDown)
+    media.addEventListener('change', onMedia)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      media.removeEventListener('change', onMedia)
+    }
   }, [panelOpen, closePanel])
 
   useEffect(() => {
@@ -343,10 +354,23 @@ export function ChatPage() {
   useEffect(() => {
     if (unlisted) void refreshSessions()
   }, [unlisted, refreshSessions])
+  // A subagent the run says ended: the list then tells when, and how.
+  const ended = Object.values(activeRun?.subagents ?? {})
+    .filter((state) => isOver(state.status))
+    .map((state) => state.id)
+    .join(',')
+  useEffect(() => {
+    if (ended) void refreshSessions()
+  }, [ended, refreshSessions])
 
   // The subagent shown beside the session, while that session is the one shown.
   const panelSession =
     panel && panel.parent === active ? sessions?.find((session) => session.id === panel.id) : undefined
+  // Its subagent deleted (elsewhere, or with a folder): the panel goes, with its history entry.
+  const panelGone = !!panel && panel.parent === active && !!sessions && panelSession === undefined
+  useEffect(() => {
+    if (panelGone) closePanel()
+  }, [panelGone, closePanel])
   const subagentsInfo: SubagentsInfo | undefined =
     active === null || !sessions
       ? undefined
@@ -354,7 +378,10 @@ export function ChatPage() {
           sessions,
           live: activeRun?.subagents ?? NO_SUBAGENTS,
           running: activeRun?.running ?? activeSession?.running ?? false,
-          onOpen: (id) => openPanel(active, id),
+          // Only one the list has: a deleted one has nothing to show.
+          onOpen: (id) => {
+            if (sessions.some((session) => session.id === id)) openPanel(active, id)
+          },
         }
   // A subagent opened as a session is read only: its parent's run gives it its work.
   const parentOfActive =

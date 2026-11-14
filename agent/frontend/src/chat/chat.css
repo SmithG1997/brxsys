@@ -1330,6 +1330,12 @@ body,
   outline: 0;
 }
 
+/* In the panel's column, its conversation takes the room under the header and no more: only the
+   message list scrolls. */
+.chat-panel .chat-main {
+  min-height: 0;
+}
+
 .chat-panel .chat-messages {
   padding: 12px 8px;
 }
@@ -1429,6 +1435,19 @@ body,
 
 .tree-chevron--button:hover {
   background: var(--bx-surface-2);
+}
+
+/* Touch screens and phones: the chevron is tapped on the row's whole height, without moving it. */
+@media (width < 640px), (pointer: coarse) {
+  .tree-chevron--button {
+    position: relative;
+  }
+
+  .tree-chevron--button::after {
+    position: absolute;
+    inset: -12px -8px;
+    content: '';
+  }
 }
 
 /* The conversation's header, on narrow frames only: the button that opens the sessions drawer. */

@@ -66,6 +66,8 @@ export type Session = {
    * goes on), and with what error; null before its first run. */
   last_end: string | null
   last_error: string | null
+  /** When that run started (while it goes on) or ended. */
+  last_end_at: string | null
 }
 
 /** Where a subagent is: `starting` until its session exists, then as its parent's run tells it.
@@ -89,6 +91,8 @@ export type SubagentState = {
   tool_calls: number
   /** Its latest tool call, in one line. */
   activity: string | null
+  /** When this page heard of this status (its clock): an end's time until the list has it. */
+  heard_at?: number
 }
 
 export type TextBlock = {
@@ -174,6 +178,16 @@ export type Settings = {
   max_subagents: number
 }
 
+/** A request the backend refused, with its HTTP status (404: what it names is gone). */
+export class ApiError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
 /** Calls the backend as the signed-in user; paths are relative to wherever the app is served. */
 async function call(path: string, init?: RequestInit & { json?: unknown }): Promise<Response> {
   const { json, ...rest } = init ?? {}
@@ -184,7 +198,7 @@ async function call(path: string, init?: RequestInit & { json?: unknown }): Prom
   })
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: string } | null
-    throw new Error(body?.error ?? `request failed (${response.status})`)
+    throw new ApiError(body?.error ?? `request failed (${response.status})`, response.status)
   }
   return response
 }

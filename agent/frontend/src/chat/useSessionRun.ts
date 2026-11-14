@@ -178,8 +178,14 @@ export function useSessionRun(
               status: event.status,
               tool_calls: event.tool_calls,
               activity: event.activity ?? null,
+              heard_at: Date.now(),
             }
-            updateRun(session, (run) => ({ ...run, subagents: { ...run.subagents, [state.id]: state } }))
+            updateRun(session, (run) => {
+              // An end heard again (e.g. after it was answered) keeps when it was first heard.
+              const known = run.subagents[state.id]
+              const kept = known && known.status === state.status ? { ...state, heard_at: known.heard_at } : state
+              return { ...run, subagents: { ...run.subagents, [state.id]: kept } }
+            })
           } else if (event.type === 'usage') {
             heard.current.onUsage?.(session, { used: event.used, window: event.window })
           } else if (event.type === 'error') {
