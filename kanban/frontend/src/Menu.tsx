@@ -15,13 +15,17 @@ type Props = {
 
 /** The least room kept between an open menu and the frame's edges. */
 const EDGE = 8
+/** The gap between a menu and its button (`.menu-popover`'s `top`/`bottom` in index.css). */
+const GAP = 6
 
 /**
  * Keeps an open menu within the frame: shifted sideways when it would stick out of an edge, and
- * opened above its button when there's more room there than below.
+ * opened above its button when it doesn't fit below and there's more room above. When it fits on
+ * neither side, it's made as tall as the room on its side and scrolls inside itself.
  */
 function place(popover: HTMLElement, button: HTMLElement) {
   popover.style.translate = ''
+  popover.style.maxHeight = ''
   popover.classList.remove('menu-popover--up')
   const width = document.documentElement.clientWidth
   const rect = popover.getBoundingClientRect()
@@ -30,9 +34,13 @@ function place(popover: HTMLElement, button: HTMLElement) {
   if (rect.left + dx < EDGE) dx = EDGE - rect.left
   if (dx) popover.style.translate = `${dx}px 0`
   const anchor = button.getBoundingClientRect()
-  const below = window.innerHeight - anchor.bottom - EDGE
-  const above = anchor.top - EDGE
-  if (rect.height > below && above > below) popover.classList.add('menu-popover--up')
+  const below = window.innerHeight - anchor.bottom - GAP - EDGE
+  const above = anchor.top - GAP - EDGE
+  if (rect.height <= below) return
+  const up = above > below
+  if (up) popover.classList.add('menu-popover--up')
+  const room = Math.floor(up ? above : below)
+  if (rect.height > room) popover.style.maxHeight = `${Math.max(room, 0)}px`
 }
 
 /** A button opening a menu below it (above when there's no room). Clicking outside or Escape closes it. */
