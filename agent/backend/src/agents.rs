@@ -92,8 +92,9 @@ pub fn definitions(providers: &[Provider]) -> Vec<ToolDefinition> {
             description: format!(
                 "Wait for subagents you started to finish, up to timeout_s seconds (at most \
                  {MAX_WAIT_SECS}). Returns each one's status (running, waiting_for_approval, \
-                 done, failed or stopped) and, for those that finished, their last message: \
-                 their report. One waiting for approval waits for the user in its own session."
+                 done, failed, stopped, or deleted when the user deleted its session) and, for \
+                 those that finished, their last message: their report. One waiting for approval \
+                 waits for the user in its own session."
             ),
             input_schema: json!({
                 "type": "object",
@@ -206,10 +207,18 @@ fn state(caller: &Caller<'_>) -> AppState {
     }
 }
 
+/// The error as the model reads it.
 fn api_error(err: ApiError) -> String {
     match err {
-        ApiError::BadRequest(message) | ApiError::Conflict(message) => message,
-        err => format!("{err:?}"),
+        ApiError::BadRequest(message)
+        | ApiError::Conflict(message)
+        | ApiError::Forbidden(message) => message,
+        ApiError::NotFound => "session not found".into(),
+        ApiError::Unauthorized => "a signed-in user is required".into(),
+        ApiError::Internal(err) => {
+            tracing::error!(%err, "internal error in an agents tool");
+            "internal error".into()
+        }
     }
 }
 
@@ -350,7 +359,11 @@ async fn wait(caller: &Caller<'_>, input: WaitInput) -> Result<Value, String> {
     }
     let state = state(caller);
     for &id in &input.ids {
-        ensure_subagent(&state, caller, id).await?;
+        match ensure_subagent(&state, caller, id).await {
+            // Deleted already: told of below, like one deleted while waiting.
+            Err(Refused::Missing) => {}
+            other => other.map_err(String::from)?,
+        }
     }
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(input.timeout_s.min(MAX_WAIT_SECS));
@@ -368,7 +381,20 @@ async fn wait(caller: &Caller<'_>, input: WaitInput) -> Result<Value, String> {
     }
     let mut reports = Vec::new();
     for &id in &input.ids {
-        reports.push(report(&state, caller, id).await?);
+        // One that's gone doesn't cost the others' reports.
+        let report = match report(&state, caller, id).await {
+            Err(ApiError::NotFound) => Report {
+                id,
+                status: "deleted",
+                error: Some(format!(
+                    "session {id} doesn't exist (any more): it was deleted, or never was a \
+                     subagent"
+                )),
+                report: None,
+            },
+            other => other.map_err(api_error)?,
+        };
+        reports.push(report);
     }
     Ok(json!({
         "subagents": reports,
@@ -377,8 +403,8 @@ async fn wait(caller: &Caller<'_>, input: WaitInput) -> Result<Value, String> {
     }))
 }
 
-/// How the subagent is now, with its last message when it ended.
-async fn report(state: &AppState, caller: &Caller<'_>, id: i64) -> Result<Report, String> {
+/// How the subagent is now, with its last message when it ended; not found once it's deleted.
+async fn report(state: &AppState, caller: &Caller<'_>, id: i64) -> Result<Report, ApiError> {
     if state.runs.is_running(id) {
         let status = match state.runs.is_waiting(id) {
             true => "waiting_for_approval",
@@ -391,10 +417,8 @@ async fn report(state: &AppState, caller: &Caller<'_>, id: i64) -> Result<Report
             report: None,
         });
     }
-    let (end, error) = sessions::last_end(&state.db, id).await.map_err(api_error)?;
-    let (_, messages) = sessions::transcript(&state.db, User(caller.user), id)
-        .await
-        .map_err(api_error)?;
+    let (end, error) = sessions::last_end(&state.db, id).await?;
+    let (_, messages) = sessions::transcript(&state.db, User(caller.user), id).await?;
     let status = match &end {
         Some(end) => Outcome::subagent_status(end),
         None => "stopped",
@@ -456,15 +480,33 @@ async fn stop(caller: &Caller<'_>, input: StopInput) -> Result<Value, String> {
     }))
 }
 
+/// Why a session can't be waited on or stopped.
+enum Refused {
+    /// There's no such session of the user's (any more).
+    Missing,
+    /// It isn't a subagent of the caller's session, or looking failed.
+    Other(String),
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Missing => "session not found: it was deleted, or never was".into(),
+            Refused::Other(message) => message,
+        }
+    }
+}
+
 /// An error unless the session is a subagent the caller's session started.
-async fn ensure_subagent(state: &AppState, caller: &Caller<'_>, id: i64) -> Result<(), String> {
+async fn ensure_subagent(state: &AppState, caller: &Caller<'_>, id: i64) -> Result<(), Refused> {
     let session = sessions::get_owned(state, User(caller.user), id).await;
     match session {
         Ok(session) if session.parent_id == Some(caller.session) => Ok(()),
-        Ok(_) | Err(ApiError::NotFound) => Err(format!(
+        Ok(_) => Err(Refused::Other(format!(
             "session {id} isn't a subagent this session started"
-        )),
-        Err(err) => Err(api_error(err)),
+        ))),
+        Err(ApiError::NotFound) => Err(Refused::Missing),
+        Err(err) => Err(Refused::Other(api_error(err))),
     }
 }
 
@@ -811,7 +853,7 @@ mod tests {
             ("stop", json!({ "id": id })),
             // Not a subagent at all.
             ("stop", json!({ "id": other })),
-            ("wait", json!({ "ids": [999], "timeout_s": 1 })),
+            ("wait", json!({ "ids": [id, other], "timeout_s": 1 })),
         ] {
             let err = tool(&agent, other, name, input).await.unwrap_err();
             assert!(
@@ -830,6 +872,52 @@ mod tests {
                 .call("POST", &format!("/sessions/{session}/stop"), Some(1), None)
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_subagent_doesnt_cost_the_others_reports() {
+        let agent = Agent::new().await;
+        let parent_id = parent(&agent, "hang").await;
+        let a = start(&agent, parent_id, "hang").await.unwrap();
+        let b = start(&agent, parent_id, "sleep 400").await.unwrap();
+        // Deleted by the user while the parent waits on both.
+        let input = json!({ "ids": [a, b], "timeout_s": 10 });
+        let delete = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let path = format!("/sessions/{a}");
+            agent.call("DELETE", &path, Some(1), None).await.0
+        };
+        let began = Instant::now();
+        let (waited, deleted) = tokio::join!(tool(&agent, parent_id, "wait", input), delete);
+        assert_eq!(deleted, StatusCode::NO_CONTENT);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let waited = waited.unwrap();
+        let reports = waited["subagents"].as_array().unwrap();
+        assert_eq!(reports[0]["id"], a);
+        assert_eq!(reports[0]["status"], "deleted");
+        let error = reports[0]["error"].as_str().unwrap();
+        assert!(error.contains(&format!("session {a} ")), "{error}");
+        assert!(error.contains("deleted"), "{error}");
+        assert_eq!(reports[1]["id"], b);
+        assert_eq!(reports[1]["status"], "done");
+        assert_eq!(reports[1]["report"], "slept");
+
+        // Deleted before the wait: the same, and a missing session can't be stopped.
+        let reports = wait(&agent, parent_id, &[a, b], 10).await;
+        assert_eq!(reports[0], ("deleted".to_owned(), Value::Null));
+        assert_eq!(reports[1], ("done".to_owned(), json!("slept")));
+        let err = tool(&agent, parent_id, "stop", json!({ "id": a }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("session not found"), "{err}");
+        agent
+            .call(
+                "POST",
+                &format!("/sessions/{parent_id}/stop"),
+                Some(1),
+                None,
+            )
+            .await;
     }
 
     #[tokio::test]
@@ -893,6 +981,7 @@ mod tests {
         let tools = definitions(&providers);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, ["start", "wait", "stop"]);
+        assert!(tools[1].description.contains("deleted"));
         let description = &tools[0].description;
         assert!(
             description.contains("- big (BIG, Provider; efforts: low, high): Strongest; slow."),
