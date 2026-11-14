@@ -133,6 +133,14 @@ export type RunEvent =
   | { type: 'error'; message: string }
   | { type: 'done' }
 
+/** The agent's own settings, the same for every user. Each limit is a whole number of at least 1. */
+export type Settings = {
+  /** How many subagents one session may have running at once. */
+  max_subagents_per_session: number
+  /** How many subagents may run at once across all sessions. */
+  max_subagents: number
+}
+
 /** Calls the backend as the signed-in user; paths are relative to wherever the app is served. */
 async function call(path: string, init?: RequestInit & { json?: unknown }): Promise<Response> {
   const { json, ...rest } = init ?? {}
@@ -234,6 +242,11 @@ export const api = {
       method: 'POST',
       json: { call, approve, message },
     }),
+
+  settings: () => request<Settings>('settings'),
+  /** Changes the settings given; the others stay. */
+  updateSettings: (changes: Partial<Settings>) =>
+    request<Settings>('settings', { method: 'PATCH', json: changes }),
 }
 
 /** The text of a message's text blocks. */

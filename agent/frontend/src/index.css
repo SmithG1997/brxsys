@@ -5,3 +5,32 @@
 .settings {
   padding: 2px 2px 16px;
 }
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 360px;
+  margin-top: 16px;
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.settings-banner {
+  margin-top: 16px;
+  /* Server errors may echo long unbroken input. */
+  overflow-wrap: anywhere;
+}
+
+.settings-form .settings-banner {
+  margin-top: 0;
+}
+
+/* Shown instead of the settings when the page is opened outside the system. */
+.page-message {
+  margin: auto;
+  padding: 48px 24px;
+}

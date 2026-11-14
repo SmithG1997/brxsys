@@ -20,7 +20,9 @@ struct Page<'a> {
 /// The pages this app shows in the system: kind, name (settings pages only), path and title.
 const PAGES: &[(&str, Option<&str>, &str, &str)] = &[
     ("page", None, "/", "Agent"),
-    ("settings", Some("preferences"), "/settings", "Preferences"),
+    // The name stays `preferences`, which it had before it showed the subagent limits: the system
+    // keeps one settings page per name, so registering it again just renames it.
+    ("settings", Some("preferences"), "/settings", "Agent"),
 ];
 
 /// Registers the app's pages, retrying until the system takes them: it may not be up yet, or the
