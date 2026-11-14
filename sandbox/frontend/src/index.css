@@ -71,6 +71,27 @@
   display: inline-flex;
   align-items: center;
   gap: 12px;
+  max-width: 100%;
+}
+
+/* A name can be 63 characters without a break: the title (and the not-found page) wrap it
+   anywhere instead of widening the page, and the breadcrumbs cut it short. Names that fit look
+   the same. */
+.vm-title-name,
+.vm-page .not-found .bx-empty-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vm-page .bx-breadcrumbs li {
+  min-width: 0;
+}
+
+.vm-page .bx-breadcrumbs [aria-current] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vm-body {
@@ -284,25 +305,17 @@
 
   .vm-title {
     flex-wrap: wrap;
-    min-width: 0;
-    overflow-wrap: anywhere;
   }
 
-  /* The controls stay on one line, scrolling sideways at 320px; the margin keeps room for the
-     buttons' shadows and focus rings. The header wraps, so its line would grow to the row's full
-     width without the max-width. */
-  .vm-page .bx-page-header-actions {
+  /* The header stacks here: as a wrapping flex container its line would be as wide as its widest
+     item (a long name), not the page. */
+  .vm-page .bx-page-header {
     flex-wrap: nowrap;
-    max-width: calc(100% + 8px);
-    margin: -4px;
-    padding: 4px;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
   }
 
+  /* The controls wrap into rows that fill the width, so each one is seen and reachable. */
   .vm-page .bx-page-header-actions .bx-button {
-    flex-shrink: 0;
+    flex: 1 0 auto;
     padding: 0 12px;
   }
 

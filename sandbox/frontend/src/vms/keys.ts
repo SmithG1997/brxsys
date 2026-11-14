@@ -27,7 +27,10 @@ const ARROW_LETTERS: Partial<Record<ExtraKey, string>> = {
  * character for it. */
 export function ctrlChar(char: string): string | null {
   if (char.length !== 1) return null
-  const code = char.toUpperCase().charCodeAt(0)
+  let code = char.charCodeAt(0)
+  // a–z as A–Z. Only ASCII: toUpperCase maps other letters into this range too ('ß' → 'SS',
+  // 'ı' → 'I', 'ſ' → 'S'), which would send ^S (XOFF, freezing output) or a Tab.
+  if (code >= 97 && code <= 122) code -= 32
   // @, A–Z, [, \, ], ^, _
   if (code >= 64 && code <= 95) return String.fromCharCode(code - 64)
   switch (char) {
