@@ -92,10 +92,10 @@ export default function App() {
                     className={entry.overridden ? 'entry-row entry-row--overridden' : 'entry-row'}
                     onClick={() => setView({ kind: 'entry', id: entry.id })}
                   >
-                    <td className="bx-table-strong bx-mono">{entry.name}</td>
+                    <td className="entry-name bx-table-strong bx-mono">{entry.name}</td>
                     <td className="entry-description">{entry.description}</td>
                     <td className="entry-fields">{entry.fields.map((field) => field.name).join(', ')}</td>
-                    <td className="bx-table-end">
+                    <td className="entry-scope bx-table-end">
                       <ScopePill entry={entry} />
                     </td>
                   </tr>

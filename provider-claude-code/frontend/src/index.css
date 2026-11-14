@@ -5,3 +5,15 @@
 .settings {
   padding: 2px 2px 16px;
 }
+
+/* Commands to copy: one tap or long press selects the whole command, and it wraps on phones. */
+.copyable {
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+
+/* Errors can quote long tokens or URLs: they wrap instead of widening the page. */
+.settings .bx-banner-text {
+  overflow-wrap: anywhere;
+}

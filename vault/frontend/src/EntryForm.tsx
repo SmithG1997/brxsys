@@ -19,6 +19,9 @@ const MAX_FILE = 1024 * 1024
 /** Tells password managers to leave a control alone: these aren't the user's logins. */
 const IGNORED = { 'data-bwignore': 'true', 'data-1p-ignore': 'true', 'data-lpignore': 'true' }
 
+/** Keeps phone keyboards from capitalizing or "correcting" names and secrets as they're typed. */
+const LITERAL = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const
+
 type Row = {
   key: number
   /** The field it was, when editing; a value left empty keeps the field's own. */
@@ -125,7 +128,7 @@ export function EntryForm({
               placeholder="gitlab-login"
               required
               autoComplete="off"
-              spellCheck={false}
+              {...LITERAL}
               {...IGNORED}
             />
           </Field>
@@ -157,7 +160,7 @@ export function EntryForm({
                 placeholder="password"
                 required
                 autoComplete="off"
-                spellCheck={false}
+                {...LITERAL}
                 {...IGNORED}
               />
               <Select
@@ -181,7 +184,7 @@ export function EntryForm({
                     onChange={(event) => change(row.key, { value: event.target.value })}
                     placeholder={row.id && row.kind === 'secret' ? 'Unchanged' : undefined}
                     autoComplete="off"
-                    spellCheck={false}
+                    {...LITERAL}
                     {...IGNORED}
                   />
                   {row.kind === 'secret' && (

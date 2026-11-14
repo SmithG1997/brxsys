@@ -3,7 +3,6 @@ import {
   Button,
   Card,
   CardHeader,
-  copyText,
   DescriptionList,
   formatBytes,
   IconButton,
@@ -13,6 +12,7 @@ import { ArrowLeft, Check, Copy, Download, Eye, EyeOff, Info, Pencil, Trash2 } f
 import { useEffect, useState } from 'react'
 import { api, downloadFile, errorMessage, fieldValue, type Entry, type Field } from './api'
 import { ScopePill } from './App'
+import { copyValue } from './clipboard'
 
 /** An entry: its fields, with secrets hidden until revealed. */
 export function EntryDetails({
@@ -44,12 +44,12 @@ export function EntryDetails({
   }
 
   return (
-    <Card>
+    <Card className="entry-details">
       <CardHeader
         title={
           <span className="entry-title">
             <IconButton size="sm" variant="ghost" label="Back" icon={<ArrowLeft />} onClick={onBack} />
-            <span className="bx-mono">{entry.name}</span>
+            <span className="entry-name bx-mono">{entry.name}</span>
             <ScopePill entry={entry} />
           </span>
         }
@@ -70,6 +70,7 @@ export function EntryDetails({
       )}
       {error && <Banner title="Something went wrong">{error}</Banner>}
       <DescriptionList
+        className="entry-field-list"
         items={entry.fields.map((field) => ({
           label: field.name,
           value: <FieldValue entry={entry} field={field} onError={setError} />,
@@ -147,7 +148,11 @@ function FieldValue({ entry, field, onError }: { entry: Entry; field: Field; onE
         variant="ghost"
         label="Copy"
         icon={copied ? <Check /> : <Copy />}
-        onClick={run(async () => setCopied(await copyText(await value())))}
+        // copyValue starts the copy before anything is awaited, for iOS (see clipboard.ts).
+        onClick={run(async () => {
+          if (await copyValue(field.value ?? revealed ?? fieldValue(entry, field))) setCopied(true)
+          else onError("Couldn't copy it: the browser didn't allow it")
+        })}
       />
     </span>
   )
