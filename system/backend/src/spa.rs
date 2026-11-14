@@ -186,4 +186,37 @@ mod tests {
         assert_eq!(body, "<svg/>");
         assert_eq!(cache_control(&headers), "no-cache");
     }
+
+    /// The system's own frontend: what browsers fetch to install it as an app.
+    #[tokio::test]
+    async fn the_web_app_manifest_and_icons_are_served_as_themselves() {
+        let frontend = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/public");
+        let router = router(&frontend);
+        let (status, headers, body) = get(&router, "/manifest.webmanifest", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CONTENT_TYPE], "application/manifest+json");
+        assert_eq!(cache_control(&headers), "no-cache");
+        let manifest: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(manifest["display"], "standalone");
+        assert_eq!(manifest["start_url"], "/");
+
+        let mut icons: Vec<&str> = manifest["icons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|icon| icon["src"].as_str().unwrap())
+            .collect();
+        icons.push("/apple-touch-icon.png");
+        for icon in icons {
+            let response = router
+                .clone()
+                .oneshot(Request::get(icon).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{icon}");
+            assert_eq!(response.headers()[CONTENT_TYPE], "image/png", "{icon}");
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"), "{icon}");
+        }
+    }
 }
