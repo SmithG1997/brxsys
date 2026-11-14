@@ -59,6 +59,36 @@ export type Session = {
   /** Whether its run waits for the user to approve a tool call. */
   waiting: boolean
   context: ContextSize
+  /** For a subagent: the session that started it, and the id of the `agents_start` call that did. */
+  parent_id: number | null
+  parent_call: string | null
+  /** How its last run ended (`end_turn`, `stopped`, `error`, `round_limit`; `running` while one
+   * goes on), and with what error; null before its first run. */
+  last_end: string | null
+  last_error: string | null
+}
+
+/** Where a subagent is: `starting` until its session exists, then as its parent's run tells it.
+ * Another string is a status this page doesn't know (yet). */
+export type SubagentStatus =
+  | 'starting'
+  | 'running'
+  | 'waiting_for_approval'
+  | 'done'
+  | 'failed'
+  | 'stopped'
+  | 'deleted'
+  | (string & {})
+
+/** A subagent's state, as its parent's run tells it in `subagent` events. */
+export type SubagentState = {
+  /** Its session. */
+  id: number
+  status: SubagentStatus
+  /** How many tool calls its run made. */
+  tool_calls: number
+  /** Its latest tool call, in one line. */
+  activity: string | null
 }
 
 export type TextBlock = {
@@ -130,6 +160,9 @@ export type RunEvent =
   | { type: 'tool_result'; id: string; content: TextBlock[]; is_error: boolean }
   /** How full the context is now: after a reply that said what it took, or a compaction. */
   | ({ type: 'usage' } & ContextSize)
+  /** One of the subagents the run started changed: it started, called a tool, waits for an
+   * approval or got one, or ended. A page attaching mid-run gets each one's latest. */
+  | ({ type: 'subagent' } & SubagentState)
   | { type: 'error'; message: string }
   | { type: 'done' }
 
@@ -300,4 +333,22 @@ export function addToReply(blocks: ContentBlock[], event: RunEvent): ContentBloc
     return [...blocks, { type: 'tool_use', id: event.id, name: event.name, input: event.input }]
   }
   return blocks
+}
+
+/** Where a subagent's session is, as the session list has it: null when it isn't a subagent. */
+export function subagentStatus(session: Session): SubagentStatus | null {
+  if (session.parent_id === null) return null
+  if (session.running) return session.waiting ? 'waiting_for_approval' : 'running'
+  switch (session.last_end) {
+    case null:
+      return 'starting'
+    case 'end_turn':
+      return 'done'
+    // A run that was going on when the agent restarted never ended.
+    case 'stopped':
+    case 'running':
+      return 'stopped'
+    default:
+      return 'failed'
+  }
 }

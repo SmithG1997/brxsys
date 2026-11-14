@@ -39,7 +39,7 @@ const RUNNING: &str = "running";
 macro_rules! session_columns {
     () => {
         "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
-         context_used, context_window, parent_id, parent_call"
+         context_used, context_window, parent_id, parent_call, last_end, last_error"
     };
 }
 
@@ -70,6 +70,10 @@ pub struct Session {
     /// did.
     pub parent_id: Option<i64>,
     parent_call: Option<String>,
+    /// How its last run ended (`end_turn`, `stopped`, `error`, `round_limit`; `running` while one
+    /// goes on), and with what error: how a subagent's card shows it once it's over.
+    last_end: Option<String>,
+    last_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default, Clone, Debug, PartialEq)]
