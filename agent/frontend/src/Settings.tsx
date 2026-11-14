@@ -109,11 +109,24 @@ function LimitsForm() {
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!valid || !changed || saving) return
+    // Only the limits the user changed: another tab may have changed the others since this page loaded.
+    const changes: Partial<Settings> = {}
+    for (const { key } of LIMITS) {
+      const value = values[key]
+      if (value !== null && value !== settings[key]) changes[key] = value
+    }
+    const sent = drafts
     setSaving(true)
     try {
-      const saved = await api.updateSettings(values as Settings)
+      const saved = await api.updateSettings(changes)
       setSettings(saved)
-      setDrafts(draftsOf(saved))
+      // Show the saved values, but keep what the user typed while the save was on its way.
+      const fresh = draftsOf(saved)
+      setDrafts((current) => {
+        const next = { ...fresh }
+        if (current) for (const { key } of LIMITS) if (current[key] !== sent[key]) next[key] = current[key]
+        return next
+      })
       setSaveError(null)
       toast({ tone: 'green', message: 'Saved' })
     } catch (err) {
@@ -155,7 +168,10 @@ function LimitsForm() {
               value={drafts[key]}
               invalid={value === null}
               trailing={drafts[key].trim() === '' || value === null ? undefined : value === 1 ? 'agent' : 'agents'}
-              onChange={(event) => setDrafts({ ...drafts, [key]: event.target.value })}
+              onChange={(event) => {
+                const text = event.target.value
+                setDrafts((current) => current && { ...current, [key]: text })
+              }}
             />
           </Field>
         )
