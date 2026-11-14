@@ -1326,7 +1326,8 @@ body,
 
 /* Touch screens: the composer's buttons are at least 40px to tap. */
 @media (pointer: coarse) {
-  .chat-send {
+  .chat-send,
+  .chat-composer .chat-settings-button {
     width: 40px;
     height: 40px;
   }

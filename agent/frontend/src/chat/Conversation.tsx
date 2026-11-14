@@ -54,6 +54,17 @@ export type Approval = { id: string; reason: string }
 /** How close to the end of the list counts as being at the end, in px: it then follows. */
 const STICK_DISTANCE = 80
 
+/** How long after the user's last input on the list a scroll still counts as theirs, in ms. */
+const INPUT_WINDOW = 1000
+
+/** How long after the list followed its end a scroll up without input is the browser settling
+ * (WebKit scrolls the list when the composer takes the focus on load), in ms. Later, it's the
+ * user's too: find in page, a screen reader, the scrollbar. */
+const SETTLE_WINDOW = 500
+
+/** Keys that scroll the list when it (or something in it) has the focus. */
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+
 /** Whether the list was scrolled up from where it was last, and not just pulled back to its end
  * because it got shorter or taller. */
 function scrolledUp(element: HTMLElement, lastTop: number): boolean {
@@ -92,43 +103,106 @@ export function Conversation({
   const stuck = useRef(true)
   /** Where the list was scrolled last, to tell the user scrolling up from the list growing. */
   const lastTop = useRef(0)
+  /** When the user last wheeled, touched or clicked the list, or pressed a key that scrolls. */
+  const lastInput = useRef(-Infinity)
+  /** When the list last followed its end. */
+  const lastFollow = useRef(-Infinity)
+  /** A finger is on the list: following now would fight it. */
+  const touching = useRef(false)
   /** A fold in the list was opened or closed by the user: its growth isn't followed. */
   const toggled = useRef(false)
   /** Shows the button that jumps to the end. */
   const [behind, setBehind] = useState(false)
 
+  /** Whether a scroll now is the user's. Right after following, only with their input: the
+   * browser may scroll the list on its own then, and that mustn't stop it following. */
+  const byUser = useCallback(() => {
+    const now = performance.now()
+    return touching.current || now - lastInput.current < INPUT_WINDOW || now - lastFollow.current > SETTLE_WINDOW
+  }, [])
+
+  /** The user left the end to read: stop following, and offer the way back. */
+  const leave = useCallback(() => {
+    const element = scroller.current
+    if (!element || element.scrollHeight - element.clientHeight <= 1) return
+    stuck.current = false
+    setBehind(true)
+  }, [])
+
   const follow = useCallback(() => {
     const element = scroller.current
-    if (!element) return
+    if (!element || touching.current) return
     // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
     // the list may have grown in between, so this is the last moment to leave them there.
-    if (scrolledUp(element, lastTop.current)) {
-      stuck.current = false
-      setBehind(true)
-    }
+    if (byUser() && scrolledUp(element, lastTop.current)) leave()
     if (!stuck.current) return
     element.scrollTop = element.scrollHeight
     lastTop.current = element.scrollTop
-  }, [])
+    lastFollow.current = performance.now()
+  }, [byUser, leave])
 
   const jump = useCallback(() => {
     stuck.current = true
     setBehind(false)
-    const element = scroller.current
-    if (element) lastTop.current = element.scrollTop
+    lastInput.current = -Infinity
     follow()
   }, [follow])
 
   const onScroll = () => {
     const element = scroller.current
     if (!element) return
-    if (scrolledUp(element, lastTop.current)) stuck.current = false
-    else if (element.scrollHeight - element.scrollTop - element.clientHeight <= STICK_DISTANCE) {
-      stuck.current = true
-    }
+    const user = byUser()
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+    if (user && scrolledUp(element, lastTop.current)) stuck.current = false
+    else if (distance <= STICK_DISTANCE) stuck.current = true
     lastTop.current = element.scrollTop
     setBehind(!stuck.current)
+    // Scrolled away from the end by the browser rather than the user: back to it.
+    if (stuck.current && !user && distance > 1) follow()
   }
+
+  // What the user does on the list. An upward wheel or a finger leaves the end at once, before the
+  // next chunk of a reply follows it: setting scrollTop then cancels WebKit's wheel scrolling.
+  useEffect(() => {
+    const element = scroller.current
+    if (!element) return
+    const input = () => (lastInput.current = performance.now())
+    const onWheel = (event: WheelEvent) => {
+      input()
+      if (event.deltaY < 0 && element.scrollTop > 0) leave()
+    }
+    const onTouchStart = () => {
+      input()
+      touching.current = true
+    }
+    const onTouchEnd = (event: TouchEvent) => {
+      input()
+      if (event.touches.length > 0) return
+      touching.current = false
+      // Catch up with what came while the finger was down, unless it scrolled up.
+      follow()
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (SCROLL_KEYS.has(event.key)) input()
+    }
+    element.addEventListener('wheel', onWheel, { passive: true })
+    element.addEventListener('touchstart', onTouchStart, { passive: true })
+    element.addEventListener('touchmove', input, { passive: true })
+    element.addEventListener('touchend', onTouchEnd)
+    element.addEventListener('touchcancel', onTouchEnd)
+    // The scrollbar dragged with the mouse; keys scroll the list from anywhere in the page.
+    element.addEventListener('pointerdown', input)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      element.removeEventListener('wheel', onWheel)
+      element.removeEventListener('touchstart', onTouchStart)
+      element.removeEventListener('touchmove', input)
+      element.removeEventListener('touchend', onTouchEnd)
+      element.removeEventListener('touchcancel', onTouchEnd)
+      element.removeEventListener('pointerdown', input)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [follow, leave])
 
   // Follow the conversation to its end as it grows: new messages and the reply as it comes.
   useLayoutEffect(follow, [follow, messages, pending, reply, runError, approval, liveResults, compacting, compactError])
