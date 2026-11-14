@@ -1,6 +1,6 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
-import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ArrowDown, ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   isToolResults,
   toolResults,
@@ -14,6 +14,7 @@ import { ContextMeter } from './ContextMeter'
 import { Markdown } from './Markdown'
 import { APPROVALS_LABELS } from './models'
 import { ToolCall, type CallState } from './ToolCall'
+import { useTouchOnly } from './touch'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
@@ -50,6 +51,57 @@ export type ConversationProps = {
 
 export type Approval = { id: string; reason: string }
 
+/** How close to the end of the list counts as being at the end, in px: it then follows. */
+const STICK_DISTANCE = 80
+
+/** How long after the user's last input on the list a scroll still counts as theirs, in ms. */
+const INPUT_WINDOW = 1000
+
+/** How long after the list followed its end a scroll up without input is the browser settling
+ * (WebKit scrolls the list when the composer takes the focus on load), in ms. Later, it's the
+ * user's too: find in page, a screen reader, the scrollbar. */
+const SETTLE_WINDOW = 500
+
+/** Keys that scroll the list when it (or something in it) has the focus. */
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+
+/** Whether keys pressed in this element edit text rather than scroll the page. */
+function editable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return target.isContentEditable || target.matches('textarea, input, select')
+}
+
+/** Whether the list was scrolled up from where it was last, and not just pulled back to its end
+ * because it got shorter or taller. */
+function scrolledUp(element: HTMLElement, lastTop: number): boolean {
+  const top = element.scrollTop
+  return top < lastTop - 1 && element.scrollHeight - top - element.clientHeight > 1
+}
+
+/** Whether the list, scrolled up, was just pulled to its very end because it can scroll less
+ * than before (it got taller, e.g. the keyboard closed): it's at the end then, so it follows
+ * again. A late scroll event at the end while the list only grows (as during a reply) isn't
+ * this, so it can't undo the user leaving the end. */
+function clamped(element: HTMLElement, lastMax: number): boolean {
+  const max = element.scrollHeight - element.clientHeight
+  return max < lastMax - 1 && max - element.scrollTop <= 1
+}
+
+/** Whether something scrollable inside the list, from the element up to the list, takes a wheel
+ * or key going up (a tool's output, a code block) rather than the list: it can still scroll up,
+ * or it has just scrolled without its scroll event yet. Chromium scrolls before it sends the
+ * wheel event, so the tick that brings a box to its top finds it there already; `seen` holds
+ * where each box was at its last scroll event. */
+function innerScrollsUp(from: Element | null, list: HTMLElement, seen?: WeakMap<Element, number>): boolean {
+  for (let node = from; node && node !== list && list.contains(node); node = node.parentElement) {
+    if (node.scrollHeight <= node.clientHeight) continue
+    const was = seen?.get(node)
+    if (node.scrollTop <= 0 && (was === undefined || Math.abs(was - node.scrollTop) < 1)) continue
+    if (/auto|scroll/.test(getComputedStyle(node).overflowY)) return true
+  }
+  return false
+}
+
 export function Conversation({
   messages,
   error,
@@ -69,17 +121,304 @@ export function Conversation({
   context,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
   const toggleSettings = () => {
     setSettingsOpen(!settingsOpen)
     writeSettingsOpen(!settingsOpen)
   }
 
-  // Follow the conversation to its end as it grows.
-  useLayoutEffect(() => {
+  /** Whether the list follows the conversation to its end; false once the user scrolled up to
+   * read, until they're back at the end. */
+  const stuck = useRef(true)
+  /** Where the list was scrolled last, to tell the user scrolling up from the list growing. */
+  const lastTop = useRef(0)
+  /** How tall the list was then: when it changed since, so did the scroll, by the browser. */
+  const lastHeight = useRef(0)
+  /** How far the list could scroll then: when that shrank (the list got taller, e.g. the keyboard
+   * closed), the browser pulls a list scrolled up a little back to its very end. */
+  const lastMax = useRef(0)
+  /** What in the list was last clicked or touched, if the list was: keys outside text fields
+   * scroll it (or the scroller inside it that was clicked) then. */
+  const pressed = useRef<Element | null>(null)
+  /** When the user last wheeled, touched or clicked the list, or pressed a key that scrolls. */
+  const lastInput = useRef(-Infinity)
+  /** When the list last followed its end. */
+  const lastFollow = useRef(-Infinity)
+  /** A finger is on the list: following now would fight it. */
+  const touching = useRef(false)
+  /** A mouse button is down on the list, e.g. holding its scrollbar's thumb: a scroll is theirs. */
+  const pressing = useRef(false)
+  /** A fold in the list was opened or closed by the user: its growth isn't followed. */
+  const toggled = useRef(false)
+  /** Shows the button that jumps to the end. */
+  const [behind, setBehind] = useState(false)
+
+  /** Whether a scroll now is the user's. Right after following, only with their input: the
+   * browser may scroll the list on its own then, and that mustn't stop it following. */
+  const byUser = useCallback((element: HTMLElement) => {
+    const now = performance.now()
+    return (
+      touching.current ||
+      pressing.current ||
+      now - lastInput.current < INPUT_WINDOW ||
+      // Without input, a scroll as the list gets shorter or taller is the browser's (WebKit
+      // scrolls it up when the composer grows a line), not the user's.
+      (now - lastFollow.current > SETTLE_WINDOW && element.clientHeight === lastHeight.current)
+    )
+  }, [])
+
+  /** The user left the end to read: stop following, and offer the way back. */
+  const leave = useCallback(() => {
     const element = scroller.current
-    if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending, reply, runError, approval, liveResults, compacting, compactError])
+    if (!element || element.scrollHeight - element.clientHeight <= 1) return
+    stuck.current = false
+    setBehind(true)
+  }, [])
+
+  const follow = useCallback(() => {
+    const element = scroller.current
+    if (!element || touching.current) return
+    // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
+    // the list may have grown in between, so this is the last moment to leave them there.
+    if (byUser(element) && scrolledUp(element, lastTop.current)) leave()
+    if (!stuck.current && clamped(element, lastMax.current)) {
+      stuck.current = true
+      setBehind(false)
+    }
+    lastMax.current = element.scrollHeight - element.clientHeight
+    if (!stuck.current) return
+    element.scrollTop = element.scrollHeight
+    lastTop.current = element.scrollTop
+    lastHeight.current = element.clientHeight
+    lastMax.current = element.scrollHeight - element.clientHeight
+    lastFollow.current = performance.now()
+  }, [byUser, leave])
+
+  const jump = useCallback(() => {
+    // Whatever the finger was on, it's off the list now.
+    touching.current = false
+    stuck.current = true
+    setBehind(false)
+    lastInput.current = -Infinity
+    follow()
+  }, [follow])
+
+  const onScroll = () => {
+    const element = scroller.current
+    if (!element) return
+    const user = byUser(element)
+    const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+    if (user && scrolledUp(element, lastTop.current)) stuck.current = false
+    // Back near the end: follow again, once the list moved down to it, was pulled to its very end
+    // by getting taller, or can't scroll at all. A late scroll event from an earlier follow, near
+    // the end, mustn't undo the user leaving it.
+    else if (
+      distance <= STICK_DISTANCE &&
+      (stuck.current ||
+        element.scrollTop > lastTop.current + 1 ||
+        clamped(element, lastMax.current) ||
+        element.scrollHeight - element.clientHeight <= 1)
+    )
+      stuck.current = true
+    lastTop.current = element.scrollTop
+    lastHeight.current = element.clientHeight
+    lastMax.current = element.scrollHeight - element.clientHeight
+    setBehind(!stuck.current)
+    // Scrolled away from the end by the browser rather than the user: back to it.
+    if (stuck.current && !user && distance > 1) follow()
+  }
+
+  // What the user does on the list. An upward wheel or a finger leaves the end at once, before the
+  // next chunk of a reply follows it: setting scrollTop then cancels WebKit's wheel scrolling.
+  useEffect(() => {
+    const element = scroller.current
+    if (!element) return
+    const input = () => (lastInput.current = performance.now())
+    // Where each scroller inside the list was at its last scroll event (see innerScrollsUp).
+    const seen = new WeakMap<Element, number>()
+    const onInnerScroll = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && target !== element) seen.set(target, target.scrollTop)
+    }
+    const onWheel = (event: WheelEvent) => {
+      // A pinch on a trackpad (ctrl+wheel) zooms; it doesn't scroll.
+      if (event.ctrlKey) return
+      input()
+      // Only a mostly upward wheel that the list itself takes leaves the end at once. A sideways
+      // swipe (Shift+wheel scrolls sideways too), or one an inner scroller takes, may not move the
+      // list: if it does, onScroll sees it.
+      if (
+        event.deltaY < 0 &&
+        !event.shiftKey &&
+        Math.abs(event.deltaY) > Math.abs(event.deltaX) &&
+        element.scrollTop > 0 &&
+        !innerScrollsUp(event.target instanceof Element ? event.target : null, element, seen)
+      )
+        leave()
+    }
+    // A touch's end goes to the node it started on, even once React has removed that node (the
+    // writing reply is swapped for the stored message when the run ends); it then never reaches
+    // the list. So listen for it on that node itself. Each finger on the list is tracked by its
+    // identifier with the node it started on: two fingers may share a node (a pinch), and a
+    // finger elsewhere (on the composer) may still be down when the last one on the list lifts.
+    const fingers = new Map<number, EventTarget>()
+    // The touches an event started or ended. An event without them (a script's plain Event) is
+    // one finger on its target.
+    const changed = (event: TouchEvent) =>
+      event.changedTouches
+        ? Array.from(event.changedTouches, (touch) => ({ id: touch.identifier, target: touch.target }))
+        : event.target
+          ? [{ id: -1, target: event.target }]
+          : []
+    const listened = new Set<EventTarget>()
+    /** Forgets the fingers that are no longer down, and stops listening on their nodes. */
+    const release = (event: TouchEvent) => {
+      const down = new Set(Array.from(event.touches ?? [], (touch) => touch.identifier))
+      const had = fingers.size > 0
+      for (const id of fingers.keys()) if (!down.has(id)) fingers.delete(id)
+      const still = new Set(fingers.values())
+      for (const target of listened) {
+        if (still.has(target)) continue
+        target.removeEventListener('touchend', onTouchEnd as EventListener)
+        target.removeEventListener('touchcancel', onTouchEnd as EventListener)
+        listened.delete(target)
+      }
+      return had && fingers.size === 0
+    }
+    function onTouchEnd(event: TouchEvent) {
+      // Only a finger from the list is input: a tap on the composer mustn't make the browser's
+      // scroll when the keyboard opens count as the user's.
+      if (changed(event).some((touch) => fingers.has(touch.id))) input()
+      if (!release(event)) return
+      touching.current = false
+      // Catch up with what came while the finger was down, unless it scrolled up.
+      follow()
+    }
+    const onTouchStart = (event: TouchEvent) => {
+      input()
+      // A finger whose end was never seen is gone if it isn't among the touches now.
+      release(event)
+      touching.current = true
+      for (const { id, target } of changed(event)) {
+        fingers.set(id, target)
+        if (listened.has(target)) continue
+        listened.add(target)
+        target.addEventListener('touchend', onTouchEnd as EventListener)
+        target.addEventListener('touchcancel', onTouchEnd as EventListener)
+      }
+    }
+    // Keys typed into the composer (Space, arrows) don't scroll the list: when the composer grows
+    // a line, WebKit scrolls the list up, and that mustn't count as the user's.
+    const onKey = (event: KeyboardEvent) => {
+      if (!SCROLL_KEYS.has(event.key) || editable(event.target)) return
+      input()
+      // A key that scrolls the list up leaves the end at once, like the wheel: WebKit's smooth
+      // scroll would be cancelled by the next chunk's follow.
+      const up = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
+      // With the focus on the page itself, keys scroll what was clicked last, so the list only if
+      // it was; otherwise they may scroll nothing, and a scroll they do cause still leaves in
+      // onScroll. A scroller inside the list that can still go up takes the key itself.
+      const target = event.target
+      const from =
+        target === document.body ? pressed.current : target instanceof Element && element.contains(target) ? target : null
+      if (up && from && element.scrollTop > 0 && !innerScrollsUp(from, element)) leave()
+    }
+    const onPress = (event: Event) => {
+      const target = event.target
+      pressed.current = target instanceof Element && element.contains(target) ? target : null
+    }
+    // A button held down (the scrollbar's thumb, maybe for a while before dragging) is input until
+    // it's let go. Some browsers send no pointerup after a scrollbar drag: a move with no button
+    // down ends it too.
+    const onPointerDown = (event: PointerEvent) => {
+      input()
+      if (event.pointerType === 'mouse') pressing.current = true
+    }
+    const onPointerUp = () => {
+      if (!pressing.current) return
+      pressing.current = false
+      input()
+    }
+    const onPointerMove = (event: PointerEvent) => {
+      if (pressing.current && event.buttons === 0) onPointerUp()
+    }
+    element.addEventListener('scroll', onInnerScroll, { capture: true, passive: true })
+    element.addEventListener('wheel', onWheel, { passive: true })
+    element.addEventListener('touchstart', onTouchStart, { passive: true })
+    element.addEventListener('touchmove', input, { passive: true })
+    // Ends of fingers that are still attached, or of fingers elsewhere, also tell which are down.
+    window.addEventListener('touchend', onTouchEnd, true)
+    window.addEventListener('touchcancel', onTouchEnd, true)
+    // The scrollbar or the list pressed with the mouse; keys scroll the list from anywhere in the
+    // page but a text field.
+    element.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('pointerup', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerUp, true)
+    window.addEventListener('pointermove', onPointerMove, true)
+    window.addEventListener('blur', onPointerUp)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointerdown', onPress, true)
+    return () => {
+      element.removeEventListener('scroll', onInnerScroll, { capture: true })
+      element.removeEventListener('wheel', onWheel)
+      element.removeEventListener('touchstart', onTouchStart)
+      element.removeEventListener('touchmove', input)
+      window.removeEventListener('touchend', onTouchEnd, true)
+      window.removeEventListener('touchcancel', onTouchEnd, true)
+      for (const target of listened) {
+        target.removeEventListener('touchend', onTouchEnd as EventListener)
+        target.removeEventListener('touchcancel', onTouchEnd as EventListener)
+      }
+      element.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointerup', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerUp, true)
+      window.removeEventListener('pointermove', onPointerMove, true)
+      window.removeEventListener('blur', onPointerUp)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointerdown', onPress, true)
+    }
+  }, [follow, leave])
+
+  // Follow the conversation to its end as it grows: new messages and the reply as it comes.
+  useLayoutEffect(follow, [follow, messages, pending, reply, runError, approval, liveResults, compacting, compactError])
+
+  // ...and whatever grows or shrinks it after rendering: images, fonts, the on-screen keyboard
+  // shrinking the list, a resized window.
+  useEffect(() => {
+    const element = scroller.current
+    const inner = content.current
+    if (!element || !inner || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (toggled.current) {
+        // The user opened a fold: stay where they are, and offer the way back if it pushed the
+        // end away.
+        toggled.current = false
+        const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+        if (distance > STICK_DISTANCE) {
+          stuck.current = false
+          setBehind(true)
+        }
+        return
+      }
+      follow()
+    })
+    observer.observe(element)
+    observer.observe(inner)
+    const viewport = window.visualViewport
+    viewport?.addEventListener('resize', follow)
+    return () => {
+      observer.disconnect()
+      viewport?.removeEventListener('resize', follow)
+    }
+  }, [follow])
+
+  const send = (text: string) => {
+    if (!onSend(text)) return false
+    // What's sent shows at the end, wherever the user was reading.
+    jump()
+    return true
+  }
 
   const empty = messages?.length === 0 && pending === null && reply === null
   const results = useMemo(() => {
@@ -94,70 +433,98 @@ export function Conversation({
 
   return (
     <section className="chat-main">
-      <div className="chat-messages" ref={scroller}>
-        {error && <Banner title="Couldn't load the messages">{error}</Banner>}
-        {messages === null && !error && (
-          <div className="chat-loading">
-            <span className="bx-spinner" aria-label="Loading" />
-          </div>
-        )}
-        {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
-        {messages?.map(
-          (message) =>
-            !isToolResults(message) && (
-              <Blocks
-                key={message.id}
-                role={message.role}
-                blocks={message.content}
-                results={results}
-                running={running}
-                current={current}
-                approval={approval}
-                onAnswer={onAnswer}
-              />
-            ),
-        )}
-        {pending !== null && <Bubble role="user" text={pending} pending />}
-        {running && compacting && (
-          <p className="chat-note chat-compacting" role="status">
-            <span className="bx-spinner" aria-hidden />
-            Compacting the conversation…
-          </p>
-        )}
-        {compactError && !compacting && (
-          <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
-            {compactError}. It went on without it, and tries again before the next request.
-          </Banner>
-        )}
-        {reply && !compacting && (reply.length > 0 || !waiting) && (
-          <Blocks
-            role="assistant"
-            blocks={reply}
-            results={results}
-            running
-            current={current}
-            approval={approval}
-            onAnswer={onAnswer}
-            writing
-          />
-        )}
-        {runError && (
-          <Banner
-            className="chat-run-error"
-            title={compacting ? "Couldn't compact the conversation" : 'The reply failed'}
-          >
-            {runError}
-          </Banner>
-        )}
+      <div
+        className="chat-messages"
+        ref={scroller}
+        onScroll={onScroll}
+        // A fold opened or closed by the user: its growth isn't followed (see the observer).
+        onClickCapture={(event) => {
+          if (!(event.target instanceof Element) || !event.target.closest('summary')) return
+          toggled.current = true
+          // In case it didn't change the size after all.
+          requestAnimationFrame(() => requestAnimationFrame(() => (toggled.current = false)))
+        }}
+      >
+        <div className="chat-messages-content" ref={content}>
+          {error && <Banner title="Couldn't load the messages">{error}</Banner>}
+          {messages === null && !error && (
+            <div className="chat-loading">
+              <span className="bx-spinner" aria-label="Loading" />
+            </div>
+          )}
+          {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
+          {messages?.map(
+            (message) =>
+              !isToolResults(message) && (
+                <Blocks
+                  key={message.id}
+                  role={message.role}
+                  blocks={message.content}
+                  results={results}
+                  running={running}
+                  current={current}
+                  approval={approval}
+                  onAnswer={onAnswer}
+                />
+              ),
+          )}
+          {pending !== null && <Bubble role="user" text={pending} pending />}
+          {running && compacting && (
+            <p className="chat-note chat-compacting" role="status">
+              <span className="bx-spinner" aria-hidden />
+              Compacting the conversation…
+            </p>
+          )}
+          {compactError && !compacting && (
+            <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
+              {compactError}. It went on without it, and tries again before the next request.
+            </Banner>
+          )}
+          {reply && !compacting && (reply.length > 0 || !waiting) && (
+            <Blocks
+              role="assistant"
+              blocks={reply}
+              results={results}
+              running
+              current={current}
+              approval={approval}
+              onAnswer={onAnswer}
+              writing
+            />
+          )}
+          {runError && (
+            <Banner
+              className="chat-run-error"
+              title={compacting ? "Couldn't compact the conversation" : 'The reply failed'}
+            >
+              {runError}
+            </Banner>
+          )}
+        </div>
       </div>
-      {/* The settings bar floats over the end of the conversation, so opening it moves nothing. */}
       <div className="chat-input">
-        {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
+        {/* The settings bar and the way back to the end float over the end of the conversation,
+            so showing them moves nothing. */}
+        <div className="chat-above">
+          {behind && (
+            <button
+              type="button"
+              className="chat-jump"
+              // Tapped without taking the focus from the text, so a phone's keyboard stays open.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={jump}
+            >
+              <ArrowDown aria-hidden />
+              Jump to latest
+            </button>
+          )}
+          {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
+        </div>
         <Composer
           busy={pending !== null || (running && !approval)}
           running={running}
           answering={approval !== null}
-          onSend={onSend}
+          onSend={send}
           onStop={onStop}
           settingsOpen={settings ? settingsOpen : undefined}
           onToggleSettings={toggleSettings}
@@ -351,7 +718,9 @@ function Bubble({
 
 /** Enter sends, Shift+Enter starts a new line; the box grows with the text. Typing `/` opens the
  * commands that fit: arrows pick one, Tab or Enter fills it in, Enter on a whole name runs it, and
- * Escape closes the menu. */
+ * Escape closes the menu. On a touch screen without a keyboard, whose on-screen keyboard has no
+ * Shift for a new line, Enter starts a new line and the send button sends; commands are picked by
+ * tapping them. */
 function Composer({
   busy,
   running,
@@ -378,6 +747,7 @@ function Composer({
 }) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
+  const touch = useTouchOnly()
   const menuId = useId()
   /** The command picked in the menu, by its place among the ones that fit. */
   const [picked, setPicked] = useState(0)
@@ -449,6 +819,7 @@ function Composer({
           answering ? 'Or say what to do instead…' : 'Ask the agent to change something, or type / for commands…'
         }
         aria-label="Message"
+        enterKeyHint={touch ? 'enter' : 'send'}
         aria-autocomplete="list"
         aria-controls={highlighted ? menuId : undefined}
         aria-activedescendant={highlighted ? `${menuId}-${highlighted.name}` : undefined}
@@ -473,13 +844,15 @@ function Composer({
               return
             }
             // Enter on a whole name runs the command; on part of one, fills it in.
-            if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && text !== `/${highlighted.name}`)) {
+            const enter = event.key === 'Enter' && !event.shiftKey && !touch
+            if (event.key === 'Tab' || (enter && text !== `/${highlighted.name}`)) {
               event.preventDefault()
               complete(highlighted.name)
               return
             }
           }
-          if (event.key === 'Enter' && !event.shiftKey) {
+          // On a touch screen Enter is the keyboard's only way to a new line.
+          if (event.key === 'Enter' && !event.shiftKey && !touch) {
             event.preventDefault()
             send()
           }
@@ -506,6 +879,8 @@ function Composer({
           className="chat-send"
           aria-label="Stop"
           title="Stop"
+          // Like Send: the keyboard stays open.
+          onPointerDown={(event) => event.preventDefault()}
           onClick={(event) => {
             event.stopPropagation()
             onStop()
@@ -520,6 +895,8 @@ function Composer({
           aria-label="Send"
           title="Send"
           disabled={busy || !text.trim()}
+          // Tapped without taking the focus from the text, so a phone's keyboard stays open.
+          onPointerDown={(event) => event.preventDefault()}
         >
           <ChevronRight />
         </button>
