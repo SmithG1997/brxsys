@@ -87,12 +87,16 @@ function clamped(element: HTMLElement, lastMax: number): boolean {
   return max < lastMax - 1 && max - element.scrollTop <= 1
 }
 
-/** Whether something scrollable inside the list, from the element up to the list, can still
- * scroll up: a wheel or key going up then scrolls it (a tool's output, a code block), not the
- * list. */
-function innerScrollsUp(from: Element | null, list: HTMLElement): boolean {
+/** Whether something scrollable inside the list, from the element up to the list, takes a wheel
+ * or key going up (a tool's output, a code block) rather than the list: it can still scroll up,
+ * or it has just scrolled without its scroll event yet. Chromium scrolls before it sends the
+ * wheel event, so the tick that brings a box to its top finds it there already; `seen` holds
+ * where each box was at its last scroll event. */
+function innerScrollsUp(from: Element | null, list: HTMLElement, seen?: WeakMap<Element, number>): boolean {
   for (let node = from; node && node !== list && list.contains(node); node = node.parentElement) {
-    if (node.scrollTop <= 0 || node.scrollHeight <= node.clientHeight) continue
+    if (node.scrollHeight <= node.clientHeight) continue
+    const was = seen?.get(node)
+    if (node.scrollTop <= 0 && (was === undefined || Math.abs(was - node.scrollTop) < 1)) continue
     if (/auto|scroll/.test(getComputedStyle(node).overflowY)) return true
   }
   return false
@@ -229,17 +233,25 @@ export function Conversation({
     const element = scroller.current
     if (!element) return
     const input = () => (lastInput.current = performance.now())
+    // Where each scroller inside the list was at its last scroll event (see innerScrollsUp).
+    const seen = new WeakMap<Element, number>()
+    const onInnerScroll = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && target !== element) seen.set(target, target.scrollTop)
+    }
     const onWheel = (event: WheelEvent) => {
       // A pinch on a trackpad (ctrl+wheel) zooms; it doesn't scroll.
       if (event.ctrlKey) return
       input()
       // Only a mostly upward wheel that the list itself takes leaves the end at once. A sideways
-      // swipe, or one an inner scroller takes, may not move the list: if it does, onScroll sees it.
+      // swipe (Shift+wheel scrolls sideways too), or one an inner scroller takes, may not move the
+      // list: if it does, onScroll sees it.
       if (
         event.deltaY < 0 &&
+        !event.shiftKey &&
         Math.abs(event.deltaY) > Math.abs(event.deltaX) &&
         element.scrollTop > 0 &&
-        !innerScrollsUp(event.target instanceof Element ? event.target : null, element)
+        !innerScrollsUp(event.target instanceof Element ? event.target : null, element, seen)
       )
         leave()
     }
@@ -289,6 +301,7 @@ export function Conversation({
     const onPointerMove = (event: PointerEvent) => {
       if (pressing.current && event.buttons === 0) onPointerUp()
     }
+    element.addEventListener('scroll', onInnerScroll, { capture: true, passive: true })
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
     element.addEventListener('touchmove', input, { passive: true })
@@ -304,6 +317,7 @@ export function Conversation({
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('pointerdown', onPress, true)
     return () => {
+      element.removeEventListener('scroll', onInnerScroll, { capture: true })
       element.removeEventListener('wheel', onWheel)
       element.removeEventListener('touchstart', onTouchStart)
       element.removeEventListener('touchmove', input)
