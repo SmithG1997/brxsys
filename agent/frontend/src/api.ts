@@ -26,6 +26,8 @@ export type Model = {
   default_effort: Effort | null
   /** How many tokens its context holds; left out when the provider doesn't say. */
   context_window?: number
+  /** One short sentence on what the model is good for; left out when the provider doesn't say. */
+  hint?: string
 }
 
 /** What a session talks to. */

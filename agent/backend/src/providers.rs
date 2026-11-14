@@ -229,6 +229,7 @@ mod tests {
             default_effort,
             small: true,
             context_window: None,
+            hint: None,
         };
         let provider = provider(
             Package {
@@ -256,5 +257,31 @@ mod tests {
         assert_eq!(provider.models[1].default_effort, None);
         let small: Vec<_> = provider.models.iter().map(|m| m.small).collect();
         assert_eq!(small, [true, false]);
+    }
+
+    #[test]
+    fn passes_hints_through() {
+        let model = |id: &str, hint: Option<&str>| Model {
+            id: id.into(),
+            name: id.to_uppercase(),
+            efforts: vec![],
+            default_effort: None,
+            small: false,
+            context_window: None,
+            hint: hint.map(Into::into),
+        };
+        let provider = provider(
+            Package {
+                name: "p".into(),
+                kind: "package".into(),
+            },
+            ModelList {
+                name: "P".into(),
+                models: vec![model("a", Some("Quick and cheap.")), model("b", None)],
+            },
+        );
+        let written = serde_json::to_value(&provider).unwrap();
+        assert_eq!(written["models"][0]["hint"], "Quick and cheap.");
+        assert!(written["models"][1].get("hint").is_none(), "{written}");
     }
 }

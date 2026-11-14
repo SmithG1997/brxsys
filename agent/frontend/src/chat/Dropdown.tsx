@@ -7,6 +7,8 @@ export type DropdownOption<T extends string> = {
   label: ReactNode
   /** Shown after the label, e.g. a badge. */
   extra?: ReactNode
+  /** A tooltip for the option, e.g. what a model is good for. */
+  title?: string
 }
 
 export type DropdownProps<T extends string> = {
@@ -64,6 +66,7 @@ export function Dropdown<T extends string>({ label, value, options, onChange }: 
                   type="button"
                   role="option"
                   className="dropdown-option"
+                  title={option.title}
                   aria-selected={option.value === value}
                   onClick={() => {
                     setOpen(false)
