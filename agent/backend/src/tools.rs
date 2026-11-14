@@ -1,12 +1,12 @@
-//! A run's tools: the agent's own (see `shared.rs`, `skills.rs` and `transcripts.rs`), and those
-//! from packages (or dev tunnels) with the `brxsys.ai-tools` label, called through the system's
-//! proxy (see `brxsys-tool-api`). Skills from packages with the `brxsys.ai-skills` label come with
-//! them. They're looked up at the start of each run, so a run has the same tools and skills
-//! throughout, and a package that doesn't answer is left out of it.
+//! A run's tools: the agent's own (see `shared.rs`, `skills.rs`, `transcripts.rs` and `agents.rs`),
+//! and those from packages (or dev tunnels) with the `brxsys.ai-tools` label, called through the
+//! system's proxy (see `brxsys-tool-api`). Skills from packages with the `brxsys.ai-skills` label
+//! come with them. They're looked up at the start of each run, so a run has the same tools and
+//! skills throughout, and a package that doesn't answer is left out of it.
 
 use std::{collections::HashSet, time::Duration};
 
-use brxsys_provider_api::{ContentBlock, Tool};
+use brxsys_provider_api::{ContentBlock, Effort, Tool};
 use brxsys_tool_api::{
     Content, LABEL, SKILL_FILE, SKILLS_LABEL, SKILLS_PATH, SkillSummary, TOOLS_PATH, ToolCall,
     ToolDefinition, ToolOutput, VERSION,
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
+    agents,
     providers::Providers,
+    runs,
     shared::{self, Shared},
     skills::{self, Skill, Skills, ViewInput},
     system_api::SystemApi,
@@ -50,13 +52,19 @@ pub struct Tools {
 }
 
 /// Who calls a tool: a session's run.
+#[derive(Clone, Copy)]
 pub struct Caller<'a> {
     pub session: i64,
     /// Whose session it is.
     pub user: i64,
-    /// The session's provider and model, for tools that ask a model themselves.
+    /// The session's provider, model and effort, for tools that ask a model themselves.
     pub provider: &'a str,
     pub model: &'a str,
+    pub effort: Option<Effort>,
+    /// The id of the tool call.
+    pub call: &'a str,
+    /// What the run has, for tools that start runs (subagents).
+    pub context: &'a runs::Context,
 }
 
 /// The tools a run has, and the skills of packages.
@@ -90,6 +98,7 @@ enum Own {
     Shared,
     Skills,
     Sessions,
+    Agents,
 }
 
 impl Own {
@@ -98,6 +107,7 @@ impl Own {
             Self::Shared => shared::NAME,
             Self::Skills => skills::NAME,
             Self::Sessions => transcripts::NAME,
+            Self::Agents => agents::NAME,
         }
     }
 }
@@ -127,17 +137,28 @@ impl Tools {
         &self.providers
     }
 
-    /// The agent's own tools and those the packages have now, and the packages' skills.
-    pub async fn discover(&self) -> Toolset {
-        let own = vec![
+    /// The agent's own tools and those the packages have now, and the packages' skills. With
+    /// `agents`, the tools for starting subagents too, which list the models they can use.
+    pub async fn discover(&self, agents: bool) -> Toolset {
+        let mut own = vec![
             (Own::Shared, shared::definitions()),
             (Own::Skills, skills::definitions()),
             (Own::Sessions, transcripts::definitions()),
         ];
-        let (tools, package_skills) = tokio::join!(
+        let providers = async {
+            match agents {
+                true => Some(self.providers.list().await),
+                false => None,
+            }
+        };
+        let (tools, package_skills, providers) = tokio::join!(
             self.listed::<ToolDefinition>(LABEL, TOOLS_PATH),
             self.listed::<SkillSummary>(SKILLS_LABEL, SKILLS_PATH),
+            providers,
         );
+        if let Some(providers) = providers {
+            own.push((Own::Agents, agents::definitions(&providers)));
+        }
         let mut toolset = Toolset::new(own, tools);
         toolset.skills = package_skills
             .into_iter()
@@ -266,6 +287,9 @@ impl Tools {
             Source::Own(Own::Sessions) => {
                 return transcripts::call(&self.db, caller.user, &entry.definition.name, input)
                     .await;
+            }
+            Source::Own(Own::Agents) => {
+                return agents::call(caller, &entry.definition.name, input).await;
             }
             Source::Package(package) => package,
         };

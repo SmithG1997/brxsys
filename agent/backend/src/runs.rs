@@ -17,6 +17,10 @@
 //!
 //! Each reply is stored with the tokens it took, as the provider reports them, and that's what
 //! the session's context size comes from (see `sessions::ContextSize`).
+//!
+//! A subagent's run (a session with a parent, see `agents.rs`) tells its parent's run how it goes,
+//! as `subagent` events for the parent's page. Stopping a run stops its subagents' runs, and so
+//! does its end.
 
 mod compact;
 
@@ -25,9 +29,9 @@ pub use compact::has_news;
 use compact::Trigger;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -40,6 +44,7 @@ use brxsys_provider_api::{
     Usage,
 };
 use futures_util::{Stream, StreamExt, stream};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, oneshot, watch};
@@ -64,6 +69,14 @@ Some calls need the user's approval before they run: set the call's `approval` f
 and the call waits for their answer. The rules below say which calls need it, also when the user \
 asked for exactly that call: asking isn't approving. When the user declines a call, don't do the \
 same another way: ask them what they want.";
+
+/// What a subagent's system prompt adds, with its parent's id for `{parent}`.
+const SUBAGENT: &str = "You are a subagent of session {parent}: that session's agent started you \
+to do one job for it, given in your first message. Do exactly that job, nothing more. You can't \
+ask the user anything, and nobody answers questions in your replies: when something is unclear, \
+make a sensible choice and say which in your report. Where the rules here say to ask the user, say \
+so in your report instead. Your last message is your report to the session that started you: it \
+sees only that, not your tool calls, so make it complete on its own, and to the point.";
 
 /// When the model asks for approval, by the session's setting; added to the system prompt.
 const NORMAL: &str = "Approvals are normal in this session: set `approval` on calls that delete or \
@@ -91,13 +104,17 @@ impl Approvals {
         }
     }
 
-    /// The system prompt, with what it says about skills.
-    fn system_prompt(self, skills: &str) -> String {
+    /// The system prompt, with what it says about skills, and for a subagent (of `parent`) what
+    /// it's there for.
+    fn system_prompt(self, skills: &str, parent: Option<i64>) -> String {
         let rules = match self {
             Self::Normal => NORMAL,
             Self::Relaxed => RELAXED,
         };
-        format!("{SYSTEM_PROMPT} {rules}\n\n{skills}")
+        let subagent = parent
+            .map(|parent| format!("\n\n{}", SUBAGENT.replace("{parent}", &parent.to_string())))
+            .unwrap_or_default();
+        format!("{SYSTEM_PROMPT} {rules}{subagent}\n\n{skills}")
     }
 }
 
@@ -114,13 +131,33 @@ const DECLINED_WITH_MESSAGE: &str =
     "The user declined this call, and said what to do instead in their next message.";
 const NOT_ANSWERED: &str = "The user didn't answer within 10 minutes, so this call didn't run.";
 const SKIPPED: &str = "This call didn't run, as the user declined an earlier one.";
+/// What a subagent's latest tool call is cut to, for its parent's page.
+const MAX_ACTIVITY_CHARS: usize = 200;
 
-#[derive(Default)]
 pub struct Runs {
     active: Mutex<HashMap<i64, Arc<Run>>>,
+    /// Counts the runs that ended, for whoever waits for one to (see [`Runs::ended`]).
+    ended: watch::Sender<u64>,
+    /// Held while a subagent is started, so two starts don't both fit in the last free place.
+    pub subagent_starts: tokio::sync::Mutex<()>,
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            ended: watch::Sender::new(0),
+            subagent_starts: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 struct Run {
+    session: i64,
+    /// The session that started this one, for a subagent.
+    parent: Option<i64>,
+    /// Where the parent's run is found.
+    runs: Weak<Runs>,
     /// Where the run is, for a page that attaches mid-run. Events are sent while it's locked, so a
     /// page that copies it and subscribes in one go misses nothing and gets nothing twice.
     progress: Mutex<Progress>,
@@ -149,6 +186,25 @@ struct Progress {
     context: Option<ContextSize>,
     /// Why the run's last compaction by itself failed, until one succeeds.
     auto_failed: Option<String>,
+    /// How many tool calls the run's replies made, and the latest in one line: what a subagent
+    /// tells its parent.
+    tool_calls: usize,
+    activity: Option<String>,
+    /// The latest state of each subagent the run started, for a page that attaches mid-run.
+    subagents: BTreeMap<i64, Subagent>,
+}
+
+/// A subagent's state, as its parent's run tells the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Subagent {
+    /// The subagent's session.
+    pub id: i64,
+    /// `running`, `waiting_for_approval`, `done`, `failed` or `stopped`.
+    pub status: &'static str,
+    /// How many tool calls its run made.
+    pub tool_calls: usize,
+    /// Its latest tool call, in one line.
+    pub activity: Option<String>,
 }
 
 /// The user's answer to a call that waits for approval.
@@ -187,6 +243,9 @@ pub enum RunEvent {
     /// How full the session's context is now, after a stored message changed it: a reply that
     /// reported its usage, or a summary (which clears it).
     Usage(ContextSize),
+    /// One of the subagents the run started changed: it started, called a tool, waits for an
+    /// approval or got one, or ended.
+    Subagent(Subagent),
     Error(String),
     /// The last one.
     Done,
@@ -212,6 +271,7 @@ impl RunEvent {
             ),
             Self::Message(message) => ("message", json!({ "message": &**message })),
             Self::Usage(size) => ("usage", json!(size)),
+            Self::Subagent(state) => ("subagent", json!(state)),
             Self::Error(message) => ("error", json!({ "message": message })),
             Self::Done => ("done", json!({})),
         };
@@ -222,6 +282,9 @@ impl RunEvent {
 /// What a run answers.
 pub struct Request {
     pub session: i64,
+    /// The session that started this one, for a subagent: it gets its own system prompt, and no
+    /// tools to start subagents.
+    pub parent: Option<i64>,
     /// Whose session it is; tools get it.
     pub user: i64,
     pub provider: String,
@@ -248,9 +311,26 @@ pub struct Context {
     pub db: SqlitePool,
     pub providers: Providers,
     pub tools: Tools,
+    /// For tools that start runs themselves (subagents).
+    pub runs: Arc<Runs>,
 }
 
 impl Runs {
+    /// Counts the runs that ended: it changes whenever one does, after its ending is kept and it's
+    /// no longer running.
+    pub fn ended(&self) -> watch::Receiver<u64> {
+        self.ended.subscribe()
+    }
+
+    /// How many subagents run now: those of `parent`, or all.
+    pub fn running_subagents(&self, parent: Option<i64>) -> usize {
+        let active = self.active.lock().unwrap();
+        active
+            .values()
+            .filter(|run| run.parent.is_some() && (parent.is_none() || run.parent == parent))
+            .count()
+    }
+
     pub fn is_running(&self, session: i64) -> bool {
         self.active.lock().unwrap().contains_key(&session)
     }
@@ -290,6 +370,9 @@ impl Runs {
         // Subscribed before the run starts, so the starting page sees all of it.
         let (events, receiver) = broadcast::channel(1024);
         let run = Arc::new(Run {
+            session: request.session,
+            parent: request.parent,
+            runs: Arc::downgrade(self),
             // Known from the start, so a page attaching at once sees it.
             progress: Mutex::new(Progress {
                 compacting: matches!(request.kind, Kind::Compact { .. }),
@@ -305,6 +388,7 @@ impl Runs {
         });
         active.insert(request.session, Arc::clone(&run));
         drop(active);
+        run.tell_parent(None);
 
         let runs = Arc::clone(self);
         tokio::spawn(async move {
@@ -314,6 +398,10 @@ impl Runs {
             // Kept before the run is let go, so whoever sees it isn't running sees how it ended.
             sessions::record_end(&context.db, session, &end).await;
             runs.active.lock().unwrap().remove(&session);
+            // Subagents work for the run: when it's over, nobody waits for them.
+            runs.stop_subagents(session);
+            runs.ended.send_modify(|count| *count += 1);
+            run.tell_parent(Some(&end));
             let _ = run.events.send(RunEvent::Done);
         });
         Some(follow(vec![first], receiver))
@@ -369,14 +457,24 @@ impl Runs {
                 reason: reason.clone(),
             });
         }
+        catch_up.extend(progress.subagents.values().cloned().map(RunEvent::Subagent));
         drop(progress);
         follow(catch_up, receiver)
     }
 
-    /// Stops the session's run, if it has one; what it said so far is kept, and tool calls it was
-    /// waiting for are given up.
+    /// Stops the session's run, if it has one, and those of its subagents; what they said so far
+    /// is kept, and tool calls they were waiting for are given up.
     pub fn stop(&self, session: i64) {
         if let Some(run) = self.active.lock().unwrap().get(&session) {
+            run.stopped.send_replace(true);
+        }
+        self.stop_subagents(session);
+    }
+
+    /// Stops the runs of the session's subagents.
+    fn stop_subagents(&self, session: i64) {
+        let active = self.active.lock().unwrap();
+        for run in active.values().filter(|run| run.parent == Some(session)) {
             run.stopped.send_replace(true);
         }
     }
@@ -414,6 +512,15 @@ impl Outcome {
             _ => None,
         }
     }
+
+    /// What a subagent that ended so is to its parent: `done`, `failed` or `stopped`.
+    pub fn subagent_status(name: &str) -> &'static str {
+        match name {
+            "end_turn" => "done",
+            "stopped" => "stopped",
+            _ => "failed",
+        }
+    }
 }
 
 /// How a compaction in the middle of a run that answers went.
@@ -438,6 +545,12 @@ enum Ending {
 
 impl Run {
     fn send(&self, event: RunEvent) {
+        // What a subagent's parent hears about.
+        let tell = self.parent.is_some()
+            && matches!(
+                event,
+                RunEvent::ToolUse { .. } | RunEvent::Approval { .. } | RunEvent::Answered { .. }
+            );
         let mut progress = self.progress.lock().unwrap();
         let reply = &mut progress.reply;
         match &event {
@@ -451,11 +564,15 @@ impl Run {
                     thinking: thinking.clone(),
                 }),
             },
-            RunEvent::ToolUse { id, name, input } => reply.push(ContentBlock::ToolUse {
-                id: id.clone(),
-                name: name.clone(),
-                input: input.clone(),
-            }),
+            RunEvent::ToolUse { id, name, input } => {
+                reply.push(ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                });
+                progress.tool_calls += 1;
+                progress.activity = Some(activity(name, input));
+            }
             RunEvent::Approval { id, reason } => {
                 progress.approval = Some((id.clone(), reason.clone()));
             }
@@ -483,10 +600,46 @@ impl Run {
                 progress.compacting = false;
                 progress.auto_failed = error.clone();
             }
+            RunEvent::Subagent(state) => {
+                progress.subagents.insert(state.id, state.clone());
+            }
             RunEvent::Error(_) | RunEvent::Done => {}
         }
         // Nobody watching is fine.
         let _ = self.events.send(event);
+        drop(progress);
+        if tell {
+            self.tell_parent(None);
+        }
+    }
+
+    /// For a subagent: tells its parent's run, if it goes on, how this one is: running (or
+    /// waiting for an approval), or ended so.
+    fn tell_parent(&self, end: Option<&Outcome>) {
+        let Some(parent) = self.parent else {
+            return;
+        };
+        let state = {
+            let progress = self.progress.lock().unwrap();
+            let status = match end {
+                Some(end) => Outcome::subagent_status(end.name()),
+                None if progress.approval.is_some() => "waiting_for_approval",
+                None => "running",
+            };
+            Subagent {
+                id: self.session,
+                status,
+                tool_calls: progress.tool_calls,
+                activity: progress.activity.clone(),
+            }
+        };
+        let Some(runs) = self.runs.upgrade() else {
+            return;
+        };
+        let run = runs.active.lock().unwrap().get(&parent).cloned();
+        if let Some(run) = run {
+            run.send(RunEvent::Subagent(state));
+        }
     }
 
     async fn stopped(&self) {
@@ -537,14 +690,19 @@ impl Run {
             Err(err) => return Outcome::Error(format!("a stored message couldn't be read: {err}")),
         };
         // The window of the model that answers, for its replies' context size; asked meanwhile.
+        // A subagent can't start subagents of its own.
         let (toolset, window) = tokio::join!(
-            context.tools.discover(),
+            context.tools.discover(request.parent.is_none()),
             context
                 .providers
                 .context_window(&request.provider, &request.model),
         );
-        let skills = context.tools.skills().prompt(&toolset.package_skills()).await;
-        let system = request.approvals.system_prompt(&skills);
+        let skills = context
+            .tools
+            .skills()
+            .prompt(&toolset.package_skills())
+            .await;
+        let system = request.approvals.system_prompt(&skills, request.parent);
         let session = request.session;
         // How many tokens the model saw last time, as the last measured reply left it: what decides
         // when to compact.
@@ -626,6 +784,9 @@ impl Run {
                         user: request.user,
                         provider: &request.provider,
                         model: &request.model,
+                        effort: request.effort,
+                        call: "",
+                        context,
                     };
                     self.run_tools(context, &toolset, &calls, &caller).await
                 }
@@ -782,8 +943,12 @@ impl Run {
                 }
             }
             self.send(RunEvent::ToolStart { id: id.clone() });
+            let caller = tools::Caller {
+                call: id,
+                ..*caller
+            };
             let output = tokio::select! {
-                output = context.tools.call(toolset, name, input, caller) => output,
+                output = context.tools.call(toolset, name, input, &caller) => output,
                 // Dropping the call closes its connection.
                 () = self.stopped() => break,
             };
@@ -898,6 +1063,17 @@ impl Run {
             }
         }
     }
+}
+
+/// A tool call in one line: its name and its input, cut short.
+fn activity(name: &str, input: &Value) -> String {
+    let line = format!("{name} {input}");
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX_ACTIVITY_CHARS {
+        return line;
+    }
+    let kept: String = line.chars().take(MAX_ACTIVITY_CHARS).collect();
+    format!("{kept}…")
 }
 
 /// The stored messages as the provider takes them, from the last compaction's summary on. Messages

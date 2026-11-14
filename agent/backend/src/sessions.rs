@@ -39,7 +39,7 @@ const RUNNING: &str = "running";
 macro_rules! session_columns {
     () => {
         "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
-         context_used, context_window"
+         context_used, context_window, parent_id, parent_call"
     };
 }
 
@@ -66,6 +66,10 @@ pub struct Session {
     /// Whether its run waits for the user to approve a call.
     #[sqlx(skip)]
     waiting: bool,
+    /// For a subagent: the session that started it, and the id of the `agents_start` call that
+    /// did.
+    pub parent_id: Option<i64>,
+    parent_call: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default, Clone, Debug, PartialEq)]
@@ -234,6 +238,52 @@ pub async fn insert(
     .await?)
 }
 
+/// Makes a subagent of the user's session `parent`, started by its tool call `call`: in the same
+/// folder, with the same approvals, answering with the model given.
+pub async fn insert_subagent(
+    state: &AppState,
+    user: User,
+    parent: i64,
+    call: &str,
+    title: &str,
+    model: ModelChoice,
+) -> Result<Session, ApiError> {
+    let title = validate_title(title)?;
+    let model = validate_model(model)?;
+    // One statement, as reading the parent first and writing after could fail on a database
+    // another run wrote to meanwhile.
+    let session = sqlx::query_as(concat!(
+        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort, approvals,
+             parent_id, parent_call)
+         SELECT user_id, folder_id, ?, ?, ?, ?, approvals, id, ?
+         FROM sessions WHERE id = ? AND user_id = ?
+         RETURNING ",
+        session_columns!()
+    ))
+    .bind(title)
+    .bind(model.provider)
+    .bind(model.model)
+    .bind(model.effort)
+    .bind(call)
+    .bind(parent)
+    .bind(user.0)
+    .fetch_optional(&state.db)
+    .await?;
+    session.ok_or(ApiError::NotFound)
+}
+
+/// A session of the user's, as the list has it; not found unless it's theirs.
+pub async fn get_owned(state: &AppState, user: User, id: i64) -> Result<Session, ApiError> {
+    let mut conn = state.db.acquire().await?;
+    ensure_owned(&mut *conn, user, id).await?;
+    let session = fetch(&mut *conn, id).await?;
+    Ok(Session {
+        running: state.runs.is_running(id),
+        waiting: state.runs.is_waiting(id),
+        ..session
+    })
+}
+
 #[derive(Deserialize)]
 struct UpdateSession {
     #[serde(default)]
@@ -314,19 +364,33 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Deletes the user's session with its messages, and stops its run.
+/// Deletes the user's session with its messages and its subagents, and stops their runs.
 pub async fn remove(state: &AppState, user: User, id: i64) -> Result<(), ApiError> {
+    let mut tx = state.db.begin().await?;
+    // The subagents first, to know which runs to stop (the cascade would delete them anyway).
+    // Writing first also keeps the transaction from failing on another run's write meanwhile.
+    let subagents: Vec<i64> =
+        sqlx::query_scalar("DELETE FROM sessions WHERE parent_id = ? AND user_id = ? RETURNING id")
+            .bind(id)
+            .bind(user.0)
+            .fetch_all(&mut *tx)
+            .await?;
     let deleted = sqlx::query("DELETE FROM sessions WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(user.0)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     if deleted == 0 {
         return Err(ApiError::NotFound);
     }
-    // A run of a deleted session has nowhere to put its reply.
+    tx.commit().await?;
+    // A run of a deleted session has nowhere to put its reply. Stopping the session's run stops
+    // its subagents' too, but they may also run without it (a message sent to one).
     state.runs.stop(id);
+    for subagent in subagents {
+        state.runs.stop(subagent);
+    }
     Ok(())
 }
 
@@ -396,18 +460,31 @@ pub async fn start_turn(
     let effort = model.effort.as_deref().and_then(Effort::parse);
 
     let mut tx = state.db.begin().await?;
-    ensure_owned(&mut *tx, user, id).await?;
+    // Writing first, so the transaction holds the write lock from the start: one that read first
+    // couldn't write after another run wrote meanwhile.
+    let updated = sqlx::query(
+        "UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ? AND user_id = ?",
+    )
+    .bind(&model.provider)
+    .bind(&model.model)
+    .bind(&model.effort)
+    .bind(id)
+    .bind(user.0)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiError::NotFound);
+    }
+    // Dropping the transaction undoes the model's change.
     if state.runs.is_running(id) {
         return Err(already_running());
     }
-    sqlx::query("UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ?")
-        .bind(&model.provider)
-        .bind(&model.model)
-        .bind(&model.effort)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let approvals = fetch(&mut *tx, id).await?.approvals;
+    let Session {
+        approvals,
+        parent_id,
+        ..
+    } = fetch(&mut *tx, id).await?;
     let earlier = load_messages(&mut *tx, id).await?;
     let mut block = json!({ "type": "text", "text": text });
     if let Some(package) = watchdog {
@@ -424,6 +501,7 @@ pub async fn start_turn(
 
     let request = runs::Request {
         session: id,
+        parent: parent_id,
         user: user.0,
         provider,
         model: model_id,
@@ -559,27 +637,36 @@ async fn compact(
     let effort = model.effort.as_deref().and_then(Effort::parse);
 
     let mut tx = state.db.begin().await?;
-    ensure_owned(&mut *tx, user, id).await?;
+    // Writing first, as in `start_turn`; dropping the transaction undoes it.
+    let updated = sqlx::query(
+        "UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ? AND user_id = ?",
+    )
+    .bind(&model.provider)
+    .bind(&model.model)
+    .bind(&model.effort)
+    .bind(id)
+    .bind(user.0)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiError::NotFound);
+    }
     if state.runs.is_running(id) {
         return Err(already_running());
     }
+    let parent = fetch(&mut *tx, id).await?.parent_id;
     let messages = load_messages(&mut *tx, id).await?;
     if !runs::has_news(&messages) {
         return Err(ApiError::BadRequest(
             "there's nothing to compact: nothing was said since the last summary".into(),
         ));
     }
-    sqlx::query("UPDATE sessions SET provider = ?, model = ?, effort = ? WHERE id = ?")
-        .bind(&model.provider)
-        .bind(&model.model)
-        .bind(&model.effort)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
 
     let request = runs::Request {
         session: id,
+        parent,
         user: user.0,
         provider,
         model: model_id,

@@ -1,3 +1,4 @@
+mod agents;
 mod automations;
 mod db;
 mod error;
@@ -6,6 +7,7 @@ mod patch;
 mod providers;
 mod runs;
 mod sessions;
+mod settings;
 mod shared;
 mod skills;
 mod spa;
@@ -37,6 +39,7 @@ impl AppState {
             db: self.db.clone(),
             providers: self.providers.clone(),
             tools: self.tools.clone(),
+            runs: self.runs.clone(),
         }
     }
 }
@@ -61,6 +64,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .merge(sessions::router())
         .merge(providers::router())
         .merge(automations::router())
+        .merge(settings::router())
         .with_state(state);
     let router = Router::new().nest("/api", api);
 

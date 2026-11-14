@@ -317,7 +317,7 @@ async fn delete(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::HashMap,
         sync::atomic::{AtomicUsize, Ordering},
@@ -347,7 +347,10 @@ mod tests {
     /// known window. `dig` counts too, calling a tool every round until the conversation was
     /// compacted. The others say nothing. Asked for a summary, it writes one that ends with the
     /// user's last line, so the conversation goes on with it; for `count, no summary` it fails.
-    async fn fake_system() -> String {
+    /// For subagents: `sleep <ms>` answers `slept` after that long, `list tools` names the tools
+    /// it has, `approve` calls a tool that asks for approval, then says `approved`, and `long
+    /// report` writes 30000 characters.
+    pub(crate) async fn fake_system() -> String {
         let fake = Router::new()
             .route(
                 "/api/packages",
@@ -424,7 +427,42 @@ mod tests {
                         .lines()
                         .rev()
                         .find_map(|line| line.strip_prefix("User: "));
-                    let events = match said.rsplit('\n').next().unwrap_or_default() {
+                    let last = said.rsplit('\n').next().unwrap_or_default();
+                    if let Some(ms) = last.strip_prefix("sleep ") {
+                        let ms = ms.parse().unwrap_or(0);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    let tool_names = || {
+                        let names: Vec<&str> = request
+                            .tools
+                            .iter()
+                            .map(|tool| tool.name.as_str())
+                            .collect();
+                        names.join(" ")
+                    };
+                    let end = |text: String| {
+                        vec![
+                            Event::Text { text },
+                            Event::Stop {
+                                reason: StopReason::EndTurn,
+                            },
+                        ]
+                    };
+                    let events = match last {
+                        _ if last.starts_with("sleep ") && !summarizing => end("slept".into()),
+                        "list tools" if !summarizing => end(tool_names()),
+                        "long report" if !summarizing => end("x".repeat(30_000)),
+                        "approve" if !summarizing && !answered_tools => vec![
+                            Event::ToolUse {
+                                id: format!("call-{}", request.messages.len()),
+                                name: "shared_list".into(),
+                                input: json!({ "path": "/shared", "approval": "to see" }),
+                            },
+                            Event::Stop {
+                                reason: StopReason::ToolUse,
+                            },
+                        ],
+                        "approve" if !summarizing => end("approved".into()),
                         _ if summarizing => match user.unwrap_or_default() {
                             "count, no summary" | "dig, no summary" => {
                                 if user == Some("dig, no summary") {
@@ -521,14 +559,15 @@ mod tests {
         url
     }
 
-    struct Agent {
-        router: Router,
-        db: sqlx::SqlitePool,
+    pub(crate) struct Agent {
+        pub(crate) router: Router,
+        pub(crate) db: sqlx::SqlitePool,
+        pub(crate) state: AppState,
         _dir: tempfile::TempDir,
     }
 
     impl Agent {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = crate::db::open(&dir.path().join("state.db")).await.unwrap();
             let api = SystemApi::at(&fake_system().await, "token");
@@ -542,14 +581,15 @@ mod tests {
                 runs: Default::default(),
             };
             Self {
-                router: crate::app(state, None),
+                router: crate::app(state.clone(), None),
                 db,
+                state,
                 _dir: dir,
             }
         }
 
         /// Calls the API as a package's backend, or with the user's headers.
-        async fn call(
+        pub(crate) async fn call(
             &self,
             method: &str,
             path: &str,
@@ -579,7 +619,7 @@ mod tests {
             (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
         }
 
-        async fn status(&self, id: i64) -> Value {
+        pub(crate) async fn status(&self, id: i64) -> Value {
             let (code, status) = self
                 .call(
                     "GET",
@@ -593,7 +633,7 @@ mod tests {
         }
 
         /// The status once the session's run is over.
-        async fn ended(&self, id: i64) -> Value {
+        pub(crate) async fn ended(&self, id: i64) -> Value {
             for _ in 0..500 {
                 let status = self.status(id).await;
                 if status["running"] == false {
@@ -604,14 +644,14 @@ mod tests {
             panic!("the run of session {id} didn't end");
         }
 
-        async fn messages(&self, id: i64) -> Vec<Value> {
+        pub(crate) async fn messages(&self, id: i64) -> Vec<Value> {
             let path = format!("/sessions/{id}/messages");
             let (code, messages) = self.call("GET", &path, Some(1), None).await;
             assert_eq!(code, StatusCode::OK, "{messages}");
             messages.as_array().unwrap().clone()
         }
 
-        async fn send(&self, id: i64, text: &str) -> StatusCode {
+        pub(crate) async fn send(&self, id: i64, text: &str) -> StatusCode {
             let body = json!({ "user": 1, "text": text });
             let path = format!("/automations/sessions/{id}/messages");
             self.call("POST", &path, None, Some(body)).await.0
