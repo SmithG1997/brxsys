@@ -1,6 +1,6 @@
 import { cx, formatBytes, IconButton } from '@brxsys/ui-kit'
 import { Image as ImageIcon, LoaderCircle, Paperclip } from '@brxsys/ui-kit/icons'
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { attachmentUrl, uploadWithProgress } from './api'
 import { Markdown } from './Markdown'
 
@@ -38,11 +38,30 @@ export function MarkdownEditor({ value, onChange, taskId, placeholder, rows = 6,
   const [uploads, setUploads] = useState<Upload[]>([])
   const [dragOver, setDragOver] = useState(false)
   const area = useRef<HTMLTextAreaElement>(null)
+  const box = useRef<HTMLDivElement>(null)
   const images = useRef<HTMLInputElement>(null)
   const files = useRef<HTMLInputElement>(null)
   // The latest text, for inserting after an upload that finished while the user kept typing.
   const latest = useRef(value)
   latest.current = value
+
+  // When the frame gets shorter while the text has focus (an on-screen keyboard opening), the
+  // editor is scrolled back into view with its buttons, so the keyboard doesn't cover them. An
+  // editor taller than what's left is left to the browser, which keeps the caret in view.
+  useEffect(() => {
+    const onResize = () => {
+      const editor = box.current
+      if (!editor || !editor.contains(document.activeElement)) return
+      const height = window.visualViewport?.height ?? window.innerHeight
+      if (editor.getBoundingClientRect().height <= height) editor.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+    window.addEventListener('resize', onResize)
+    window.visualViewport?.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.visualViewport?.removeEventListener('resize', onResize)
+    }
+  }, [])
 
   const upload = async (picked: File[]) => {
     if (!picked.length) return
@@ -98,7 +117,7 @@ export function MarkdownEditor({ value, onChange, taskId, placeholder, rows = 6,
   )
 
   return (
-    <div className={cx('md-editor', compact && 'md-editor--compact', focused && 'md-editor--focused', dragOver && 'md-editor--drop')}>
+    <div ref={box} className={cx('md-editor', compact && 'md-editor--compact', focused && 'md-editor--focused', dragOver && 'md-editor--drop')}>
       {!compact && (
         <div className="md-toolbar">
           <div className="segmented" role="tablist" aria-label={`${label} mode`}>

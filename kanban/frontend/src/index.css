@@ -1418,6 +1418,8 @@ body,
   gap: 2px;
   min-width: 230px;
   max-height: min(380px, 60vh);
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
   padding: 6px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
@@ -1433,6 +1435,12 @@ body,
 
 .menu-popover--left {
   left: 0;
+}
+
+/* Opened above its button when there's more room there (see Menu.tsx, which also shifts it sideways). */
+.menu-popover--up {
+  top: auto;
+  bottom: calc(100% + 6px);
 }
 
 .menu-item {
@@ -1480,6 +1488,11 @@ body,
 .menu-check {
   width: 14px;
   height: 14px;
+}
+
+/* Items only phones show, for what their smaller header leaves out. */
+.menu-item--phone {
+  display: none;
 }
 
 .menu-divider {
@@ -2361,6 +2374,26 @@ body,
   background: var(--bx-blue);
 }
 
+/* Phones: the graph can only be looked at. */
+.pipe-phone-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bx-surface-2);
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  line-height: 1.4;
+}
+
+.pipe-phone-note .lucide {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
 .pipe-join {
   display: flex;
   flex-direction: column;
@@ -2745,5 +2778,309 @@ body,
 
   .board-area:has(.new-card) .column-tabs {
     display: none;
+  }
+}
+
+/*
+ * The task page under the tablet breakpoint: one column. Its details come first as a compact block
+ * (the flags above them), then the description and subtasks, dependencies and files, and the runs and
+ * activity last. The rail's parts take their places in the page's column.
+ */
+@media (width < 960px) {
+  /* One track that can't grow past the page: a wide code line or table scrolls in itself. */
+  .task-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+
+  .task-main,
+  .task-rail {
+    display: contents;
+  }
+
+  .task-main > .flagged,
+  .task-main > .waiting {
+    order: -2;
+  }
+
+  .rail-panel--details {
+    order: -1;
+    gap: 2px;
+    padding: 10px 14px;
+  }
+
+  .rail-panel--dependencies,
+  .rail-panel--files {
+    order: 1;
+  }
+
+  /* A long file name is cut in its thumbnail rather than widening it. */
+  .thumbs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .task-section--runs,
+  .task-section--activity {
+    order: 2;
+  }
+
+  /* The header's meta line says the same; the "⋯" menu deletes the task. */
+  .rail-meta,
+  .rail-delete {
+    display: none;
+  }
+
+  .pipe-agent {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* A long word or link breaks rather than widening the page; tables and code still scroll. */
+  .kb-markdown {
+    overflow-wrap: break-word;
+  }
+}
+
+/* Touch screens have no hover: the rows' remove buttons and a comment's actions always show. */
+@media (hover: none), (pointer: coarse) {
+  .subtask .row-remove,
+  .dep .row-remove,
+  .file .row-remove {
+    position: static;
+    flex: none;
+    margin-left: 2px;
+    background: none;
+  }
+
+  .row-remove,
+  .comment-actions {
+    opacity: 1;
+  }
+}
+
+/* Fields at 16px on phones and touch screens, so iOS doesn't zoom in on focus (as the kit's are). */
+@media (width < 640px), (pointer: coarse) {
+  .md-textarea,
+  .md-textarea--source,
+  .dashed-row input,
+  .inline-input {
+    font-size: 16px;
+  }
+}
+
+/*
+ * Phones: the task page's top bar stays on one line (the link is copied from the "⋯" menu), section
+ * headers wrap their actions under the title, and the settings dialogs and automations are one column.
+ */
+@media (width < 640px) {
+  .task-top {
+    gap: 8px;
+  }
+
+  .task-back {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .task-back-board {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .task-back strong,
+  .task-back-sep,
+  .task-top-actions {
+    flex: none;
+  }
+
+  .task-top-wide {
+    display: none;
+  }
+
+  .menu-item--phone {
+    display: flex;
+  }
+
+  .task-header {
+    margin: 12px 0 20px;
+  }
+
+  .task-title {
+    font-size: 22px;
+  }
+
+  .task-section > header {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .task-section-actions {
+    flex-wrap: wrap;
+  }
+
+  /* A long column name wraps in its chip rather than pushing the row out. */
+  .prop-value .menu {
+    min-width: 0;
+  }
+
+  .prop-value .value-chip {
+    height: auto;
+    min-height: 30px;
+    min-width: 0;
+    text-align: left;
+  }
+
+  .comment {
+    gap: 8px;
+  }
+
+  .history {
+    padding-left: 4px;
+  }
+
+  .run-head {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .picker-results {
+    min-width: 0;
+  }
+
+  .picker-results button {
+    flex-wrap: wrap;
+  }
+
+  .picker-where {
+    flex-basis: 100%;
+    padding-left: 30px;
+    white-space: normal;
+  }
+
+  .md-toolbar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .md-hint {
+    display: none;
+  }
+
+  .md-actions {
+    margin-left: auto;
+  }
+
+  .md-upload-text {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .md-upload-bar {
+    width: 100%;
+  }
+
+  .move-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Settings: the pages are tabs above the page, which takes the sheet's width. */
+  .settings-modal {
+    width: 100%;
+  }
+
+  .settings-split {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    min-height: 0;
+  }
+
+  .settings-nav {
+    flex-direction: row;
+    gap: 4px;
+    padding: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    border-radius: 12px;
+  }
+
+  .settings-nav-item {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .settings-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .danger-zone {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .danger-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .danger-actions .bx-button {
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  /* A type's colour and icon go under its name. */
+  .type-list li {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--bx-line);
+  }
+
+  .type-list .inline-input {
+    flex-basis: calc(100% - 40px);
+  }
+
+  .type-list .bx-select {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+  }
+
+  .automations-head h1 {
+    font-size: var(--bx-text-h2);
+  }
+
+  .pipe-tab {
+    flex-basis: 130px;
+  }
+
+  .pipe-tabs {
+    overscroll-behavior-x: contain;
+  }
+
+  /* Short enough that the page can still be scrolled past it: a drag on the graph pans the graph. */
+  .pipe-flow {
+    height: min(520px, 60dvh);
+    min-height: 260px;
+  }
+
+  .pipe-panel {
+    padding: 16px;
+  }
+
+  .pipe-panel-head {
+    flex-wrap: wrap;
+  }
+
+  .pipe-name {
+    flex: 1 1 160px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .pipe-fields {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
