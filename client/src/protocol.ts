@@ -2,9 +2,15 @@
 // system's origin. The page only asks; the embedding frame decides which package the page is and
 // answers with a token for it, so a page can't ask for another package's token.
 
-/** Posted by a page to `window.parent`. */
+/**
+ * Posted by a page to `window.parent`, with a `MessagePort` transferred along (`event.ports[0]`)
+ * for the answer.
+ */
 export const TOKEN_REQUEST = 'brxsys:token-request'
-/** The parent's answer, posted back to the requesting frame. */
+/**
+ * The parent's answer, posted on the request's port. Pages from before the port came without one:
+ * those get it posted back to the requesting frame's window.
+ */
 export const TOKEN_RESPONSE = 'brxsys:token'
 
 export type TokenRequest = { type: typeof TOKEN_REQUEST; id: string }

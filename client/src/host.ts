@@ -32,8 +32,15 @@ export function createFrameHost({ mint }: FrameHostOptions): FrameHost {
     if (!source || !iframe) return
     const pkg = frames.get(iframe)!
     const { id } = event.data
+    const [port] = event.ports
 
-    const reply = (response: TokenResponse) => source.postMessage(response, window.location.origin)
+    // On the request's port: a message posted to the frame's window after an await (the mint)
+    // arrives in WebKit with the frame itself as its `source`, so the page couldn't tell it came
+    // from here. The window is only for pages from before the port.
+    const reply = (response: TokenResponse) => {
+      if (port) port.postMessage(response)
+      else source.postMessage(response, window.location.origin)
+    }
     if (!showsPackage(source, pkg)) {
       reply({ type: TOKEN_RESPONSE, id, error: `the frame isn't showing ${pkg}` })
       return

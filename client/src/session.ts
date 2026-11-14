@@ -130,33 +130,41 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
   }
 }
 
-/** One request to the parent frame, answered by its frame host. */
+/**
+ * One request to the parent frame, answered by its frame host on the port sent along. Only the
+ * parent gets that port, so an answer on it is the parent's, whatever `event.source` would say:
+ * WebKit gives an answer posted to this window after the host's await this window as its source.
+ */
 function ask(timeout: number): Promise<Grant> {
   const id = crypto.randomUUID()
+  const channel = new MessageChannel()
   return new Promise((resolve, reject) => {
     const done = () => {
-      window.removeEventListener('message', onMessage)
+      window.removeEventListener('message', onWindowMessage)
+      channel.port1.close()
       clearTimeout(timer)
     }
-    const onMessage = (event: MessageEvent) => {
-      if (
-        event.source !== window.parent ||
-        event.origin !== window.location.origin ||
-        !isTokenResponse(event.data) ||
-        event.data.id !== id
-      ) {
-        return
-      }
+    // The first answer for this request wins; any later one finds the port closed or is ignored.
+    const answer = (data: unknown) => {
+      if (!isTokenResponse(data) || data.id !== id) return
       done()
-      if (event.data.grant) resolve(event.data.grant)
-      else reject(new Error(event.data.error))
+      if (data.grant) resolve(data.grant)
+      else reject(new Error(data.error))
+    }
+    channel.port1.onmessage = (event: MessageEvent) => answer(event.data)
+    // Hosts from before the port answer to this window instead: trusted only from the parent.
+    const onWindowMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.origin !== window.location.origin) return
+      answer(event.data)
     }
     const timer = setTimeout(() => {
       done()
       reject(new Error('the embedding frame did not answer'))
     }, timeout)
-    window.addEventListener('message', onMessage)
-    // Only to the system's origin: on another site's page the request goes nowhere.
-    window.parent.postMessage({ type: TOKEN_REQUEST, id } satisfies TokenRequest, window.location.origin)
+    window.addEventListener('message', onWindowMessage)
+    // Only to the system's origin: on another site's page the request (and its port) goes nowhere.
+    window.parent.postMessage({ type: TOKEN_REQUEST, id } satisfies TokenRequest, window.location.origin, [
+      channel.port2,
+    ])
   })
 }
