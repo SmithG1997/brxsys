@@ -11,7 +11,7 @@ import {
   Textarea,
 } from '@brxsys/ui-kit'
 import { Eye, EyeOff, Paperclip, Plus, X } from '@brxsys/ui-kit/icons'
-import { useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, type FocusEvent, type FormEvent } from 'react'
 import { api, errorMessage, readBase64, type Entry, type EntryInput, type FieldInput, type Kind } from './api'
 
 const MAX_FILE = 1024 * 1024
@@ -33,6 +33,29 @@ type Row = {
   /** The stored file's name and size, when there is one. */
   stored?: { name: string; size: number }
   shown: boolean
+}
+
+/**
+ * Keeps the focused control in view when the keyboard leaves the page only a few lines: WebKit
+ * doesn't scroll a field focused with Tab or the keyboard's arrows into view inside the frame, and a
+ * textarea taller than what's left is kept with its top (where typing starts) on screen. Only this
+ * page scrolls: scrollIntoView would also scroll the system's page around the frame.
+ */
+function keepInView(event: FocusEvent<HTMLFormElement>) {
+  const control = event.target
+  if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement)) {
+    return
+  }
+  requestAnimationFrame(() => {
+    if (document.activeElement !== control) return
+    const { top, bottom, height } = control.getBoundingClientRect()
+    const margin = Math.min(4, Math.max(0, (window.innerHeight - height) / 2))
+    if (top < margin) {
+      window.scrollBy(0, top - margin)
+    } else if (bottom > window.innerHeight - margin) {
+      window.scrollBy(0, Math.min(bottom - window.innerHeight + margin, top - margin))
+    }
+  })
 }
 
 let nextKey = 0
@@ -114,9 +137,14 @@ export function EntryForm({
   }
 
   return (
-    <Card>
+    <Card className="entry-editor">
       <CardHeader title={entry ? `Edit ${entry.name}` : 'New secret'} />
-      <form className="entry-form" autoComplete="off" {...IGNORED} onSubmit={(event) => void submit(event)}
+      <form
+        className="entry-form"
+        autoComplete="off"
+        {...IGNORED}
+        onFocus={keepInView}
+        onSubmit={(event) => void submit(event)}
       >
         {error && <Banner title="Couldn't save it">{error}</Banner>}
         <div className="entry-form-row">

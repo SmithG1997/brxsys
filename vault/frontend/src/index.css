@@ -176,6 +176,18 @@
     overflow-wrap: anywhere;
   }
 
+  /* The other places an entry's name shows: the edit form's title and the delete dialog. */
+  .entry-editor .bx-card-header-text,
+  .entry-editor .bx-card-title,
+  .bx-modal-heading {
+    min-width: 0;
+  }
+
+  .entry-editor .bx-card-title,
+  .bx-modal-title {
+    overflow-wrap: anywhere;
+  }
+
   .entry-title .bx-pill {
     flex-shrink: 0;
   }
@@ -185,6 +197,16 @@
     flex-direction: column;
     align-items: stretch;
     gap: 2px;
+  }
+
+  .entry-field-list dt,
+  .entry-field-list dd {
+    min-width: 0;
+  }
+
+  /* Field names are free text: a long one without spaces wraps instead of widening the page. */
+  .entry-field-list dt {
+    overflow-wrap: anywhere;
   }
 
   .entry-field-list dd {
