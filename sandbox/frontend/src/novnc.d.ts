@@ -16,6 +16,9 @@ declare module '@novnc/novnc' {
     focusOnClick: boolean
     disconnect(): void
     sendCtrlAltDel(): void
+    /** Presses (and releases, when `down` is left out) a key: an X keysym, and the key's
+     * KeyboardEvent.code, sent as a scancode to servers that take them (QEMU). */
+    sendKey(keysym: number, code: string | null, down?: boolean): void
     focus(options?: FocusOptions): void
   }
 }

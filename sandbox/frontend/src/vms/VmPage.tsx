@@ -99,7 +99,9 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
   const changing = status === 'starting' || status === 'stopping'
 
   return (
-    <Container className="vm-page">
+    // The terminal and the screen want the room: on short touch screens (a phone in landscape, or
+    // with the keyboard open) the header keeps just the title there.
+    <Container className={tab === 'overview' ? 'vm-page' : 'vm-page vm-page--live'}>
       <PageHeader
         breadcrumbs={<Breadcrumbs items={[{ label: 'VMs', onClick: back }, { label: name }]} />}
         title={
