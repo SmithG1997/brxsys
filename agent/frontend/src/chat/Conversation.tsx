@@ -196,6 +196,8 @@ export function Conversation({
   }, [byUser, leave])
 
   const jump = useCallback(() => {
+    // Whatever the finger was on, it's off the list now.
+    touching.current = false
     stuck.current = true
     setBehind(false)
     lastInput.current = -Infinity
@@ -255,16 +257,31 @@ export function Conversation({
       )
         leave()
     }
-    const onTouchStart = () => {
-      input()
-      touching.current = true
-    }
+    // A touch's end goes to the node it started on, even once React has removed that node (the
+    // writing reply is swapped for the stored message when the run ends); it then never reaches
+    // the list. So listen for it on that node itself.
+    const ends = new Set<EventTarget>()
     const onTouchEnd = (event: TouchEvent) => {
+      const target = event.currentTarget
+      if (target) {
+        target.removeEventListener('touchend', onTouchEnd as EventListener)
+        target.removeEventListener('touchcancel', onTouchEnd as EventListener)
+        ends.delete(target)
+      }
       input()
       if (event.touches.length > 0) return
       touching.current = false
       // Catch up with what came while the finger was down, unless it scrolled up.
       follow()
+    }
+    const onTouchStart = (event: TouchEvent) => {
+      input()
+      touching.current = true
+      const target = event.target
+      if (!target || ends.has(target)) return
+      ends.add(target)
+      target.addEventListener('touchend', onTouchEnd as EventListener)
+      target.addEventListener('touchcancel', onTouchEnd as EventListener)
     }
     // Keys typed into the composer (Space, arrows) don't scroll the list: when the composer grows
     // a line, WebKit scrolls the list up, and that mustn't count as the user's.
@@ -305,8 +322,6 @@ export function Conversation({
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
     element.addEventListener('touchmove', input, { passive: true })
-    element.addEventListener('touchend', onTouchEnd)
-    element.addEventListener('touchcancel', onTouchEnd)
     // The scrollbar or the list pressed with the mouse; keys scroll the list from anywhere in the
     // page but a text field.
     element.addEventListener('pointerdown', onPointerDown)
@@ -321,8 +336,10 @@ export function Conversation({
       element.removeEventListener('wheel', onWheel)
       element.removeEventListener('touchstart', onTouchStart)
       element.removeEventListener('touchmove', input)
-      element.removeEventListener('touchend', onTouchEnd)
-      element.removeEventListener('touchcancel', onTouchEnd)
+      for (const target of ends) {
+        target.removeEventListener('touchend', onTouchEnd as EventListener)
+        target.removeEventListener('touchcancel', onTouchEnd as EventListener)
+      }
       element.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('pointerup', onPointerUp, true)
       window.removeEventListener('pointercancel', onPointerUp, true)
@@ -460,7 +477,13 @@ export function Conversation({
             so showing them moves nothing. */}
         <div className="chat-above">
           {behind && (
-            <button type="button" className="chat-jump" onClick={jump}>
+            <button
+              type="button"
+              className="chat-jump"
+              // Tapped without taking the focus from the text, so a phone's keyboard stays open.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={jump}
+            >
               <ArrowDown aria-hidden />
               Jump to latest
             </button>
@@ -826,6 +849,8 @@ function Composer({
           className="chat-send"
           aria-label="Stop"
           title="Stop"
+          // Like Send: the keyboard stays open.
+          onPointerDown={(event) => event.preventDefault()}
           onClick={(event) => {
             event.stopPropagation()
             onStop()
