@@ -78,6 +78,15 @@ function scrolledUp(element: HTMLElement, lastTop: number): boolean {
   return top < lastTop - 1 && element.scrollHeight - top - element.clientHeight > 1
 }
 
+/** Whether the list, scrolled up, was just pulled to its very end because it can scroll less
+ * than before (it got taller, e.g. the keyboard closed): it's at the end then, so it follows
+ * again. A late scroll event at the end while the list only grows (as during a reply) isn't
+ * this, so it can't undo the user leaving the end. */
+function clamped(element: HTMLElement, lastMax: number): boolean {
+  const max = element.scrollHeight - element.clientHeight
+  return max < lastMax - 1 && max - element.scrollTop <= 1
+}
+
 export function Conversation({
   messages,
   error,
@@ -111,6 +120,11 @@ export function Conversation({
   const lastTop = useRef(0)
   /** How tall the list was then: when it changed since, so did the scroll, by the browser. */
   const lastHeight = useRef(0)
+  /** How far the list could scroll then: when that shrank (the list got taller, e.g. the keyboard
+   * closed), the browser pulls a list scrolled up a little back to its very end. */
+  const lastMax = useRef(0)
+  /** The list was the last thing clicked or touched: keys outside text fields scroll it then. */
+  const keysScroll = useRef(false)
   /** When the user last wheeled, touched or clicked the list, or pressed a key that scrolls. */
   const lastInput = useRef(-Infinity)
   /** When the list last followed its end. */
@@ -152,10 +166,16 @@ export function Conversation({
     // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
     // the list may have grown in between, so this is the last moment to leave them there.
     if (byUser(element) && scrolledUp(element, lastTop.current)) leave()
+    if (!stuck.current && clamped(element, lastMax.current)) {
+      stuck.current = true
+      setBehind(false)
+    }
+    lastMax.current = element.scrollHeight - element.clientHeight
     if (!stuck.current) return
     element.scrollTop = element.scrollHeight
     lastTop.current = element.scrollTop
     lastHeight.current = element.clientHeight
+    lastMax.current = element.scrollHeight - element.clientHeight
     lastFollow.current = performance.now()
   }, [byUser, leave])
 
@@ -172,17 +192,20 @@ export function Conversation({
     const user = byUser(element)
     const distance = element.scrollHeight - element.scrollTop - element.clientHeight
     if (user && scrolledUp(element, lastTop.current)) stuck.current = false
-    // Back near the end: follow again, once the list moved down to it (or can't scroll at all). A
-    // late scroll event from an earlier follow, near the end, mustn't undo the user leaving it.
+    // Back near the end: follow again, once the list moved down to it, was pulled to its very end
+    // by getting taller, or can't scroll at all. A late scroll event from an earlier follow, near
+    // the end, mustn't undo the user leaving it.
     else if (
       distance <= STICK_DISTANCE &&
       (stuck.current ||
         element.scrollTop > lastTop.current + 1 ||
+        clamped(element, lastMax.current) ||
         element.scrollHeight - element.clientHeight <= 1)
     )
       stuck.current = true
     lastTop.current = element.scrollTop
     lastHeight.current = element.clientHeight
+    lastMax.current = element.scrollHeight - element.clientHeight
     setBehind(!stuck.current)
     // Scrolled away from the end by the browser rather than the user: back to it.
     if (stuck.current && !user && distance > 1) follow()
@@ -219,9 +242,15 @@ export function Conversation({
       // A key that scrolls the list up leaves the end at once, like the wheel: WebKit's smooth
       // scroll would be cancelled by the next chunk's follow.
       const up = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
+      // With the focus on the page itself, keys scroll the list only if it was clicked last;
+      // otherwise they may scroll nothing, and a scroll they do cause still leaves in onScroll.
       const target = event.target
-      const onList = target === document.body || (target instanceof Node && element.contains(target))
+      const onList =
+        (target === document.body && keysScroll.current) || (target instanceof Node && element.contains(target))
       if (up && onList && element.scrollTop > 0) leave()
+    }
+    const onPress = (event: Event) => {
+      keysScroll.current = event.target instanceof Node && element.contains(event.target)
     }
     // A button held down (the scrollbar's thumb, maybe for a while before dragging) is input until
     // it's let go. Some browsers send no pointerup after a scrollbar drag: a move with no button
@@ -251,6 +280,7 @@ export function Conversation({
     window.addEventListener('pointermove', onPointerMove, true)
     window.addEventListener('blur', onPointerUp)
     window.addEventListener('keydown', onKey, true)
+    window.addEventListener('pointerdown', onPress, true)
     return () => {
       element.removeEventListener('wheel', onWheel)
       element.removeEventListener('touchstart', onTouchStart)
@@ -263,6 +293,7 @@ export function Conversation({
       window.removeEventListener('pointermove', onPointerMove, true)
       window.removeEventListener('blur', onPointerUp)
       window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointerdown', onPress, true)
     }
   }, [follow, leave])
 
