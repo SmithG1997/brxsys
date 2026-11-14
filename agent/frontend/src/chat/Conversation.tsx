@@ -87,6 +87,17 @@ function clamped(element: HTMLElement, lastMax: number): boolean {
   return max < lastMax - 1 && max - element.scrollTop <= 1
 }
 
+/** Whether something scrollable inside the list, from the element up to the list, can still
+ * scroll up: a wheel or key going up then scrolls it (a tool's output, a code block), not the
+ * list. */
+function innerScrollsUp(from: Element | null, list: HTMLElement): boolean {
+  for (let node = from; node && node !== list && list.contains(node); node = node.parentElement) {
+    if (node.scrollTop <= 0 || node.scrollHeight <= node.clientHeight) continue
+    if (/auto|scroll/.test(getComputedStyle(node).overflowY)) return true
+  }
+  return false
+}
+
 export function Conversation({
   messages,
   error,
@@ -123,8 +134,9 @@ export function Conversation({
   /** How far the list could scroll then: when that shrank (the list got taller, e.g. the keyboard
    * closed), the browser pulls a list scrolled up a little back to its very end. */
   const lastMax = useRef(0)
-  /** The list was the last thing clicked or touched: keys outside text fields scroll it then. */
-  const keysScroll = useRef(false)
+  /** What in the list was last clicked or touched, if the list was: keys outside text fields
+   * scroll it (or the scroller inside it that was clicked) then. */
+  const pressed = useRef<Element | null>(null)
   /** When the user last wheeled, touched or clicked the list, or pressed a key that scrolls. */
   const lastInput = useRef(-Infinity)
   /** When the list last followed its end. */
@@ -221,7 +233,15 @@ export function Conversation({
       // A pinch on a trackpad (ctrl+wheel) zooms; it doesn't scroll.
       if (event.ctrlKey) return
       input()
-      if (event.deltaY < 0 && element.scrollTop > 0) leave()
+      // Only a mostly upward wheel that the list itself takes leaves the end at once. A sideways
+      // swipe, or one an inner scroller takes, may not move the list: if it does, onScroll sees it.
+      if (
+        event.deltaY < 0 &&
+        Math.abs(event.deltaY) > Math.abs(event.deltaX) &&
+        element.scrollTop > 0 &&
+        !innerScrollsUp(event.target instanceof Element ? event.target : null, element)
+      )
+        leave()
     }
     const onTouchStart = () => {
       input()
@@ -242,15 +262,17 @@ export function Conversation({
       // A key that scrolls the list up leaves the end at once, like the wheel: WebKit's smooth
       // scroll would be cancelled by the next chunk's follow.
       const up = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
-      // With the focus on the page itself, keys scroll the list only if it was clicked last;
-      // otherwise they may scroll nothing, and a scroll they do cause still leaves in onScroll.
+      // With the focus on the page itself, keys scroll what was clicked last, so the list only if
+      // it was; otherwise they may scroll nothing, and a scroll they do cause still leaves in
+      // onScroll. A scroller inside the list that can still go up takes the key itself.
       const target = event.target
-      const onList =
-        (target === document.body && keysScroll.current) || (target instanceof Node && element.contains(target))
-      if (up && onList && element.scrollTop > 0) leave()
+      const from =
+        target === document.body ? pressed.current : target instanceof Element && element.contains(target) ? target : null
+      if (up && from && element.scrollTop > 0 && !innerScrollsUp(from, element)) leave()
     }
     const onPress = (event: Event) => {
-      keysScroll.current = event.target instanceof Node && element.contains(event.target)
+      const target = event.target
+      pressed.current = target instanceof Element && element.contains(target) ? target : null
     }
     // A button held down (the scrollbar's thumb, maybe for a while before dragging) is input until
     // it's let go. Some browsers send no pointerup after a scrollbar drag: a move with no button
