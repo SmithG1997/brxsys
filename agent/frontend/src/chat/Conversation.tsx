@@ -259,29 +259,54 @@ export function Conversation({
     }
     // A touch's end goes to the node it started on, even once React has removed that node (the
     // writing reply is swapped for the stored message when the run ends); it then never reaches
-    // the list. So listen for it on that node itself.
-    const ends = new Set<EventTarget>()
-    const onTouchEnd = (event: TouchEvent) => {
-      const target = event.currentTarget
-      if (target) {
+    // the list. So listen for it on that node itself. Each finger on the list is tracked by its
+    // identifier with the node it started on: two fingers may share a node (a pinch), and a
+    // finger elsewhere (on the composer) may still be down when the last one on the list lifts.
+    const fingers = new Map<number, EventTarget>()
+    // The touches an event started or ended. An event without them (a script's plain Event) is
+    // one finger on its target.
+    const changed = (event: TouchEvent) =>
+      event.changedTouches
+        ? Array.from(event.changedTouches, (touch) => ({ id: touch.identifier, target: touch.target }))
+        : event.target
+          ? [{ id: -1, target: event.target }]
+          : []
+    const listened = new Set<EventTarget>()
+    /** Forgets the fingers that are no longer down, and stops listening on their nodes. */
+    const release = (event: TouchEvent) => {
+      const down = new Set(Array.from(event.touches ?? [], (touch) => touch.identifier))
+      const had = fingers.size > 0
+      for (const id of fingers.keys()) if (!down.has(id)) fingers.delete(id)
+      const still = new Set(fingers.values())
+      for (const target of listened) {
+        if (still.has(target)) continue
         target.removeEventListener('touchend', onTouchEnd as EventListener)
         target.removeEventListener('touchcancel', onTouchEnd as EventListener)
-        ends.delete(target)
+        listened.delete(target)
       }
-      input()
-      if (event.touches.length > 0) return
+      return had && fingers.size === 0
+    }
+    function onTouchEnd(event: TouchEvent) {
+      // Only a finger from the list is input: a tap on the composer mustn't make the browser's
+      // scroll when the keyboard opens count as the user's.
+      if (changed(event).some((touch) => fingers.has(touch.id))) input()
+      if (!release(event)) return
       touching.current = false
       // Catch up with what came while the finger was down, unless it scrolled up.
       follow()
     }
     const onTouchStart = (event: TouchEvent) => {
       input()
+      // A finger whose end was never seen is gone if it isn't among the touches now.
+      release(event)
       touching.current = true
-      const target = event.target
-      if (!target || ends.has(target)) return
-      ends.add(target)
-      target.addEventListener('touchend', onTouchEnd as EventListener)
-      target.addEventListener('touchcancel', onTouchEnd as EventListener)
+      for (const { id, target } of changed(event)) {
+        fingers.set(id, target)
+        if (listened.has(target)) continue
+        listened.add(target)
+        target.addEventListener('touchend', onTouchEnd as EventListener)
+        target.addEventListener('touchcancel', onTouchEnd as EventListener)
+      }
     }
     // Keys typed into the composer (Space, arrows) don't scroll the list: when the composer grows
     // a line, WebKit scrolls the list up, and that mustn't count as the user's.
@@ -322,6 +347,9 @@ export function Conversation({
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
     element.addEventListener('touchmove', input, { passive: true })
+    // Ends of fingers that are still attached, or of fingers elsewhere, also tell which are down.
+    window.addEventListener('touchend', onTouchEnd, true)
+    window.addEventListener('touchcancel', onTouchEnd, true)
     // The scrollbar or the list pressed with the mouse; keys scroll the list from anywhere in the
     // page but a text field.
     element.addEventListener('pointerdown', onPointerDown)
@@ -336,7 +364,9 @@ export function Conversation({
       element.removeEventListener('wheel', onWheel)
       element.removeEventListener('touchstart', onTouchStart)
       element.removeEventListener('touchmove', input)
-      for (const target of ends) {
+      window.removeEventListener('touchend', onTouchEnd, true)
+      window.removeEventListener('touchcancel', onTouchEnd, true)
+      for (const target of listened) {
         target.removeEventListener('touchend', onTouchEnd as EventListener)
         target.removeEventListener('touchcancel', onTouchEnd as EventListener)
       }
