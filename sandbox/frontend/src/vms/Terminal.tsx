@@ -104,14 +104,18 @@ export function Terminal({ name }: { name: string }) {
     // xterm.js measures its cells once, when it opens: on a page opened right at the terminal the
     // mono font is still loading then, and the cells come out a fallback's width (54 columns of
     // squeezed text at 375px instead of 47). Measure again once the font is in; xterm only does
-    // that when the font changes, hence the round trip.
-    void document.fonts.load(`${term.options.fontSize}px ${term.options.fontFamily}`).then(() => {
-      if (closed) return
-      const fontFamily = term.options.fontFamily
-      term.options.fontFamily = 'monospace'
-      term.options.fontFamily = fontFamily
-      fit.fit()
-    })
+    // that when the font changes, hence the round trip. It's best-effort: when the font can't load
+    // (offline, blocked), the cells already have the fallback's width and the sizes match.
+    void document.fonts
+      .load(`${term.options.fontSize}px ${term.options.fontFamily}`)
+      .then(() => {
+        if (closed) return
+        const fontFamily = term.options.fontFamily
+        term.options.fontFamily = 'monospace'
+        term.options.fontFamily = fontFamily
+        fit.fit()
+      })
+      .catch(() => {})
 
     // Scrolling back by dragging a finger, which xterm.js doesn't do. In full-screen programs
     // (the alternate screen: less, top, editors) a drag sends arrow keys instead, as a wheel does.
