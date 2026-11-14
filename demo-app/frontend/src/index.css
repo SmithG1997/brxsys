@@ -5,6 +5,15 @@
   padding-bottom: 48px;
 }
 
+/* Phones: the ui-kit's phone breakpoint, written out (CSS variables can't be used in @media). See
+   "Phones and touch screens" in ui-kit/README.md. Container already narrows the side padding. */
+@media (width < 640px) {
+  .page {
+    padding-top: 20px;
+    padding-bottom: 32px;
+  }
+}
+
 /* Inside the system's settings column, which already sets the margins. A little room is kept for
    the cards' shadows, which the iframe would cut off at its edges. */
 .settings {

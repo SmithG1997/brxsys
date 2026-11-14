@@ -90,7 +90,7 @@ export default function App() {
               label={account?.signed_in ? 'Replace the token' : 'Token'}
               hint={
                 <>
-                  Run <Code>claude setup-token</Code> and paste the token it prints.
+                  Run <Code className="copyable">claude setup-token</Code> and paste the token it prints.
                 </>
               }
             >

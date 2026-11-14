@@ -11,13 +11,16 @@ import {
   Textarea,
 } from '@brxsys/ui-kit'
 import { Eye, EyeOff, Paperclip, Plus, X } from '@brxsys/ui-kit/icons'
-import { useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, type FocusEvent, type FormEvent } from 'react'
 import { api, errorMessage, readBase64, type Entry, type EntryInput, type FieldInput, type Kind } from './api'
 
 const MAX_FILE = 1024 * 1024
 
 /** Tells password managers to leave a control alone: these aren't the user's logins. */
 const IGNORED = { 'data-bwignore': 'true', 'data-1p-ignore': 'true', 'data-lpignore': 'true' }
+
+/** Keeps phone keyboards from capitalizing or "correcting" names and secrets as they're typed. */
+const LITERAL = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const
 
 type Row = {
   key: number
@@ -30,6 +33,32 @@ type Row = {
   /** The stored file's name and size, when there is one. */
   stored?: { name: string; size: number }
   shown: boolean
+}
+
+/**
+ * Keeps the focused control in view when the keyboard leaves the page only a few lines: WebKit
+ * doesn't scroll a field focused with Tab or the keyboard's arrows into view inside the frame, and a
+ * textarea taller than what's left is kept with its top (where typing starts) on screen. Only this
+ * page scrolls: scrollIntoView would also scroll the system's page around the frame. Only on phones
+ * (the ui-kit's phone breakpoint, as in index.css) and touch screens, where the keyboard covers the
+ * page, so a desktop mouse click behaves as before.
+ */
+function keepInView(event: FocusEvent<HTMLFormElement>) {
+  if (!window.matchMedia('(width < 640px), (pointer: coarse)').matches) return
+  const control = event.target
+  if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement)) {
+    return
+  }
+  requestAnimationFrame(() => {
+    if (document.activeElement !== control) return
+    const { top, bottom, height } = control.getBoundingClientRect()
+    const margin = Math.min(4, Math.max(0, (window.innerHeight - height) / 2))
+    if (top < margin) {
+      window.scrollBy(0, top - margin)
+    } else if (bottom > window.innerHeight - margin) {
+      window.scrollBy(0, Math.min(bottom - window.innerHeight + margin, top - margin))
+    }
+  })
 }
 
 let nextKey = 0
@@ -111,9 +140,14 @@ export function EntryForm({
   }
 
   return (
-    <Card>
+    <Card className="entry-editor">
       <CardHeader title={entry ? `Edit ${entry.name}` : 'New secret'} />
-      <form className="entry-form" autoComplete="off" {...IGNORED} onSubmit={(event) => void submit(event)}
+      <form
+        className="entry-form"
+        autoComplete="off"
+        {...IGNORED}
+        onFocus={keepInView}
+        onSubmit={(event) => void submit(event)}
       >
         {error && <Banner title="Couldn't save it">{error}</Banner>}
         <div className="entry-form-row">
@@ -125,7 +159,7 @@ export function EntryForm({
               placeholder="gitlab-login"
               required
               autoComplete="off"
-              spellCheck={false}
+              {...LITERAL}
               {...IGNORED}
             />
           </Field>
@@ -157,7 +191,7 @@ export function EntryForm({
                 placeholder="password"
                 required
                 autoComplete="off"
-                spellCheck={false}
+                {...LITERAL}
                 {...IGNORED}
               />
               <Select
@@ -181,7 +215,7 @@ export function EntryForm({
                     onChange={(event) => change(row.key, { value: event.target.value })}
                     placeholder={row.id && row.kind === 'secret' ? 'Unchanged' : undefined}
                     autoComplete="off"
-                    spellCheck={false}
+                    {...LITERAL}
                     {...IGNORED}
                   />
                   {row.kind === 'secret' && (
