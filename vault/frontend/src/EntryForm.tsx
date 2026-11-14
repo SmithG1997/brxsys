@@ -39,9 +39,12 @@ type Row = {
  * Keeps the focused control in view when the keyboard leaves the page only a few lines: WebKit
  * doesn't scroll a field focused with Tab or the keyboard's arrows into view inside the frame, and a
  * textarea taller than what's left is kept with its top (where typing starts) on screen. Only this
- * page scrolls: scrollIntoView would also scroll the system's page around the frame.
+ * page scrolls: scrollIntoView would also scroll the system's page around the frame. Only on phones
+ * (the ui-kit's phone breakpoint, as in index.css) and touch screens, where the keyboard covers the
+ * page, so a desktop mouse click behaves as before.
  */
 function keepInView(event: FocusEvent<HTMLFormElement>) {
+  if (!window.matchMedia('(width < 640px), (pointer: coarse)').matches) return
   const control = event.target
   if (!(control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement || control instanceof HTMLSelectElement)) {
     return

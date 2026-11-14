@@ -188,6 +188,18 @@
     overflow-wrap: anywhere;
   }
 
+  /* Error banners can repeat the user's input, e.g. "there's already an entry named …". */
+  .bx-banner,
+  .bx-banner-text,
+  .bx-banner-body {
+    min-width: 0;
+  }
+
+  .bx-banner-title,
+  .bx-banner-body {
+    overflow-wrap: anywhere;
+  }
+
   .entry-title .bx-pill {
     flex-shrink: 0;
   }
