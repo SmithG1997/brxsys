@@ -1,8 +1,9 @@
 import { Button, cx, EmptyState, Field, IconButton, Input, Modal, Pill, Select, Textarea, useToast } from '@brxsys/ui-kit'
-import { ArrowLeft, Bot, Check, Copy, Trash2, TriangleAlert, Unlink, Workflow } from '@brxsys/ui-kit/icons'
+import { ArrowLeft, Bot, Check, Copy, Monitor, Trash2, TriangleAlert, Unlink, Workflow } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, type BoardView, type Column, type NodeConfig } from './api'
 import { TONES } from './BoardSettings'
+import { PHONE_MEDIA, useMedia } from './media'
 import { PipelineFlow, type Selection } from './PipelineFlow'
 import {
   addNode,
@@ -46,6 +47,8 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
   const [selected, setSelected] = useState<Selection>(null)
   const [saving, setSaving] = useState(false)
   const [leaving, setLeaving] = useState(false)
+  // A phone's screen is too small to drag nodes and links: there the graph is only looked at.
+  const phone = useMedia(PHONE_MEDIA)
   const fail = useCallback((err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }), [toast])
   const problem = useCallback((message: string) => toast({ tone: 'rose', message }), [toast])
 
@@ -145,13 +148,13 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
       <div className="task-top">
         <button type="button" className="task-back" onClick={() => (hasChanges ? setLeaving(true) : onBack())}>
           <ArrowLeft aria-hidden />
-          <span>{board.board.name}</span>
+          <span className="task-back-board">{board.board.name}</span>
           <span className="task-back-sep">/</span>
           <strong>Automations</strong>
         </button>
         <div className="task-top-actions">
           {hasChanges && (
-            <Pill tone="peach" dot>
+            <Pill className="task-top-wide" tone="peach" dot>
               Unsaved changes
             </Pill>
           )}
@@ -198,8 +201,15 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
         saved && <EmptyState icon={<Workflow />} title="No columns" description="Add a column in the board's settings first." />
       ) : (
         <>
+          {phone && (
+            <p className="pipe-phone-note" role="note">
+              <Monitor aria-hidden />
+              Editing the graph needs a larger screen. Drag and pinch to look around it; tap a node for its settings.
+            </p>
+          )}
           <PipelineFlow
-            key={column.id}
+            key={`${column.id}-${phone}`}
+            readOnly={phone}
             draft={current}
             columns={board.columns}
             selected={selected}

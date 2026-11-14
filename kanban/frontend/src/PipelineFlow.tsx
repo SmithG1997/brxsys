@@ -120,14 +120,16 @@ type Props = {
   onAdd: (kind: NodeKind, x: number, y: number) => void
   onTidy: () => void
   onProblem: (message: string) => void
+  /** Only looking (phones): pan and pinch, tap a node to select it, nothing to drag or link. */
+  readOnly?: boolean
 }
 
 /**
  * The node editor: put nodes anywhere, drag them around, link any output to any node's input.
  * Pan by dragging the background, zoom with the wheel or the controls. Delete or Backspace
- * removes what's selected.
+ * removes what's selected. Read-only, it's an overview fitted to its box, zoomed out further.
  */
-export function PipelineFlow({ draft, columns, selected, onSelect, onChange, onAdd, onTidy, onProblem }: Props) {
+export function PipelineFlow({ draft, columns, selected, onSelect, onChange, onAdd, onTidy, onProblem, readOnly = false }: Props) {
   const box = useRef<HTMLDivElement>(null)
   // The draft is what's kept, so the sizes React Flow measures are kept here, by node key.
   const sizes = useRef(new Map<string, { width: number; height: number }>())
@@ -222,21 +224,25 @@ export function PipelineFlow({ draft, columns, selected, onSelect, onChange, onA
         onConnect={onConnect}
         isValidConnection={(c) => c.source !== c.target && kindOf(c.target) !== 'start'}
         onPaneClick={() => onSelect(null)}
-        deleteKeyCode={['Backspace', 'Delete']}
+        deleteKeyCode={readOnly ? null : ['Backspace', 'Delete']}
+        nodesDraggable={!readOnly}
+        nodesConnectable={!readOnly}
         multiSelectionKeyCode={null}
         selectionKeyCode={null}
         snapToGrid
         snapGrid={[8, 8]}
         fitView
         fitViewOptions={{ maxZoom: 1, padding: 0.25 }}
-        minZoom={0.3}
+        minZoom={readOnly ? 0.1 : 0.3}
         maxZoom={1.6}
       >
         <Background gap={20} size={1.2} />
         <Controls showInteractive={false} />
-        <Panel position="top-left">
-          <Palette box={box} draft={draft} selected={selected} onAdd={onAdd} onTidy={onTidy} />
-        </Panel>
+        {!readOnly && (
+          <Panel position="top-left">
+            <Palette box={box} draft={draft} selected={selected} onAdd={onAdd} onTidy={onTidy} />
+          </Panel>
+        )}
       </ReactFlow>
     </div>
   )

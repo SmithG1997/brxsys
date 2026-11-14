@@ -146,6 +146,18 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
   const sendComment = () =>
     comment.trim() && void act(() => api.comment(task.id, comment)).then((ok) => ok && setComment(''))
 
+  const copyLink = () => {
+    // The shell's address, which opens the task in the system; the frame's own if it's not
+    // reachable.
+    let url = window.location.href
+    try {
+      url = window.parent.location.href
+    } catch {
+      // Another origin: keep the frame's.
+    }
+    void copyText(url).then(() => toast({ tone: 'green', message: 'Link copied' }), fail)
+  }
+
   const column = columns.find((c) => c.id === task.column_id)
   const board = boards.find((b) => b.id === task.board_id)
   const waiting = task.depends_on.filter((d) => !d.done)
@@ -157,35 +169,24 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
       <div className="task-top">
         <button type="button" className="task-back" onClick={() => onBack(task.board_id)}>
           <ArrowLeft aria-hidden />
-          <span>{task.board_name}</span>
+          <span className="task-back-board">{task.board_name}</span>
           <span className="task-back-sep">/</span>
           <strong>#{task.id}</strong>
         </button>
         <div className="task-top-actions">
-          <Pill tone={live ? 'green' : 'neutral'} dot title={live ? 'Changes show up live' : 'Reconnecting'}>
+          <Pill className="task-top-wide" tone={live ? 'green' : 'neutral'} dot title={live ? 'Changes show up live' : 'Reconnecting'}>
             {live ? 'Live' : 'Offline'}
           </Pill>
-          <Button
-            size="sm"
-            variant="ghost"
-            icon={<Link2 />}
-            onClick={() => {
-              // The shell's address, which opens the task in the system; the frame's own if it's
-              // not reachable.
-              let url = window.location.href
-              try {
-                url = window.parent.location.href
-              } catch {
-                // Another origin: keep the frame's.
-              }
-              void copyText(url).then(() => toast({ tone: 'green', message: 'Link copied' }), fail)
-            }}
-          >
+          {/* On phones the pill and "Copy link" make room: the link is copied from the "⋯" menu. */}
+          <Button size="sm" variant="ghost" icon={<Link2 />} className="task-top-wide" onClick={copyLink}>
             Copy link
           </Button>
           <Menu label="More" button={<Ellipsis aria-hidden />} buttonClassName="icon-round">
             {(close) => (
               <>
+                <MenuItem role="menuitem" aria-checked={undefined} lead={<Link2 aria-hidden />} className="menu-item--phone" onClick={() => (close(), copyLink())}>
+                  Copy link
+                </MenuItem>
                 <MenuItem lead={<ArrowRight aria-hidden />} onClick={() => (close(), setMoving(true))}>
                   Move to another board…
                 </MenuItem>
@@ -269,6 +270,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
           )}
 
           <Section
+            className="task-section--description"
             title="Description"
             actions={
               description === null &&
@@ -371,7 +373,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
           </Section>
 
           {runs.length > 0 && (
-            <Section title="Automation runs" count={`${runs.length}`}>
+            <Section className="task-section--runs" title="Automation runs" count={`${runs.length}`}>
               <ul className="runs">
                 {runs.map((run) => (
                   <li key={run.id}>
@@ -383,6 +385,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
           )}
 
           <Section
+            className="task-section--activity"
             title="Activity"
             count={`${comments} ${comments === 1 ? 'comment' : 'comments'}`}
             actions={
@@ -426,7 +429,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
         </div>
 
         <aside className="task-rail" aria-label="Details">
-          <Panel title="Details">
+          <Panel title="Details" className="rail-panel--details">
             <Prop label="Status">
               <Menu
                 label="Status"
@@ -534,16 +537,22 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
                 </span>
               </Prop>
             )}
-            <div className="rail-divider" />
-            <Prop label="Board">{board?.name ?? task.board_name}</Prop>
-            <Prop label="Created">
+            {/* Under the header's line that says the same, so narrow screens leave them out. */}
+            <div className="rail-divider rail-meta" />
+            <Prop label="Board" className="rail-meta">
+              {board?.name ?? task.board_name}
+            </Prop>
+            <Prop label="Created" className="rail-meta">
               {task.created_by} · {formatTimeAgo(task.created_at)}
             </Prop>
-            <Prop label="Updated">{formatTimeAgo(task.updated_at)}</Prop>
+            <Prop label="Updated" className="rail-meta">
+              {formatTimeAgo(task.updated_at)}
+            </Prop>
           </Panel>
 
           <Panel
             title="Dependencies"
+            className="rail-panel--dependencies"
             action={<IconButton size="sm" variant="ghost" label="Add a dependency" icon={<Plus />} onClick={() => setPicking('dependency')} />}
           >
             {picking === 'dependency' && (
@@ -701,9 +710,21 @@ const ChevronMark = () => (
   </svg>
 )
 
-function Section({ title, count, actions, children }: { title: string; count?: string; actions?: ReactNode; children: ReactNode }) {
+function Section({
+  title,
+  count,
+  actions,
+  className,
+  children,
+}: {
+  title: string
+  count?: string
+  actions?: ReactNode
+  className?: string
+  children: ReactNode
+}) {
   return (
-    <section className="task-section" aria-label={title}>
+    <section className={cx('task-section', className)} aria-label={title}>
       <header>
         <h2>
           {title}
@@ -716,9 +737,9 @@ function Section({ title, count, actions, children }: { title: string; count?: s
   )
 }
 
-function Panel({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+function Panel({ title, action, className, children }: { title: string; action?: ReactNode; className?: string; children: ReactNode }) {
   return (
-    <section className="rail-panel" aria-label={title}>
+    <section className={cx('rail-panel', className)} aria-label={title}>
       <header>
         <h2>{title}</h2>
         {action}
@@ -728,9 +749,9 @@ function Panel({ title, action, children }: { title: string; action?: ReactNode;
   )
 }
 
-function Prop({ label, children }: { label: string; children: ReactNode }) {
+function Prop({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
   return (
-    <div className="prop">
+    <div className={cx('prop', className)}>
       <span className="prop-label">{label}</span>
       <span className="prop-value">{children}</span>
     </div>
@@ -930,6 +951,7 @@ function Files({ task, act, onError }: { task: TaskDetail; act: (change: () => P
   return (
     <Panel
       title="Files"
+      className="rail-panel--files"
       action={<IconButton size="sm" variant="ghost" label="Attach a file" icon={<Plus />} disabled={busy} onClick={() => input.current?.click()} />}
     >
       <input
