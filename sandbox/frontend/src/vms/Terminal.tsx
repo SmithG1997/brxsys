@@ -64,6 +64,11 @@ export function Terminal({ name }: { name: string }) {
         if (closed) return
         socket = new WebSocket(url)
         socket.binaryType = 'arraybuffer'
+        // The size in the URL is from before the socket opened: a refit since then (the mono font
+        // coming in, a rotation) was dropped by send(), so tell the shell the size as it is now.
+        socket.onopen = () => {
+          send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
+        }
         socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
           if (typeof event.data !== 'string') {
             term.write(new Uint8Array(event.data))

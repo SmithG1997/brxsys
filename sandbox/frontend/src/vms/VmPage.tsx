@@ -106,7 +106,9 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
         breadcrumbs={<Breadcrumbs items={[{ label: 'VMs', onClick: back }, { label: name }]} />}
         title={
           <span className="vm-title">
-            <span className="vm-title-name">{name}</span>
+            <span className="vm-title-name" title={name}>
+              {name}
+            </span>
             {vm && <VmStatus vm={vm} />}
           </span>
         }
