@@ -1,6 +1,6 @@
 import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
-import { ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ArrowDown, ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   isToolResults,
   toolResults,
@@ -14,6 +14,7 @@ import { ContextMeter } from './ContextMeter'
 import { Markdown } from './Markdown'
 import { APPROVALS_LABELS } from './models'
 import { ToolCall, type CallState } from './ToolCall'
+import { useTouchOnly } from './touch'
 
 export type ConversationProps = {
   /** null while loading; empty for a new session. */
@@ -50,6 +51,16 @@ export type ConversationProps = {
 
 export type Approval = { id: string; reason: string }
 
+/** How close to the end of the list counts as being at the end, in px: it then follows. */
+const STICK_DISTANCE = 80
+
+/** Whether the list was scrolled up from where it was last, and not just pulled back to its end
+ * because it got shorter or taller. */
+function scrolledUp(element: HTMLElement, lastTop: number): boolean {
+  const top = element.scrollTop
+  return top < lastTop - 1 && element.scrollHeight - top - element.clientHeight > 1
+}
+
 export function Conversation({
   messages,
   error,
@@ -69,17 +80,95 @@ export function Conversation({
   context,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
   const toggleSettings = () => {
     setSettingsOpen(!settingsOpen)
     writeSettingsOpen(!settingsOpen)
   }
 
-  // Follow the conversation to its end as it grows.
-  useLayoutEffect(() => {
+  /** Whether the list follows the conversation to its end; false once the user scrolled up to
+   * read, until they're back at the end. */
+  const stuck = useRef(true)
+  /** Where the list was scrolled last, to tell the user scrolling up from the list growing. */
+  const lastTop = useRef(0)
+  /** A fold in the list was opened or closed by the user: its growth isn't followed. */
+  const toggled = useRef(false)
+  /** Shows the button that jumps to the end. */
+  const [behind, setBehind] = useState(false)
+
+  const follow = useCallback(() => {
     const element = scroller.current
-    if (element) element.scrollTop = element.scrollHeight
-  }, [messages, pending, reply, runError, approval, liveResults, compacting, compactError])
+    if (!element) return
+    // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
+    // the list may have grown in between, so this is the last moment to leave them there.
+    if (scrolledUp(element, lastTop.current)) {
+      stuck.current = false
+      setBehind(true)
+    }
+    if (!stuck.current) return
+    element.scrollTop = element.scrollHeight
+    lastTop.current = element.scrollTop
+  }, [])
+
+  const jump = useCallback(() => {
+    stuck.current = true
+    setBehind(false)
+    const element = scroller.current
+    if (element) lastTop.current = element.scrollTop
+    follow()
+  }, [follow])
+
+  const onScroll = () => {
+    const element = scroller.current
+    if (!element) return
+    if (scrolledUp(element, lastTop.current)) stuck.current = false
+    else if (element.scrollHeight - element.scrollTop - element.clientHeight <= STICK_DISTANCE) {
+      stuck.current = true
+    }
+    lastTop.current = element.scrollTop
+    setBehind(!stuck.current)
+  }
+
+  // Follow the conversation to its end as it grows: new messages and the reply as it comes.
+  useLayoutEffect(follow, [follow, messages, pending, reply, runError, approval, liveResults, compacting, compactError])
+
+  // ...and whatever grows or shrinks it after rendering: images, fonts, the on-screen keyboard
+  // shrinking the list, a resized window.
+  useEffect(() => {
+    const element = scroller.current
+    const inner = content.current
+    if (!element || !inner || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (toggled.current) {
+        // The user opened a fold: stay where they are, and offer the way back if it pushed the
+        // end away.
+        toggled.current = false
+        const distance = element.scrollHeight - element.scrollTop - element.clientHeight
+        if (distance > STICK_DISTANCE) {
+          stuck.current = false
+          setBehind(true)
+        }
+        return
+      }
+      follow()
+    })
+    observer.observe(element)
+    observer.observe(inner)
+    const viewport = window.visualViewport
+    viewport?.addEventListener('resize', follow)
+    return () => {
+      observer.disconnect()
+      viewport?.removeEventListener('resize', follow)
+    }
+  }, [follow])
+
+  const send = (text: string) => {
+    if (!onSend(text)) return false
+    // What's sent shows at the end, wherever the user was reading.
+    jump()
+    return true
+  }
 
   const empty = messages?.length === 0 && pending === null && reply === null
   const results = useMemo(() => {
@@ -94,70 +183,92 @@ export function Conversation({
 
   return (
     <section className="chat-main">
-      <div className="chat-messages" ref={scroller}>
-        {error && <Banner title="Couldn't load the messages">{error}</Banner>}
-        {messages === null && !error && (
-          <div className="chat-loading">
-            <span className="bx-spinner" aria-label="Loading" />
-          </div>
-        )}
-        {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
-        {messages?.map(
-          (message) =>
-            !isToolResults(message) && (
-              <Blocks
-                key={message.id}
-                role={message.role}
-                blocks={message.content}
-                results={results}
-                running={running}
-                current={current}
-                approval={approval}
-                onAnswer={onAnswer}
-              />
-            ),
-        )}
-        {pending !== null && <Bubble role="user" text={pending} pending />}
-        {running && compacting && (
-          <p className="chat-note chat-compacting" role="status">
-            <span className="bx-spinner" aria-hidden />
-            Compacting the conversation…
-          </p>
-        )}
-        {compactError && !compacting && (
-          <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
-            {compactError}. It went on without it, and tries again before the next request.
-          </Banner>
-        )}
-        {reply && !compacting && (reply.length > 0 || !waiting) && (
-          <Blocks
-            role="assistant"
-            blocks={reply}
-            results={results}
-            running
-            current={current}
-            approval={approval}
-            onAnswer={onAnswer}
-            writing
-          />
-        )}
-        {runError && (
-          <Banner
-            className="chat-run-error"
-            title={compacting ? "Couldn't compact the conversation" : 'The reply failed'}
-          >
-            {runError}
-          </Banner>
-        )}
+      <div
+        className="chat-messages"
+        ref={scroller}
+        onScroll={onScroll}
+        // A fold opened or closed by the user: its growth isn't followed (see the observer).
+        onClickCapture={(event) => {
+          if (!(event.target instanceof Element) || !event.target.closest('summary')) return
+          toggled.current = true
+          // In case it didn't change the size after all.
+          requestAnimationFrame(() => requestAnimationFrame(() => (toggled.current = false)))
+        }}
+      >
+        <div className="chat-messages-content" ref={content}>
+          {error && <Banner title="Couldn't load the messages">{error}</Banner>}
+          {messages === null && !error && (
+            <div className="chat-loading">
+              <span className="bx-spinner" aria-label="Loading" />
+            </div>
+          )}
+          {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
+          {messages?.map(
+            (message) =>
+              !isToolResults(message) && (
+                <Blocks
+                  key={message.id}
+                  role={message.role}
+                  blocks={message.content}
+                  results={results}
+                  running={running}
+                  current={current}
+                  approval={approval}
+                  onAnswer={onAnswer}
+                />
+              ),
+          )}
+          {pending !== null && <Bubble role="user" text={pending} pending />}
+          {running && compacting && (
+            <p className="chat-note chat-compacting" role="status">
+              <span className="bx-spinner" aria-hidden />
+              Compacting the conversation…
+            </p>
+          )}
+          {compactError && !compacting && (
+            <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
+              {compactError}. It went on without it, and tries again before the next request.
+            </Banner>
+          )}
+          {reply && !compacting && (reply.length > 0 || !waiting) && (
+            <Blocks
+              role="assistant"
+              blocks={reply}
+              results={results}
+              running
+              current={current}
+              approval={approval}
+              onAnswer={onAnswer}
+              writing
+            />
+          )}
+          {runError && (
+            <Banner
+              className="chat-run-error"
+              title={compacting ? "Couldn't compact the conversation" : 'The reply failed'}
+            >
+              {runError}
+            </Banner>
+          )}
+        </div>
       </div>
-      {/* The settings bar floats over the end of the conversation, so opening it moves nothing. */}
       <div className="chat-input">
-        {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
+        {/* The settings bar and the way back to the end float over the end of the conversation,
+            so showing them moves nothing. */}
+        <div className="chat-above">
+          {behind && (
+            <button type="button" className="chat-jump" onClick={jump}>
+              <ArrowDown aria-hidden />
+              Jump to latest
+            </button>
+          )}
+          {settings && settingsOpen && <div className="chat-settings">{settings}</div>}
+        </div>
         <Composer
           busy={pending !== null || (running && !approval)}
           running={running}
           answering={approval !== null}
-          onSend={onSend}
+          onSend={send}
           onStop={onStop}
           settingsOpen={settings ? settingsOpen : undefined}
           onToggleSettings={toggleSettings}
@@ -351,7 +462,9 @@ function Bubble({
 
 /** Enter sends, Shift+Enter starts a new line; the box grows with the text. Typing `/` opens the
  * commands that fit: arrows pick one, Tab or Enter fills it in, Enter on a whole name runs it, and
- * Escape closes the menu. */
+ * Escape closes the menu. On a touch screen without a keyboard, whose on-screen keyboard has no
+ * Shift for a new line, Enter starts a new line and the send button sends; commands are picked by
+ * tapping them. */
 function Composer({
   busy,
   running,
@@ -378,6 +491,7 @@ function Composer({
 }) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
+  const touch = useTouchOnly()
   const menuId = useId()
   /** The command picked in the menu, by its place among the ones that fit. */
   const [picked, setPicked] = useState(0)
@@ -449,6 +563,7 @@ function Composer({
           answering ? 'Or say what to do instead…' : 'Ask the agent to change something, or type / for commands…'
         }
         aria-label="Message"
+        enterKeyHint={touch ? 'enter' : 'send'}
         aria-autocomplete="list"
         aria-controls={highlighted ? menuId : undefined}
         aria-activedescendant={highlighted ? `${menuId}-${highlighted.name}` : undefined}
@@ -473,13 +588,15 @@ function Composer({
               return
             }
             // Enter on a whole name runs the command; on part of one, fills it in.
-            if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && text !== `/${highlighted.name}`)) {
+            const enter = event.key === 'Enter' && !event.shiftKey && !touch
+            if (event.key === 'Tab' || (enter && text !== `/${highlighted.name}`)) {
               event.preventDefault()
               complete(highlighted.name)
               return
             }
           }
-          if (event.key === 'Enter' && !event.shiftKey) {
+          // On a touch screen Enter is the keyboard's only way to a new line.
+          if (event.key === 'Enter' && !event.shiftKey && !touch) {
             event.preventDefault()
             send()
           }
@@ -520,6 +637,8 @@ function Composer({
           aria-label="Send"
           title="Send"
           disabled={busy || !text.trim()}
+          // Tapped without taking the focus from the text, so a phone's keyboard stays open.
+          onPointerDown={(event) => event.preventDefault()}
         >
           <ChevronRight />
         </button>

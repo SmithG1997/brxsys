@@ -372,11 +372,19 @@ body,
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 14px;
   min-height: 0;
   padding: 16px 40px;
   overflow-y: auto;
   overscroll-behavior-y: contain;
+}
+
+/* What the list shows, in one box, so a size observer sees it grow (e.g. an image loading). It
+   fills the list when there's little to show, which centres the empty state. */
+.chat-messages-content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 14px;
 }
 
 .chat-empty {
@@ -467,7 +475,9 @@ body,
 .chat-composer-input {
   flex: 1;
   min-width: 0;
-  max-height: 200px;
+  /* On a short screen (a phone with its keyboard open) it leaves room for the conversation. */
+  max-height: min(200px, 40vh);
+  max-height: min(200px, 40dvh);
   margin: 8px 0;
   padding: 0;
   border: 0;
@@ -545,12 +555,53 @@ body,
   color: var(--bx-text);
 }
 
-.chat-settings {
+/* Over the end of the conversation, above the composer: the way back to the end, then the settings
+   bar. Only what's in it takes taps. */
+.chat-above {
   position: absolute;
   right: 0;
   bottom: calc(100% + 8px);
   left: 0;
   z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.chat-above > * {
+  pointer-events: auto;
+}
+
+.chat-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 16px 0 12px;
+  border: 1px solid var(--bx-surface-3);
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+  color: var(--bx-text);
+  font: inherit;
+  font-size: var(--bx-text-small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-jump:hover {
+  background: var(--bx-surface-2);
+}
+
+.chat-jump .lucide {
+  width: 16px;
+  height: 16px;
+}
+
+.chat-settings {
+  align-self: stretch;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1267,7 +1318,16 @@ body,
 
 /* iOS zooms in on a focused field under 16px. */
 @media (width < 640px), (pointer: coarse) {
-  .tree-input {
+  .tree-input,
+  .chat-composer-input {
     font-size: 16px;
+  }
+}
+
+/* Touch screens: the composer's buttons are at least 40px to tap. */
+@media (pointer: coarse) {
+  .chat-send {
+    width: 40px;
+    height: 40px;
   }
 }
