@@ -36,6 +36,10 @@ const REFRESH_BEFORE_MS = 60_000
 const EXPIRY_MARGIN_MS = 5_000
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
+/** After a fresh token was refused too, how long a refused call isn't retried with another one, in
+ * ms: doubled each time that happens again, up to the most. */
+const REFUSED_MIN_MS = 10_000
+const REFUSED_MAX_MS = 5 * 60_000
 
 /**
  * The page side of the token handshake: asks the embedding frame for a token for this user and
@@ -53,6 +57,10 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
   let asking: Promise<void> | null = null
   /** Until when calls don't wait for a token after asking failed: the scheduled retry asks. */
   let failedUntil = 0
+  /** Until when a refused call isn't retried with a fresh token: the last fresh one was refused too
+   * (the login is gone, or the backend refuses this user), and each retry would ask for one. */
+  let refusedUntil = 0
+  let refusedMs = 0
   let settle: () => void
   const settled = new Promise<void>((resolve) => (settle = resolve))
 
@@ -144,12 +152,15 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
   const authFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const value = await token()
     const response = await send(value, input, init)
+    // Answered without refusing: tokens work again.
+    if (response.status !== 401 && value) refusedUntil = refusedMs = 0
     // Refused: the token may have run out on the way (or the clock is off), or asking for one
     // failed, so once more with a fresh one. Not for bodies that can be read only once.
     if (
       response.status !== 401 ||
       state.status === 'anonymous' ||
       !mayAsk() ||
+      Date.now() < refusedUntil ||
       input instanceof Request ||
       init?.body instanceof ReadableStream
     ) {
@@ -159,7 +170,12 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     const fresh = currentToken()
     if (!fresh || fresh === value) return response
     void response.body?.cancel().catch(() => {})
-    return send(fresh, input, init)
+    const retried = await send(fresh, input, init)
+    if (retried.status === 401) {
+      refusedMs = Math.min(Math.max(refusedMs * 2, REFUSED_MIN_MS), REFUSED_MAX_MS)
+      refusedUntil = Date.now() + refusedMs
+    } else refusedMs = 0
+    return retried
   }
 
   return {

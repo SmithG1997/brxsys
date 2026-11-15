@@ -21,7 +21,8 @@ const res = await session.fetch('api/me')
 Background tabs throttle or freeze the refresh timer, so `session.fetch` waits for a fresh token
 when the current one has run out (or is about to), asks again when the page comes back
 (`visibilitychange`, `pageshow`, `online`), and retries a request refused with 401 once with a
-fresh token.
+fresh token. When the fresh token is refused too, refused requests aren't retried for a while
+(10 s, doubling up to 5 min), so a lost login doesn't ask for a token on every call.
 
 Embedding other packages' pages (e.g. a dashboard):
 

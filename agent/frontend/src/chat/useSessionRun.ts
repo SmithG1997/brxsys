@@ -69,8 +69,11 @@ const RECONNECT_STABLE_MS = 30_000
 const STALE_MS = 20_000
 /** How long following a run again may take to answer before it's tried again, in ms. */
 const OPEN_MS = 20_000
-/** Refusals (401) in a row after which a run isn't followed again: the login is gone. */
+/** Refusals (401) in a row, over at least `REFUSED_FOR_MS`, after which a run isn't followed
+ * again: the login is gone. A few quick ones only say a fresh token couldn't be had yet (e.g.
+ * asking for one fails for a while after the tab comes back). */
 const MAX_REFUSALS = 3
+const REFUSED_FOR_MS = 60_000
 /** Events of one return to the page within this long load the session once, in ms. */
 const RETURN_DEBOUNCE_MS = 1_000
 
@@ -110,11 +113,12 @@ export type RunCallbacks = {
  * loads them again when the session changed elsewhere. Runs of other sessions followed here go on
  * when another one is shown; `runs` has them all.
  *
- * `running` and `updatedAt` are the session's, as the session list has them.
+ * `running` and `updatedAt` are the session's, as the session list has them; `listedAt` when that
+ * list was asked for (`Date.now()`), if it's known.
  */
 export function useSessionRun(
   active: number | null,
-  { running, updatedAt }: { running: boolean; updatedAt: string | undefined },
+  { running, updatedAt, listedAt }: { running: boolean; updatedAt: string | undefined; listedAt?: number },
   callbacks: RunCallbacks = {},
 ) {
   /** The messages of the session they were loaded for. */
@@ -218,6 +222,7 @@ export function useSessionRun(
         let open = start
         let wait = RECONNECT_MIN_MS
         let refusals = 0
+        let refusedSince = 0
         for (;;) {
           const controller = new AbortController()
           link.abort = () => controller.abort()
@@ -253,7 +258,10 @@ export function useSessionRun(
             clearTimeout(opening)
             // A message that failed to send says so rather than look answered.
             if (!link.resumable || !isTransient(err) || gone.current) throw err
-            if (err instanceof ApiError && err.status === 401 && ++refusals >= MAX_REFUSALS) throw err
+            if (err instanceof ApiError && err.status === 401) {
+              if (refusals++ === 0) refusedSince = Date.now()
+              if (refusals >= MAX_REFUSALS && Date.now() - refusedSince >= REFUSED_FOR_MS) throw err
+            } else refusals = 0
             updateRun(session, (run) => ({ ...run, reconnecting: true }))
             if (opened && Date.now() - opened >= RECONNECT_STABLE_MS) wait = RECONNECT_MIN_MS
             if (link.hurry) link.hurry = false
@@ -364,6 +372,21 @@ export function useSessionRun(
   useEffect(() => {
     if (active !== null && running) void follow(active, (stream) => api.follow(active, stream), true)
   }, [active, running, follow])
+
+  // The session list says the run is over, and its stream hasn't told anything since before the
+  // list was asked for: the stream went silent (e.g. a tunnel dropped it without closing it).
+  // Following it again at once tells `done`, rather than when its watchdog notices.
+  useEffect(() => {
+    if (active === null || running || listedAt === undefined) return
+    const link = following.current.get(active)
+    if (!link?.resumable || link.heard >= listedAt) return
+    if (link.paused) link.wake()
+    else {
+      link.heard = Date.now()
+      link.hurry = true
+      link.abort()
+    }
+  }, [active, running, listedAt])
 
   // Back from the background, or online again: streams that went quiet meanwhile (a suspended
   // tab's connection is cut, or its fetch just stops) are followed again at once rather than when

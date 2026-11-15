@@ -1,7 +1,17 @@
 import { Banner, Button, EmptyState, Modal, cx, useToast } from '@brxsys/ui-kit'
 import { ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { api, isTransient, type Approvals, type ContentBlock, type Folder, type ModelChoice, type Provider, type Session } from '../api'
+import {
+  api,
+  ApiError,
+  ConnectionLost,
+  type Approvals,
+  type ContentBlock,
+  type Folder,
+  type ModelChoice,
+  type Provider,
+  type Session,
+} from '../api'
 import { parseCommand } from './commands'
 import { Conversation } from './Conversation'
 import { Dropdown } from './Dropdown'
@@ -18,6 +28,9 @@ const COLLAPSED_KEY = 'agent.collapsed-folders'
 const PROVIDERS_REFRESH_MS = 10_000
 /** How often the sessions are asked again, so runs elsewhere and calls waiting there show up. */
 const SESSIONS_REFRESH_MS = 5_000
+/** How long the events of one return to the page (shown, online, pageshow) are waited for before
+ * the lists are asked again, once, in ms. */
+const RETURN_SETTLE_MS = 300
 const MAX_TITLE = 60
 /** Under the kit's tablet breakpoint the sessions tree is a drawer (see chat.css). */
 const DRAWER_MEDIA = '(width < 960px)'
@@ -37,6 +50,8 @@ export function ChatPage() {
   const [providersFailed, setProvidersFailed] = useState(false)
   /** The last time the sessions were asked, the backend couldn't be reached. */
   const [unreachable, setUnreachable] = useState(false)
+  /** When the sessions shown were asked for, as `Date.now()`. */
+  const [listedAt, setListedAt] = useState<number | undefined>(undefined)
   /** The model chosen for the next new session, before it exists. */
   const [draft, setDraft] = useState<ModelChoice | null>(null)
   /** The approvals of the next new session: every one starts at normal. */
@@ -192,17 +207,19 @@ export function ChatPage() {
     )
   }, [])
 
-  const refreshSessions = useCallback(
-    () =>
-      api.sessions().then(
-        (list) => {
-          setSessions(sortSessions(list))
-          setUnreachable(false)
-        },
-        (err: unknown) => setUnreachable(isTransient(err)),
-      ),
-    [],
-  )
+  const refreshSessions = useCallback(() => {
+    const asked = Date.now()
+    return api.sessions().then(
+      (list) => {
+        setSessions(sortSessions(list))
+        setListedAt(asked)
+        setUnreachable(false)
+      },
+      // Only no answer, or a proxy or tunnel in between failing, says the connection is down; the
+      // backend's own errors don't.
+      (err: unknown) => setUnreachable(cutOff(err)),
+    )
+  }, [])
 
   // The sessions and the providers are asked again every few seconds, and at once when the page
   // comes back from the background or online.
@@ -221,17 +238,23 @@ export function ChatPage() {
     void refreshProviders()
     const sessionsTimer = window.setInterval(() => void refreshSessions(), SESSIONS_REFRESH_MS)
     const providersTimer = window.setInterval(() => void refreshProviders(), PROVIDERS_REFRESH_MS)
+    // One return often comes as several events (shown, online, pageshow): asked once, after the last.
+    let returning: number | undefined
     const onReturn = (event: Event) => {
       if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return
       if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
-      void refreshSessions()
-      void refreshProviders()
+      window.clearTimeout(returning)
+      returning = window.setTimeout(() => {
+        void refreshSessions()
+        void refreshProviders()
+      }, RETURN_SETTLE_MS)
     }
     document.addEventListener('visibilitychange', onReturn)
     window.addEventListener('pageshow', onReturn)
     window.addEventListener('online', onReturn)
     return () => {
       cancelled = true
+      window.clearTimeout(returning)
       window.clearInterval(sessionsTimer)
       window.clearInterval(providersTimer)
       document.removeEventListener('visibilitychange', onReturn)
@@ -254,7 +277,7 @@ export function ChatPage() {
     markLoaded,
   } = useSessionRun(
     active,
-    { running: activeSession?.running ?? false, updatedAt: activeSession?.updated_at },
+    { running: activeSession?.running ?? false, updatedAt: activeSession?.updated_at, listedAt },
     {
       onUserMessage: () => setPending(null),
       // Shown at once; the list says the same once it's asked again.
@@ -657,4 +680,10 @@ function writeCollapsed(collapsed: Set<number>) {
   } catch {
     // Only remembered for this visit.
   }
+}
+
+/** Whether a request failed because the backend couldn't be reached: no answer, or the proxy or
+ * tunnel in between failed. */
+function cutOff(err: unknown): boolean {
+  return err instanceof ConnectionLost || (err instanceof ApiError && err.status >= 502 && err.status <= 504)
 }
