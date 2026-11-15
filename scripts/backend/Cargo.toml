@@ -7,6 +7,10 @@ edition = "2024"
 axum = "0.8.9"
 bollard = "0.21.1"
 bytes = "1.12.1"
+# Schedules: cron expressions (croner), evaluated in IANA time zones (chrono-tz).
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10.4"
+croner = "4.0.3"
 futures-util = "0.3.34"
 # Checks run parameters against a script's JSON Schema. Without its defaults, which fetch remote
 # `$ref`s over HTTP.

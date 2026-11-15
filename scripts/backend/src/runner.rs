@@ -37,10 +37,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Api,
-    // Started by the agent's tools, schedules and the kanban's script steps (later tasks).
+    // Started by the agent's tools and the kanban's script steps (later tasks).
     #[allow(dead_code)]
     Tool,
-    #[allow(dead_code)]
     Schedule,
     #[allow(dead_code)]
     Kanban,
@@ -58,6 +57,7 @@ impl Source {
 }
 
 /// A run to start.
+#[derive(Clone)]
 pub struct Start {
     pub script: String,
     pub params: Value,
@@ -249,6 +249,25 @@ impl Runner {
                 .drive(id, script, start, output, stopped, finished),
         );
         Ok(id)
+    }
+
+    /// Records a run that failed before it could start, e.g. a schedule's whose script is gone.
+    pub async fn fail(&self, start: &Start, error: &str) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO runs (script, status, params, user_id, username, source, source_ref,
+             error, ended_at)
+             VALUES (?, 'failed', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             RETURNING id",
+        )
+        .bind(&start.script)
+        .bind(start.params.to_string())
+        .bind(start.user_id)
+        .bind(&start.username)
+        .bind(start.source.as_str())
+        .bind(&start.source_ref)
+        .bind(error)
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Asks a run to stop, and tells whether it was going on.
