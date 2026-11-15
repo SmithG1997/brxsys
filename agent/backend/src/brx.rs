@@ -4,7 +4,8 @@
 //! for and which session acted. The package's token stays here, out of the chat, and no VM is
 //! needed. It reaches only `/pkg/<package>/…`, nothing else of the system or the internet: it
 //! doesn't follow redirects, and the agent's own API refuses its calls (see [`refuse_own_calls`]),
-//! so a model can't change its own session's approvals or sessions with it.
+//! so a model can't change its own session's approvals or sessions with it. The same goes for
+//! every other package's call made for a user, e.g. `curl` from a VM with the sandbox's key.
 
 use std::{sync::LazyLock, time::Duration};
 
@@ -28,6 +29,9 @@ pub const FOR_USER: &str = "brxsys-for-user";
 pub const SESSION: &str = "brxsys-session";
 /// Marks the tool's calls, so the agent's own API can refuse them (see [`refuse_own_calls`]).
 pub const FROM_TOOL: &str = "brxsys-agent-tool";
+/// What the system adds to a package's call made for a user (as opposed to the user in a
+/// package's page, or a package acting as itself).
+pub const MADE_FOR_USER: &str = "x-brxsys-for-user";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A call that takes longer is given up.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -148,15 +152,20 @@ async fn request(
         .headers()
         .get(LOCATION)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
-    // Read up to the limit, so a huge answer doesn't fill the memory.
+    // Read up to the limit, so a huge answer doesn't fill the memory. A body that breaks off or
+    // stalls past the timeout still gives what came, with the status.
     let mut bytes = Vec::new();
     let mut whole = true;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| describe(&input.package, &err))?
-    {
-        bytes.extend_from_slice(&chunk);
+    let mut broken = None;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(err) => {
+                broken = Some(describe(&input.package, &err));
+                break;
+            }
+        }
         if bytes.len() > MAX_READ_BYTES {
             bytes.truncate(MAX_READ_BYTES);
             whole = false;
@@ -164,15 +173,24 @@ async fn request(
         }
     }
     let text = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(json) if whole => serde_json::to_string_pretty(&json).unwrap_or_default(),
+        Ok(json) if whole && broken.is_none() => {
+            serde_json::to_string_pretty(&json).unwrap_or_default()
+        }
         _ => String::from_utf8_lossy(&bytes).into_owned(),
     };
     let mut head = status.to_string();
     if let Some(location) = location {
         head += &format!("\nLocation: {location} (not followed)");
     }
-    let text = format!("{head}\n\n{}", cut(text, whole)).replace(token, REDACTED);
-    Ok(match status.is_success() {
+    let mut text = cut(text, whole);
+    if let Some(broken) = &broken {
+        text += &format!(
+            "\n\n[the answer broke off after {} bytes: {broken}]",
+            bytes.len()
+        );
+    }
+    let text = format!("{head}\n\n{text}").replace(token, REDACTED);
+    Ok(match status.is_success() && broken.is_none() {
         true => ToolOutput::text(text),
         false => ToolOutput::error(text),
     })
@@ -221,7 +239,7 @@ fn cut(mut text: String, whole: bool) -> String {
 fn describe(package: &str, err: &reqwest::Error) -> String {
     if err.is_timeout() {
         return format!(
-            "{package} didn't answer within {} s: the call was given up",
+            "{package} didn't answer in full within {} s: the call was given up",
             TIMEOUT.as_secs()
         );
     }
@@ -234,14 +252,25 @@ fn describe(package: &str, err: &reqwest::Error) -> String {
     text
 }
 
-/// Refuses the tool's calls to the agent itself (by any of its names, installed or tunnelled):
-/// made for the session's user, they could raise the session's own approvals, or start and drive
-/// sessions, without anyone approving it.
+/// Refuses the tool's calls to the agent itself (by any of its names, installed or tunnelled),
+/// and every other package's call made for a user: made as the user, they could raise a session's
+/// approvals, approve its pending calls, or start and drive sessions, without the user. A
+/// session's model could do that through the tool or through a VM (`curl` with the sandbox's key
+/// and `Brxsys-For-User`). The user's own calls (the agent's page, a user's API token) and a
+/// package acting as itself (the kanban's automations) aren't affected.
 pub async fn refuse_own_calls(request: Request, next: Next) -> Response {
     if request.headers().contains_key(FROM_TOOL) {
         return (
             StatusCode::FORBIDDEN,
             "brx_request can't call the agent itself: use the agent's own tools.",
+        )
+            .into_response();
+    }
+    if request.headers().contains_key(MADE_FOR_USER) {
+        return (
+            StatusCode::FORBIDDEN,
+            "the agent doesn't take a package's calls made for a user: only the user can act \
+             as themselves here.",
         )
             .into_response();
     }
@@ -283,6 +312,18 @@ mod tests {
                         let to = [(axum::http::header::LOCATION, "/api/tokens")];
                         return (axum::http::StatusCode::TEMPORARY_REDIRECT, to, "")
                             .into_response();
+                    }
+                    if uri.path().ends_with("/breaks") {
+                        // Sends the head and a part of the body, then breaks off.
+                        use futures_util::StreamExt;
+                        let first = Ok::<_, std::io::Error>(Bytes::from_static(b"{\"partial\": "));
+                        let stream = futures_util::stream::iter([first]).chain(
+                            futures_util::stream::once(async {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                Err(std::io::Error::other("gone"))
+                            }),
+                        );
+                        return axum::body::Body::from_stream(stream).into_response();
                     }
                     if uri.path().ends_with("/big") {
                         return "é".repeat(MAX_READ_BYTES).into_response();
@@ -388,6 +429,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_what_came_of_a_broken_answer() {
+        let (url, _) = echo_system().await;
+        let api = SystemApi::at(&url, "secret");
+        let input = json!({"package": "kanban", "method": "GET", "path": "/breaks"});
+        let output = call(&api, 1, 2, "request", input).await;
+        let text = text(&output);
+        assert!(output.is_error, "{text}");
+        assert!(text.starts_with("200 OK\n\n{\"partial\": "), "{text}");
+        assert!(
+            text.contains("[the answer broke off after 12 bytes: "),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn says_what_is_wrong_with_the_input() {
         let api = SystemApi::at("http://127.0.0.1:9", "secret");
         let output = call(&api, 1, 2, "request", json!("GET /x")).await;
@@ -410,15 +466,31 @@ mod tests {
         let app = Router::new()
             .fallback(|| async { "ok" })
             .layer(axum::middleware::from_fn(refuse_own_calls));
-        let call = |marked: bool| {
+        let call = |headers: &[(&str, &str)]| {
             let mut request = axum::http::Request::builder().uri("/api/sessions/1");
-            if marked {
-                request = request.header(FROM_TOOL, NAME);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
             }
             app.clone()
                 .oneshot(request.body(axum::body::Body::empty()).unwrap())
         };
-        assert_eq!(call(true).await.unwrap().status(), StatusCode::FORBIDDEN);
-        assert_eq!(call(false).await.unwrap().status(), StatusCode::OK);
+        let status = |response: Result<Response, _>| response.unwrap().status();
+        // The tool's calls, and a package's call made for a user (e.g. from a VM).
+        assert_eq!(
+            status(call(&[(FROM_TOOL, NAME)]).await),
+            StatusCode::FORBIDDEN
+        );
+        let for_user = [
+            ("x-brxsys-user", "1"),
+            ("x-brxsys-source-pkg", "sandbox"),
+            (MADE_FOR_USER, "1"),
+        ];
+        assert_eq!(status(call(&for_user).await), StatusCode::FORBIDDEN);
+        // The user in the agent's page, and a package acting as itself, go through.
+        let page = [("x-brxsys-user", "1"), ("x-brxsys-source-pkg", "agent")];
+        assert_eq!(status(call(&page).await), StatusCode::OK);
+        let package = [("x-brxsys-source-pkg", "kanban")];
+        assert_eq!(status(call(&package).await), StatusCode::OK);
+        assert_eq!(status(call(&[]).await), StatusCode::OK);
     }
 }

@@ -94,7 +94,11 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
             }),
         None => None,
     };
-    let (caller, session) = match for_user(&state.db, caller, req.headers_mut()).await {
+    let ForUser {
+        caller,
+        session,
+        made_for_user,
+    } = match for_user(&state.db, caller, req.headers_mut()).await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
@@ -119,6 +123,9 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
     }
     if let Some(session) = session {
         headers.insert("x-brxsys-session", session);
+    }
+    if made_for_user {
+        headers.insert(MADE_FOR_USER, HeaderValue::from_static("1"));
     }
     if let Some(protocol) = &upgrade {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
@@ -275,27 +282,48 @@ pub const FOR_USER: &str = "brxsys-for-user";
 /// What in the calling package the call comes from, e.g. the agent's session. The target gets it
 /// as `X-Brxsys-Session`, to record which session acted.
 pub const SESSION: &str = "brxsys-session";
+/// Tells the target that a package made the call for the user (see [`FOR_USER`]), rather than
+/// the user in a package's page: a package can keep such calls away from what only the user
+/// should do in person, e.g. the agent's approvals.
+pub const MADE_FOR_USER: &str = "x-brxsys-for-user";
+
+/// The caller as the package sees it, what to pass on as the session, and whether a package
+/// named the user.
+#[derive(Debug)]
+struct ForUser {
+    caller: Option<Caller>,
+    session: Option<HeaderValue>,
+    made_for_user: bool,
+}
 
 /// The caller as the package sees it, and the session to pass on: a package's call made for a
-/// user (see [`FOR_USER`]) is that user's in the package. Any package may do this for now, as the
+/// user (see [`FOR_USER`]) is that user's in the package, marked with [`MADE_FOR_USER`]. Any package may do this for now, as the
 /// system has one owner; a real check can come with more users. An unknown user is refused rather
 /// than sent on without one. Other callers' requests already carry their user, so they can't name
 /// one or a session. Both headers are taken out of the request, and so is the package's token
 /// when it names a user: the target knows the caller from the identity headers, and a target that
-/// echoes the request mustn't hand the token to that user (e.g. into the agent's chat).
+/// echoes the request mustn't hand the token to that user (e.g. into the agent's chat). The
+/// session is passed on only as one positive number; anything else is dropped.
 async fn for_user(
     db: &SqlitePool,
     caller: Option<Caller>,
     headers: &mut HeaderMap,
-) -> Result<(Option<Caller>, Option<HeaderValue>), ApiError> {
+) -> Result<ForUser, ApiError> {
     let named = headers.remove(FOR_USER);
-    let session = headers.remove(SESSION);
+    let session = session_id(headers);
     let Some(Caller::Package(package)) = caller else {
-        return Ok((caller, None));
+        return Ok(ForUser {
+            caller,
+            session: None,
+            made_for_user: false,
+        });
     };
-    let session = session.filter(|value| !value.is_empty());
     let Some(named) = named else {
-        return Ok((Some(Caller::Package(package)), session));
+        return Ok(ForUser {
+            caller: Some(Caller::Package(package)),
+            session,
+            made_for_user: false,
+        });
     };
     let named = named
         .to_str()
@@ -315,7 +343,22 @@ async fn for_user(
         username: user.username,
     };
     headers.remove(AUTHORIZATION);
-    Ok((Some(Caller::PackageUser { user, package }), session))
+    Ok(ForUser {
+        caller: Some(Caller::PackageUser { user, package }),
+        session,
+        made_for_user: true,
+    })
+}
+
+/// Takes the session header out of the request, and gives it back if it's a single positive
+/// number, written plainly.
+fn session_id(headers: &mut HeaderMap) -> Option<HeaderValue> {
+    let single = headers.get_all(SESSION).iter().count() == 1;
+    let value = headers.remove(SESSION)?;
+    let id = value.to_str().ok()?;
+    let plain = !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit());
+    let positive = id.parse::<i64>().is_ok_and(|id| id > 0);
+    (single && plain && positive && !id.starts_with('0')).then_some(value)
 }
 
 /// `X-Brxsys-*` headers are reserved for the system to tell packages who is calling; a caller
@@ -443,14 +486,15 @@ mod tests {
         // calling package's token.
         for named in [admin.id.to_string(), "admin".into()] {
             let mut headers = request(&named);
-            let (caller, session) = for_user(&db, package(), &mut headers).await.unwrap();
+            let found = for_user(&db, package(), &mut headers).await.unwrap();
             assert!(headers.is_empty(), "the request keeps {headers:?}");
             let mut forwarded = HeaderMap::new();
-            set_identity_headers(&mut forwarded, &caller.unwrap());
+            set_identity_headers(&mut forwarded, &found.caller.unwrap());
             assert_eq!(forwarded["x-brxsys-user"], admin.id.to_string());
             assert_eq!(forwarded["x-brxsys-username"], "admin");
             assert_eq!(forwarded["x-brxsys-source-pkg"], "agent");
-            assert_eq!(session.unwrap(), "123");
+            assert_eq!(found.session.unwrap(), "123");
+            assert!(found.made_for_user);
         }
 
         // A user that doesn't exist is refused, not sent on as the package.
@@ -460,9 +504,10 @@ mod tests {
         // Without a user named, the package acts as itself.
         let mut headers = HeaderMap::new();
         headers.insert(SESSION, HeaderValue::from_static("7"));
-        let (caller, session) = for_user(&db, package(), &mut headers).await.unwrap();
-        assert!(matches!(caller, Some(Caller::Package(name)) if name == "agent"));
-        assert_eq!(session.unwrap(), "7");
+        let found = for_user(&db, package(), &mut headers).await.unwrap();
+        assert!(matches!(found.caller, Some(Caller::Package(name)) if name == "agent"));
+        assert_eq!(found.session.unwrap(), "7");
+        assert!(!found.made_for_user);
 
         // Only packages can name a user: a user's call stays theirs, and so does an anonymous one.
         let alice = Caller::User(AuthUser {
@@ -470,12 +515,42 @@ mod tests {
             username: "alice".into(),
         });
         let mut headers = request("admin");
-        let (caller, session) = for_user(&db, Some(alice), &mut headers).await.unwrap();
-        assert!(matches!(caller, Some(Caller::User(user)) if user.username == "alice"));
-        assert!(session.is_none());
+        let found = for_user(&db, Some(alice), &mut headers).await.unwrap();
+        assert!(matches!(found.caller, Some(Caller::User(user)) if user.username == "alice"));
+        assert!(found.session.is_none() && !found.made_for_user);
         assert_eq!(headers.keys().collect::<Vec<_>>(), [AUTHORIZATION]);
-        let (caller, session) = for_user(&db, None, &mut request("admin")).await.unwrap();
-        assert!(caller.is_none() && session.is_none());
+        let found = for_user(&db, None, &mut request("admin")).await.unwrap();
+        assert!(found.caller.is_none() && found.session.is_none() && !found.made_for_user);
+    }
+
+    #[test]
+    fn passes_on_only_a_plain_session_id() {
+        let session = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(SESSION, HeaderValue::from_str(value).unwrap());
+            }
+            let id = session_id(&mut headers);
+            assert!(headers.is_empty());
+            id.map(|id| id.to_str().unwrap().to_owned())
+        };
+        assert_eq!(session(&["123"]).as_deref(), Some("123"));
+        for bad in [
+            &[][..],
+            &[""],
+            &["0"],
+            &["-5"],
+            &["+5"],
+            &["007"],
+            &["abc"],
+            &["x y z"],
+            &["1, 2"],
+            &["1", "2"],
+            &[" 12"],
+            &["99999999999999999999"],
+        ] {
+            assert_eq!(session(bad), None, "{bad:?} went through");
+        }
     }
 
     fn rewrite(location: &str) -> Option<String> {

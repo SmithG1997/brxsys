@@ -49,7 +49,11 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
         };
         let package = header("x-brxsys-source-pkg");
         let via = package
-            .zip(header("x-brxsys-session").and_then(|id| id.parse::<i64>().ok()))
+            .zip(
+                header("x-brxsys-session")
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .filter(|id| *id > 0),
+            )
             .map(|(package, session)| Via {
                 package: package.to_owned(),
                 session,
