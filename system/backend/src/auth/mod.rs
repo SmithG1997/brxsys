@@ -76,19 +76,22 @@ impl Caller {
     }
 
     /// Resolves a bearer token. `None` when it isn't valid (unknown, revoked, expired).
-    pub async fn from_token(state: &AppState, token: &str) -> Result<Option<Self>, sqlx::Error> {
+    pub async fn from_token(
+        state: &impl AuthState,
+        token: &str,
+    ) -> Result<Option<Self>, sqlx::Error> {
         // The prefix says which kind of token it is; anything else must be a JWT.
         if token.starts_with(package_tokens::PREFIX) {
-            return Ok(package_tokens::authenticate(&state.db, token)
+            return Ok(package_tokens::authenticate(state.db(), token)
                 .await?
                 .map(Self::Package));
         }
         if token.starts_with(api_tokens::PREFIX) {
-            return Ok(api_tokens::authenticate(&state.db, token)
+            return Ok(api_tokens::authenticate(state.db(), token)
                 .await?
                 .map(Self::User));
         }
-        let Some(claims) = state.jwt.verify(token) else {
+        let Some(claims) = state.jwt().verify(token) else {
             return Ok(None);
         };
         let Ok(id) = claims.sub.parse() else {
@@ -126,10 +129,27 @@ pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
-impl FromRequestParts<AppState> for Caller {
+/// What resolving a token needs. Any router state that has it can take a [`Caller`] or an
+/// [`AuthUser`] as a handler argument, not only [`AppState`].
+pub trait AuthState: Send + Sync {
+    fn db(&self) -> &SqlitePool;
+    fn jwt(&self) -> &Jwt;
+}
+
+impl AuthState for AppState {
+    fn db(&self) -> &SqlitePool {
+        &self.db
+    }
+
+    fn jwt(&self) -> &Jwt {
+        &self.jwt
+    }
+}
+
+impl<S: AuthState> FromRequestParts<S> for Caller {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let token = bearer_token(&parts.headers).ok_or(ApiError::Unauthorized)?;
         Self::from_token(state, token)
             .await?
@@ -146,10 +166,10 @@ pub struct AuthUser {
     pub username: String,
 }
 
-impl FromRequestParts<AppState> for AuthUser {
+impl<S: AuthState> FromRequestParts<S> for AuthUser {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         match Caller::from_request_parts(parts, state).await? {
             Caller::User(user) | Caller::PackageUser { user, .. } => Ok(user),
             Caller::Package(_) => Err(ApiError::Forbidden(

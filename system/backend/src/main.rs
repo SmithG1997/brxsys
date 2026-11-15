@@ -2,6 +2,7 @@ mod auth;
 mod db;
 mod docker;
 mod error;
+mod files;
 mod labels;
 mod packages;
 mod pages;
@@ -35,6 +36,7 @@ struct Health {
 #[derive(Clone)]
 struct AppState {
     db: SqlitePool,
+    files: files::Files,
     jwt: Arc<auth::Jwt>,
     packages: Arc<packages::Manager>,
     proxy: proxy::HttpClient,
@@ -66,6 +68,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .nest("/auth", auth::router())
+        .nest("/files", files::router().with_state(state.files.clone()))
         .nest("/packages", packages::router())
         .nest("/pages", pages::router())
         .nest("/tokens", auth::api_tokens::router())
@@ -144,6 +147,9 @@ async fn main() {
             .await
             .expect("failed to load JWT secret"),
     );
+    let files = files::Files::new(db.clone(), Arc::clone(&jwt), &data_dir)
+        .await
+        .expect("failed to set up the file store");
     let system_id = settings::system_id(&db)
         .await
         .expect("failed to load the system id");
@@ -178,6 +184,7 @@ async fn main() {
             app(
                 AppState {
                     db: db.clone(),
+                    files,
                     jwt,
                     packages: Arc::clone(&packages),
                     proxy: proxy::client(),
