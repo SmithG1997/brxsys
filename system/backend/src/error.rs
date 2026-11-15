@@ -16,6 +16,8 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Conflict(String),
+    /// The request body is over a limit.
+    TooLarge(String),
     /// The package requests permissions the caller didn't grant.
     PermissionsRequired(Vec<String>),
     Internal(String),
@@ -65,6 +67,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into(), None),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None),
             Self::Conflict(message) => (StatusCode::CONFLICT, message, None),
+            Self::TooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message, None),
             Self::PermissionsRequired(permissions) => (
                 StatusCode::FORBIDDEN,
                 "the package requests permissions that were not granted".into(),
