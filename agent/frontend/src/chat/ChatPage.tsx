@@ -1,7 +1,17 @@
 import { Banner, Button, EmptyState, Modal, cx, useToast } from '@brxsys/ui-kit'
 import { ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { api, type Approvals, type ContentBlock, type Folder, type ModelChoice, type Provider, type Session } from '../api'
+import {
+  api,
+  ApiError,
+  ConnectionLost,
+  type Approvals,
+  type ContentBlock,
+  type Folder,
+  type ModelChoice,
+  type Provider,
+  type Session,
+} from '../api'
 import { parseCommand } from './commands'
 import { Conversation } from './Conversation'
 import { Dropdown } from './Dropdown'
@@ -18,6 +28,9 @@ const COLLAPSED_KEY = 'agent.collapsed-folders'
 const PROVIDERS_REFRESH_MS = 10_000
 /** How often the sessions are asked again, so runs elsewhere and calls waiting there show up. */
 const SESSIONS_REFRESH_MS = 5_000
+/** How long the events of one return to the page (shown, online, pageshow) are waited for before
+ * the lists are asked again, once, in ms. */
+const RETURN_SETTLE_MS = 300
 const MAX_TITLE = 60
 /** Under the kit's tablet breakpoint the sessions tree is a drawer (see chat.css). */
 const DRAWER_MEDIA = '(width < 960px)'
@@ -31,8 +44,14 @@ export function ChatPage() {
   const [pending, setPending] = useState<{ session: number | null; text: string } | null>(null)
   const [collapsed, setCollapsed] = useState<Set<number>>(readCollapsed)
   const [deleting, setDeleting] = useState<Session | null>(null)
-  /** The providers that can answer, or null while they're asked. */
+  /** The providers that can answer, or null while they're asked. Kept when asking again fails. */
   const [providers, setProviders] = useState<Provider[] | null>(null)
+  /** Asking for the providers failed before any answer came: they're asked again. */
+  const [providersFailed, setProvidersFailed] = useState(false)
+  /** The last time the sessions were asked, the backend couldn't be reached. */
+  const [unreachable, setUnreachable] = useState(false)
+  /** When the sessions shown were asked for, as `Date.now()`. */
+  const [listedAt, setListedAt] = useState<number | undefined>(undefined)
   /** The model chosen for the next new session, before it exists. */
   const [draft, setDraft] = useState<ModelChoice | null>(null)
   /** The approvals of the next new session: every one starts at normal. */
@@ -188,32 +207,66 @@ export function ChatPage() {
     )
   }, [])
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      api.sessions().then((list) => setSessions(sortSessions(list)), () => {})
-    }, SESSIONS_REFRESH_MS)
-    return () => window.clearInterval(timer)
+  const refreshSessions = useCallback(() => {
+    const asked = Date.now()
+    return api.sessions().then(
+      (list) => {
+        setSessions(sortSessions(list))
+        setListedAt(asked)
+        setUnreachable(false)
+      },
+      // Only no answer, or a proxy or tunnel in between failing, says the connection is down; the
+      // backend's own errors don't.
+      (err: unknown) => setUnreachable(cutOff(err)),
+    )
   }, [])
 
+  // The sessions and the providers are asked again every few seconds, and at once when the page
+  // comes back from the background or online.
   useEffect(() => {
     let cancelled = false
-    const refresh = () => api.providers().then((list) => !cancelled && setProviders(list))
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), PROVIDERS_REFRESH_MS)
+    const refreshProviders = () =>
+      api.providers().then(
+        (list) => {
+          if (cancelled) return
+          setProviders(list)
+          setProvidersFailed(false)
+        },
+        // The list known stays: a failed request says nothing about which providers there are.
+        () => !cancelled && setProvidersFailed(true),
+      )
+    void refreshProviders()
+    const sessionsTimer = window.setInterval(() => void refreshSessions(), SESSIONS_REFRESH_MS)
+    const providersTimer = window.setInterval(() => void refreshProviders(), PROVIDERS_REFRESH_MS)
+    // One return often comes as several events (shown, online, pageshow): asked once, after the last.
+    let returning: number | undefined
+    const onReturn = (event: Event) => {
+      if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return
+      if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
+      window.clearTimeout(returning)
+      returning = window.setTimeout(() => {
+        void refreshSessions()
+        void refreshProviders()
+      }, RETURN_SETTLE_MS)
+    }
+    document.addEventListener('visibilitychange', onReturn)
+    window.addEventListener('pageshow', onReturn)
+    window.addEventListener('online', onReturn)
     return () => {
       cancelled = true
-      window.clearInterval(timer)
+      window.clearTimeout(returning)
+      window.clearInterval(sessionsTimer)
+      window.clearInterval(providersTimer)
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('online', onReturn)
     }
-  }, [])
+  }, [refreshSessions])
 
   // A selected session that doesn't exist (deleted elsewhere, a stale link) shows as a new one.
   const active =
     sessions && selected !== null && !sessions.some((session) => session.id === selected) ? null : selected
   const activeSession = sessions?.find((session) => session.id === active)
-  const refreshSessions = useCallback(
-    () => api.sessions().then((list) => setSessions(sortSessions(list)), () => {}),
-    [],
-  )
   const {
     messages,
     error: loadMessagesError,
@@ -224,7 +277,7 @@ export function ChatPage() {
     markLoaded,
   } = useSessionRun(
     active,
-    { running: activeSession?.running ?? false, updatedAt: activeSession?.updated_at },
+    { running: activeSession?.running ?? false, updatedAt: activeSession?.updated_at, listedAt },
     {
       onUserMessage: () => setPending(null),
       // Shown at once; the list says the same once it's asked again.
@@ -291,7 +344,7 @@ export function ChatPage() {
       return false
     }
     const id = active
-    void follow(id, () => api.compact(id, instructions, choice))
+    void follow(id, (stream) => api.compact(id, instructions, choice, stream))
     return true
   }
 
@@ -320,7 +373,7 @@ export function ChatPage() {
         setPending({ session, text })
       }
       const id = session
-      await follow(id, () => api.send(id, text, choice))
+      await follow(id, (stream) => api.send(id, text, choice, stream))
     } catch (err) {
       fail(err)
       setPending(null)
@@ -495,6 +548,10 @@ export function ChatPage() {
           <Banner className="chat-load-error" title="Couldn't load the sessions">
             {loadError}
           </Banner>
+        ) : providers === null && providersFailed ? (
+          <Banner className="chat-load-error" title="Couldn't reach the model providers">
+            Trying again…
+          </Banner>
         ) : folders === null || sessions === null || providers === null ? (
           <div className="chat-loading">
             <span className="bx-spinner" aria-label="Loading" />
@@ -523,6 +580,7 @@ export function ChatPage() {
             onSend={submit}
             onStop={stop}
             onAnswer={answer}
+            reconnecting={!!activeRun?.reconnecting || unreachable}
             context={activeSession?.context ?? null}
             subagents={subagentsInfo}
             readOnly={activeSession?.parent_id != null}
@@ -622,4 +680,10 @@ function writeCollapsed(collapsed: Set<number>) {
   } catch {
     // Only remembered for this visit.
   }
+}
+
+/** Whether a request failed because the backend couldn't be reached: no answer, or the proxy or
+ * tunnel in between failed. */
+function cutOff(err: unknown): boolean {
+  return err instanceof ConnectionLost || (err instanceof ApiError && err.status >= 502 && err.status <= 504)
 }

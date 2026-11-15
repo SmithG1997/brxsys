@@ -62,6 +62,9 @@ export type ConversationProps = {
   onSend: (text: string) => boolean
   onStop: () => void
   onAnswer: (call: string, approve: boolean) => void
+  /** The connection to the backend is down (or the run's stream broke off), and it's being made
+   * again: a notice above the composer says so. */
+  reconnecting?: boolean
   /** The session's settings (the model picker), in a bar above the composer that its settings
    * button opens. */
   settings?: ReactNode
@@ -145,6 +148,7 @@ export function Conversation({
   onSend,
   onStop,
   onAnswer,
+  reconnecting = false,
   settings,
   context,
   readOnly = false,
@@ -560,6 +564,12 @@ export function Conversation({
         {/* The settings bar and the way back to the end float over the end of the conversation,
             so showing them moves nothing. */}
         <div className="chat-above">
+          {reconnecting && (
+            <p className="chat-reconnecting" role="status">
+              <span className="bx-spinner" aria-hidden />
+              Reconnecting…
+            </p>
+          )}
           {behind && (
             <button
               type="button"

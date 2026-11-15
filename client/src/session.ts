@@ -32,8 +32,14 @@ export type SessionOptions = {
 }
 
 const REFRESH_BEFORE_MS = 60_000
+/** A token this close to its end isn't sent: a fresh one is waited for instead. */
+const EXPIRY_MARGIN_MS = 5_000
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
+/** After a fresh token was refused too, how long a refused call isn't retried with another one, in
+ * ms: doubled each time that happens again, up to the most. */
+const REFUSED_MIN_MS = 10_000
+const REFUSED_MAX_MS = 60_000
 
 /**
  * The page side of the token handshake: asks the embedding frame for a token for this user and
@@ -47,6 +53,14 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
   let timer: ReturnType<typeof setTimeout> | undefined
   let retryMs = RETRY_MIN_MS
   let closed = false
+  /** The request for a token under way, so several callers wait for the same one. */
+  let asking: Promise<void> | null = null
+  /** Until when calls don't wait for a token after asking failed: the scheduled retry asks. */
+  let failedUntil = 0
+  /** Until when a refused call isn't retried with a fresh token: the last fresh one was refused too
+   * (the login is gone, or the backend refuses this user), and each retry would ask for one. */
+  let refusedUntil = 0
+  let refusedMs = 0
   let settle: () => void
   const settled = new Promise<void>((resolve) => (settle = resolve))
 
@@ -61,12 +75,18 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     if (!closed) timer = setTimeout(() => void refresh(), ms)
   }
 
-  const refresh = async () => {
+  const refresh = () => {
+    asking ??= askAndKeep().finally(() => (asking = null))
+    return asking
+  }
+
+  const askAndKeep = async () => {
     try {
       const grant = await ask(timeout)
       const expiresAt = Date.now() + grant.expires_in * 1000
       lastGrant = { grant, expiresAt }
       retryMs = RETRY_MIN_MS
+      failedUntil = 0
       set({ status: 'ready', grant, expiresAt })
       schedule(Math.max(grant.expires_in * 1000 - REFRESH_BEFORE_MS, grant.expires_in * 500))
     } catch (err) {
@@ -78,25 +98,86 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
         lastGrant = null
         set({ status: 'error', error })
       }
+      failedUntil = Date.now() + retryMs
       schedule(retryMs)
       retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
     }
   }
 
+  /** Whether the token is gone, or ends within `margin` ms. */
+  const expiring = (margin: number) => state.status !== 'ready' || state.expiresAt - Date.now() < margin
+
+  // Timers are throttled in background tabs and frozen in suspended ones, so the refresh may not
+  // have happened when the page comes back: ask then if the token is near its end or past it.
+  const onReturn = (event: Event) => {
+    if (closed || state.status === 'anonymous' || state.status === 'loading') return
+    if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return
+    if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
+    if (expiring(REFRESH_BEFORE_MS)) void refresh()
+  }
+  const listenForReturn = (listen: boolean) => {
+    if (listen) {
+      document.addEventListener('visibilitychange', onReturn)
+      window.addEventListener('pageshow', onReturn)
+      window.addEventListener('online', onReturn)
+    } else {
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('online', onReturn)
+    }
+  }
+
   if (window.parent === window) set({ status: 'anonymous' })
-  else void refresh()
+  else {
+    void refresh()
+    listenForReturn(true)
+  }
 
   const currentToken = () => (state.status === 'ready' ? state.grant.token : null)
+  /** Whether a call may wait for a fresh token: not right after asking failed (each would wait out
+   * the timeout). */
+  const mayAsk = () => !closed && Date.now() >= failedUntil
+  /** The token, waiting for a fresh one first when it has run out or is about to. */
   const token = async () => {
     await settled
+    if (state.status === 'ready' && mayAsk() && expiring(EXPIRY_MARGIN_MS)) await refresh()
     return currentToken()
   }
-  const authFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const value = await token()
+  const send = (value: string | null, input: RequestInfo | URL, init?: RequestInit) => {
     if (!value) return fetch(input, init)
     const headers = new Headers(init?.headers)
     headers.set('Authorization', `Bearer ${value}`)
     return fetch(input, { ...init, headers })
+  }
+  const authFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const value = await token()
+    const response = await send(value, input, init)
+    // Answered without refusing: tokens work again.
+    if (response.status !== 401 && value) refusedUntil = refusedMs = 0
+    // Refused: the token may have run out on the way (or the clock is off), or asking for one
+    // failed, so once more with a fresh one. Not for bodies that can be read only once.
+    if (
+      response.status !== 401 ||
+      state.status === 'anonymous' ||
+      input instanceof Request ||
+      init?.body instanceof ReadableStream
+    ) {
+      return response
+    }
+    // Right after fresh tokens were refused too, polls don't ask for a new one, but one that came
+    // meanwhile (e.g. the scheduled refresh) is still tried. Changes (sending a message) are rare
+    // and the user's own: they still ask.
+    const changes = (init?.method ?? 'GET').toUpperCase() !== 'GET'
+    if (mayAsk() && (changes || Date.now() >= refusedUntil)) await refresh()
+    const fresh = currentToken()
+    if (!fresh || fresh === value) return response
+    void response.body?.cancel().catch(() => {})
+    const retried = await send(fresh, input, init)
+    if (retried.status === 401) {
+      refusedMs = Math.min(Math.max(refusedMs * 2, REFUSED_MIN_MS), REFUSED_MAX_MS)
+      refusedUntil = Date.now() + refusedMs
+    } else refusedMs = 0
+    return retried
   }
 
   return {
@@ -126,6 +207,7 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     close() {
       closed = true
       clearTimeout(timer)
+      listenForReturn(false)
     },
   }
 }
