@@ -108,6 +108,10 @@ type Loaded = {
   loadingOlder: boolean
   /** Why loading the last older page failed. */
   olderError: string | null
+  /** The newest message loaded from the API: every stored one from the first loaded up to it is
+   * shown. A run's stream can skip some (dropped events, or a reconnect to a later run), so what
+   * it adds doesn't move this, and catching up starts here rather than at the newest shown. */
+  contiguousUpTo: number
 }
 
 const loadedPage = (session: number, page: MessagePage): Loaded => ({
@@ -117,6 +121,7 @@ const loadedPage = (session: number, page: MessagePage): Loaded => ({
   hasMore: page.has_more,
   loadingOlder: false,
   olderError: null,
+  contiguousUpTo: newestId(page.messages),
 })
 
 /** How many messages a catch-up with what was stored since asks for at once: it loads all of them,
@@ -190,6 +195,7 @@ export function useSessionRun(
           hasMore: false,
           loadingOlder: false,
           olderError: null,
+          contiguousUpTo: 0,
         }),
     )
     return () => {
@@ -217,12 +223,12 @@ export function useSessionRun(
     shownMessages.current = loaded
   }, [loaded])
 
-  /** Loads what the session stored after the newest message shown, if it's the one shown: older
-   * pages already loaded stay, and so do messages a run added meanwhile. */
+  /** Loads what the session stored after the newest message loaded from the API, if it's the one
+   * shown: older pages already loaded stay, and so do messages a run added meanwhile. */
   const reload = useCallback((session: number) => {
-    const shown = shownMessages.current
-    const newest = shown?.session === session ? newestId(shown.messages ?? []) : 0
-    fetchNewer(session, newest).then(
+    // Another session's loads when it's opened.
+    if (shownMessages.current?.session !== session) return
+    fetchNewer(session, catchUpFrom(shownMessages.current, session)).then(
       (fetched) => setLoaded((current) => (current?.session === session ? withNewer(current, fetched) : current)),
       () => {},
     )
@@ -534,8 +540,7 @@ export function useSessionRun(
     seenUpdate.current = { session: active, at: updatedAt }
     if (seen?.session !== active || seen.at === updatedAt) return
     let cancelled = false
-    const shown = shownMessages.current
-    fetchNewer(active, shown?.session === active ? newestId(shown.messages ?? []) : 0).then(
+    fetchNewer(active, catchUpFrom(shownMessages.current, active)).then(
       (fetched) =>
         !cancelled &&
         setLoaded((current) =>
@@ -574,14 +579,20 @@ export function useSessionRun(
   }
 }
 
-/** What was stored after `newest`: `messages`, all of them. Nothing shown yet (`newest` 0): the
+/** Where catching up with what the session stored starts: after the newest message loaded from the
+ * API (not the newest shown, see `contiguousUpTo`); null when none are loaded. */
+function catchUpFrom(shown: Loaded | null, session: number): number | null {
+  return shown?.session === session && shown.messages ? shown.contiguousUpTo : null
+}
+
+/** What was stored after `newest`: `messages`, all of them. Nothing loaded yet (`newest` null): the
  * latest page, with `hasMore`. */
 type Newer = { messages: Message[]; hasMore?: boolean }
 
 /** Every message stored in the session after `newest`, paged back from the newest, so that no gap
- * is left between them and the ones shown; with nothing shown, its latest page. */
-async function fetchNewer(session: number, newest: number): Promise<Newer> {
-  if (newest === 0) {
+ * is left between them and the ones loaded; with nothing loaded, its latest page. */
+async function fetchNewer(session: number, newest: number | null): Promise<Newer> {
+  if (newest === null) {
     const page = await api.messagePage(session)
     return { messages: page.messages, hasMore: page.has_more }
   }
@@ -603,7 +614,10 @@ function withNewer(current: Loaded, fetched: Newer): Loaded {
     fetched.hasMore !== undefined && (first === undefined || messages[0]?.id === first.id)
       ? fetched.hasMore
       : current.hasMore
-  return { ...current, messages, error: null, hasMore }
+  // The fetched messages follow on from what was loaded, or are the latest page: either way every
+  // stored one up to their newest is there now.
+  const contiguousUpTo = Math.max(current.contiguousUpTo, newestId(fetched.messages))
+  return { ...current, messages, error: null, hasMore, contiguousUpTo }
 }
 
 /** The messages of both lists, once each, in the order they were stored. */
