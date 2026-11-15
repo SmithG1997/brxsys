@@ -446,7 +446,14 @@ export function Conversation({
         if (distance > limit) {
           stuck.current = false
           setBehind(true)
+        } else if (distance <= 1 && !stuck.current) {
+          // It left them at the very end (a fold closed again after a peek): follow again. The
+          // scroll didn't move, so no scroll event comes to see that.
+          stuck.current = true
+          setBehind(false)
         }
+        lastTop.current = element.scrollTop
+        lastMax.current = element.scrollHeight - element.clientHeight
         return
       }
       follow()
