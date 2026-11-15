@@ -3,12 +3,13 @@
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
-use crate::{AppState, runs};
+use crate::{AppState, runs, schedules};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(runs::router())
+        .merge(schedules::router())
         .with_state(state)
 }
 
@@ -40,11 +41,13 @@ mod tests {
         AppState,
         engine::{MAX_OUTPUT, fake::Fake},
         runner::{self, Config, Runner, Source, Start},
+        schedules::Scheduler,
     };
 
     struct Api {
         app: axum::Router,
         runner: Arc<Runner>,
+        scheduler: Arc<Scheduler>,
         fake: Arc<Fake>,
         scripts: PathBuf,
         _dir: tempfile::TempDir,
@@ -69,11 +72,14 @@ mod tests {
                     brx_api_key: "bxp_key".into(),
                 },
             ));
+            let scheduler = Arc::new(Scheduler::new(runner.clone()));
             Self {
                 app: super::router(AppState {
                     runner: runner.clone(),
+                    scheduler: scheduler.clone(),
                 }),
                 runner,
+                scheduler,
                 fake,
                 scripts,
                 _dir: dir,
@@ -606,5 +612,406 @@ parameters:
             .unwrap();
         assert_eq!(oldest, 7);
         assert_eq!(runner::prune(db).await.unwrap(), 0);
+    }
+
+    fn at(time: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(time).unwrap().to_utc()
+    }
+
+    impl Api {
+        /// Makes a schedule, which must work.
+        async fn schedule(&self, body: Value) -> Value {
+            let (status, schedule) = self.call(Method::POST, "/schedules", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{schedule}");
+            schedule
+        }
+
+        /// The runs, oldest first.
+        async fn runs(&self) -> Vec<Value> {
+            let (_, runs) = self.call(Method::GET, "/runs", None).await;
+            let mut runs = runs.as_array().unwrap().clone();
+            runs.reverse();
+            runs
+        }
+    }
+
+    #[tokio::test]
+    async fn schedules_can_be_made_changed_and_deleted() {
+        let api = Api::new().await;
+        api.script(
+            "typed",
+            "image: alpine\ncommand: x\nparameters: {type: object, properties: {n: {type: integer}}}\n",
+        );
+        api.script("other", "image: alpine\ncommand: x\n");
+
+        let schedule = api
+            .schedule(json!({"script": "typed", "cron": " */15 * * * * ", "params": {"n": 1}, "note": "quarterly"}))
+            .await;
+        let id = schedule["id"].clone();
+        assert_eq!(schedule["script"], "typed");
+        assert_eq!(schedule["cron"], "*/15 * * * *");
+        assert_eq!(schedule["timezone"], "UTC");
+        assert_eq!(schedule["params"], json!({"n": 1}));
+        assert_eq!(schedule["enabled"], true);
+        assert_eq!(schedule["note"], "quarterly");
+        assert_eq!(schedule["user_id"], 1);
+        assert_eq!(schedule["username"], "admin");
+        assert_eq!(schedule["last_run"], Value::Null);
+        assert_eq!(schedule["last_skipped_at"], Value::Null);
+        // The next quarter hour from now.
+        let next = at(schedule["next_run_at"].as_str().unwrap());
+        let now = chrono::Utc::now();
+        assert!(
+            next > now && next - now <= chrono::TimeDelta::minutes(15),
+            "{next}"
+        );
+        assert_eq!(chrono::Timelike::minute(&next) % 15, 0);
+
+        let (status, listed) = api.call(Method::GET, "/schedules", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], id);
+
+        // Disabled: no next time.
+        let path = format!("/schedules/{id}");
+        let (status, changed) = api
+            .call(Method::PATCH, &path, Some(json!({"enabled": false})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["enabled"], false);
+        assert_eq!(changed["next_run_at"], Value::Null);
+        assert_eq!(changed["note"], "quarterly");
+
+        let (_, changed) = api
+            .call(
+                Method::PATCH,
+                &path,
+                Some(
+                    json!({"cron": "0 9 * * *", "timezone": "Europe/Budapest", "script": "other",
+                            "params": {}, "note": "", "enabled": true}),
+                ),
+            )
+            .await;
+        assert_eq!(changed["cron"], "0 9 * * *");
+        assert_eq!(changed["timezone"], "Europe/Budapest");
+        assert_eq!(changed["script"], "other");
+        assert_eq!(changed["params"], json!({}));
+        assert_eq!(changed["note"], "");
+        assert!(changed["next_run_at"].is_string());
+        // A change by someone else doesn't change whose it is.
+        let request = Request::builder()
+            .method(Method::PATCH)
+            .uri(&path)
+            .header("x-brxsys-user", "2")
+            .header("x-brxsys-username", "eve")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"note": "eve was here"}"#))
+            .unwrap();
+        assert_eq!(
+            api.app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let (_, got) = api.call(Method::GET, &path, None).await;
+        assert_eq!(
+            (&got["note"], &got["username"]),
+            (&json!("eve was here"), &json!("admin"))
+        );
+
+        let (status, _) = api.call(Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = api.call(Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = api.call(Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = api
+            .call(Method::PATCH, &path, Some(json!({"enabled": true})))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, listed) = api.call(Method::GET, "/schedules", None).await;
+        assert_eq!(listed, json!([]));
+        let (status, _) = api.send(Method::GET, "/schedules", None, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn bad_schedules_are_refused_with_the_reason() {
+        let api = Api::new().await;
+        api.script(
+            "typed",
+            "image: alpine\ncommand: x\nparameters: {type: object, properties: {n: {type: integer}}, required: [n]}\n",
+        );
+        api.script("broken", "image: alpine\n");
+        let refused = |body: Value| {
+            let api = &api;
+            async move {
+                let (status, body) = api.call(Method::POST, "/schedules", Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                body["error"].as_str().unwrap().to_owned()
+            }
+        };
+        let ok = json!({"script": "typed", "cron": "* * * * *", "params": {"n": 1}});
+        let with = |key: &str, value: Value| {
+            let mut body = ok.clone();
+            body[key] = value;
+            body
+        };
+
+        let error = refused(with("cron", json!("* * * *"))).await;
+        assert!(
+            error.starts_with("invalid cron expression \"* * * *\": "),
+            "{error}"
+        );
+        let error = refused(with("cron", json!("0 0 * * * *"))).await;
+        assert!(error.starts_with("invalid cron expression"), "{error}");
+        let error = refused(with("cron", json!("99 * * * *"))).await;
+        assert!(error.starts_with("invalid cron expression"), "{error}");
+        let error = refused(with("timezone", json!("Mars/Olympus"))).await;
+        assert_eq!(error, "unknown time zone \"Mars/Olympus\"");
+        let error = refused(with("script", json!("absent"))).await;
+        assert_eq!(error, "there's no script named \"absent\"");
+        let error = refused(with("script", json!("../x"))).await;
+        assert_eq!(error, "there's no script named \"../x\"");
+        let error = refused(with("script", json!("broken"))).await;
+        assert_eq!(error, "broken/script.yml: `command` is required");
+        let error = refused(with("params", json!({"n": "one"}))).await;
+        assert!(error.contains("/n"), "{error}");
+        let error = refused(with("params", json!({}))).await;
+        assert!(error.contains("\"n\""), "{error}");
+        refused(with("params", json!([1]))).await;
+        let (status, _) = api
+            .call(Method::POST, "/schedules", Some(with("unknown", json!(1))))
+            .await;
+        assert!(status.is_client_error());
+        let (status, _) = api
+            .call(Method::POST, "/schedules", Some(json!({"script": "typed"})))
+            .await;
+        assert!(status.is_client_error());
+        // None of these was saved.
+        let (_, listed) = api.call(Method::GET, "/schedules", None).await;
+        assert_eq!(listed, json!([]));
+
+        // Changes are checked the same way, and leave the schedule as it was.
+        let schedule = api.schedule(ok.clone()).await;
+        let path = format!("/schedules/{}", schedule["id"]);
+        for change in [
+            json!({"cron": "every minute"}),
+            json!({"timezone": "Nowhere"}),
+            json!({"params": {"n": "x"}}),
+            json!({"script": "absent"}),
+            json!({"enabled": true, "cron": "60 * * * *"}),
+        ] {
+            let (status, body) = api.call(Method::PATCH, &path, Some(change.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{change}: {body}");
+        }
+        let (_, got) = api.call(Method::GET, &path, None).await;
+        assert_eq!(got["cron"], "* * * * *");
+        assert_eq!(got["params"], json!({"n": 1}));
+
+        // Once the script is gone, the schedule can still be disabled.
+        std::fs::remove_dir_all(api.scripts.join("typed")).unwrap();
+        let (status, got) = api
+            .call(Method::PATCH, &path, Some(json!({"enabled": false})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_schedule_runs_when_due_skips_while_its_run_goes_on_and_stops_when_disabled() {
+        let api = Api::new().await;
+        api.script(
+            "slow",
+            "image: alpine\ncommand: [env:BRX_USERNAME sleep:10000]\n",
+        );
+        let schedule = api
+            .schedule(json!({"script": "slow", "cron": "* * * * *", "params": {"a": 1}}))
+            .await;
+        let id = schedule["id"].clone();
+        let path = format!("/schedules/{id}");
+
+        // First seen at 10:00:30: due at 10:01, not before.
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T10:00:30Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, Some(at("2026-11-15T10:01:00Z")));
+        assert!(api.runs().await.is_empty());
+        api.scheduler
+            .tick(at("2026-11-15T10:00:59Z"))
+            .await
+            .unwrap();
+        assert!(api.runs().await.is_empty());
+
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T10:01:00.2Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, Some(at("2026-11-15T10:02:00Z")));
+        let runs = api.runs().await;
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run["source"], "schedule");
+        assert_eq!(run["source_ref"], id.to_string());
+        assert_eq!(
+            (&run["user_id"], &run["username"]),
+            (&json!(1), &json!("admin"))
+        );
+        assert_eq!(run["params"], json!({"a": 1}));
+        let first = run["id"].clone();
+        api.until(&first, |run| run["output"] == "BRX_USERNAME=admin\n")
+            .await;
+
+        // Still running at 10:02: skipped.
+        api.scheduler
+            .tick(at("2026-11-15T10:02:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(api.runs().await.len(), 1);
+        let (_, got) = api.call(Method::GET, &path, None).await;
+        assert_eq!(got["last_skipped_at"], "2026-11-15T10:02:00.000Z");
+        assert_eq!(got["last_run"]["id"], first);
+        assert_eq!(got["last_run"]["status"], "running");
+
+        // Once it ended, the next time runs again.
+        api.call(Method::POST, &format!("/runs/{first}/stop"), None)
+            .await;
+        api.scheduler
+            .tick(at("2026-11-15T10:03:00Z"))
+            .await
+            .unwrap();
+        let runs = api.runs().await;
+        assert_eq!(runs.len(), 2);
+        let (_, got) = api.call(Method::GET, &path, None).await;
+        assert_eq!(got["last_run"]["id"], runs[1]["id"]);
+        api.call(Method::POST, &format!("/runs/{}/stop", runs[1]["id"]), None)
+            .await;
+
+        // Disabled: nothing more.
+        api.call(Method::PATCH, &path, Some(json!({"enabled": false})))
+            .await;
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T10:04:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, None);
+        api.scheduler
+            .tick(at("2026-11-15T10:05:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(api.runs().await.len(), 2);
+
+        // Enabled again at 10:05:30: it counts from then, so 10:06 is its first time.
+        api.call(Method::PATCH, &path, Some(json!({"enabled": true})))
+            .await;
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T10:05:30Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, Some(at("2026-11-15T10:06:00Z")));
+        assert_eq!(api.runs().await.len(), 2);
+
+        // A new cron expression counts from when it's seen.
+        api.call(Method::PATCH, &path, Some(json!({"cron": "0 12 * * *"})))
+            .await;
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T10:05:40Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, Some(at("2026-11-15T12:00:00Z")));
+        api.scheduler
+            .tick(at("2026-11-15T10:06:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(api.runs().await.len(), 2);
+
+        // Deleted: gone from the scheduler too, its runs stay.
+        api.call(Method::DELETE, &path, None).await;
+        let next = api
+            .scheduler
+            .tick(at("2026-11-15T12:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(next, None);
+        assert_eq!(api.runs().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn times_missed_while_down_are_not_run_afterwards() {
+        let api = Api::new().await;
+        api.script("quick", "image: alpine\ncommand: [print:hi]\n");
+        api.schedule(json!({"script": "quick", "cron": "*/5 * * * *"}))
+            .await;
+        api.scheduler
+            .tick(at("2026-11-15T10:01:00Z"))
+            .await
+            .unwrap();
+
+        // The package was down from 10:02 to 11:31: a new scheduler starts counting at 11:31.
+        let restarted = Scheduler::new(api.runner.clone());
+        let next = restarted.tick(at("2026-11-15T11:31:00Z")).await.unwrap();
+        assert_eq!(next, Some(at("2026-11-15T11:35:00Z")));
+        assert!(api.runs().await.is_empty());
+        restarted.tick(at("2026-11-15T11:35:00Z")).await.unwrap();
+        assert_eq!(api.runs().await.len(), 1);
+
+        // A wake-up much later than the time (a suspended host) misses it too.
+        let next = restarted.tick(at("2026-11-15T11:42:00Z")).await.unwrap();
+        assert_eq!(next, Some(at("2026-11-15T11:45:00Z")));
+        assert_eq!(api.runs().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_whose_script_is_gone_or_changed_fails_its_runs_and_stays() {
+        let api = Api::new().await;
+        api.script("gone", "image: alpine\ncommand: [print:hi]\n");
+        let schedule = api
+            .schedule(json!({"script": "gone", "cron": "0 * * * *", "timezone": "Europe/Budapest", "params": {"n": 1}}))
+            .await;
+        api.scheduler
+            .tick(at("2026-11-15T10:30:00Z"))
+            .await
+            .unwrap();
+
+        std::fs::remove_dir_all(api.scripts.join("gone")).unwrap();
+        api.scheduler
+            .tick(at("2026-11-15T11:00:00Z"))
+            .await
+            .unwrap();
+        let runs = api.runs().await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "failed");
+        assert_eq!(runs[0]["error"], "there's no script named \"gone\"");
+        assert_eq!(runs[0]["source"], "schedule");
+        assert_eq!(runs[0]["source_ref"], schedule["id"].to_string());
+        assert!(runs[0]["ended_at"].is_string());
+
+        // Back, with a schema the params no longer fit.
+        api.script(
+            "gone",
+            "image: alpine\ncommand: [print:hi]\nparameters: {type: object, properties: {n: {type: string}}}\n",
+        );
+        api.scheduler
+            .tick(at("2026-11-15T12:00:00Z"))
+            .await
+            .unwrap();
+        let runs = api.runs().await;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1]["status"], "failed");
+        assert!(
+            runs[1]["error"].as_str().unwrap().contains("/n"),
+            "{}",
+            runs[1]
+        );
+
+        let (_, got) = api
+            .call(Method::GET, &format!("/schedules/{}", schedule["id"]), None)
+            .await;
+        assert_eq!(got["enabled"], true);
+        assert_eq!(got["last_run"]["status"], "failed");
+        assert_eq!(got["last_run"]["id"], runs[1]["id"]);
     }
 }

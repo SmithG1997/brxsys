@@ -4,6 +4,7 @@ mod engine;
 mod error;
 mod runner;
 mod runs;
+mod schedules;
 mod scripts;
 mod spa;
 mod system;
@@ -24,6 +25,7 @@ const SCRIPTS_DIR: &str = "/shared/scripts";
 #[derive(Clone)]
 pub struct AppState {
     pub runner: Arc<runner::Runner>,
+    pub scheduler: Arc<schedules::Scheduler>,
 }
 
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
@@ -97,6 +99,8 @@ async fn main() {
         .await
         .expect("failed to clean up after the last start");
     runner.prune_regularly();
+    let scheduler = Arc::new(schedules::Scheduler::new(runner.clone()));
+    scheduler.start();
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -104,7 +108,7 @@ async fn main() {
     tracing::info!(%addr, ?static_dir, ?data_dir, "listening");
     tokio::spawn(system::register_pages());
 
-    axum::serve(listener, app(AppState { runner }, static_dir))
+    axum::serve(listener, app(AppState { runner, scheduler }, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
