@@ -33,8 +33,8 @@ struct Shipped {
 const SKILLS: &[Shipped] = &[
     Shipped {
         name: "boards",
-        description: "Reading and changing the kanban over its HTTP API with curl from a VM \
-                      (BRX_URL, BRX_API_KEY): finding and reading tasks, creating, editing, \
+        description: "Reading and changing the kanban over its HTTP API with the brx_request \
+                      tool: finding and reading tasks, creating, editing, \
                       moving and commenting on them, and setting up folders, boards, columns, \
                       task types and the agent limits. Use when asked about tasks, tickets or \
                       boards on the kanban, or to change them.",
@@ -48,7 +48,7 @@ const SKILLS: &[Shipped] = &[
         name: "pipelines",
         description: "Configuring the kanban's automations: each column's pipeline of agent \
                       steps, joins, moves and fails, read and saved as JSON over the HTTP API \
-                      from a VM; and reading automation runs and their steps to find out why one \
+                      with brx_request; and reading automation runs and their steps to find out why one \
                       failed, looped or got stuck. Use when setting up, changing or debugging a \
                       kanban pipeline or automation.",
         body: include_str!("skills/pipelines/SKILL.md"),

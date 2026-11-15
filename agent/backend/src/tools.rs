@@ -1,8 +1,8 @@
-//! A run's tools: the agent's own (see `shared.rs`, `skills.rs`, `transcripts.rs` and `agents.rs`),
-//! and those from packages (or dev tunnels) with the `brxsys.ai-tools` label, called through the
-//! system's proxy (see `brxsys-tool-api`). Skills from packages with the `brxsys.ai-skills` label
-//! come with them. They're looked up at the start of each run, so a run has the same tools and
-//! skills throughout, and a package that doesn't answer is left out of it.
+//! A run's tools: the agent's own (see `shared.rs`, `skills.rs`, `transcripts.rs`, `brx.rs` and
+//! `agents.rs`), and those from packages (or dev tunnels) with the `brxsys.ai-tools` label, called
+//! through the system's proxy (see `brxsys-tool-api`). Skills from packages with the
+//! `brxsys.ai-skills` label come with them. They're looked up at the start of each run, so a run
+//! has the same tools and skills throughout, and a package that doesn't answer is left out of it.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
-    agents,
+    agents, brx,
     providers::Providers,
     runs,
     shared::{self, Shared},
@@ -98,6 +98,7 @@ enum Own {
     Shared,
     Skills,
     Sessions,
+    Brx,
     Agents,
 }
 
@@ -107,6 +108,7 @@ impl Own {
             Self::Shared => shared::NAME,
             Self::Skills => skills::NAME,
             Self::Sessions => transcripts::NAME,
+            Self::Brx => brx::NAME,
             Self::Agents => agents::NAME,
         }
     }
@@ -144,6 +146,7 @@ impl Tools {
             (Own::Shared, shared::definitions()),
             (Own::Skills, skills::definitions()),
             (Own::Sessions, transcripts::definitions()),
+            (Own::Brx, brx::definitions()),
         ];
         let providers = async {
             match agents {
@@ -287,6 +290,16 @@ impl Tools {
             Source::Own(Own::Sessions) => {
                 return transcripts::call(&self.db, caller.user, &entry.definition.name, input)
                     .await;
+            }
+            Source::Own(Own::Brx) => {
+                return brx::call(
+                    &self.api,
+                    caller.user,
+                    caller.session,
+                    &entry.definition.name,
+                    input,
+                )
+                .await;
             }
             Source::Own(Own::Agents) => {
                 return agents::call(caller, &entry.definition.name, input).await;

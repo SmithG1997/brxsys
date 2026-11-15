@@ -1,6 +1,7 @@
 # Kanban API reference
 
-All paths are under `$BRX_URL/pkg/{{package}}/api`. In a `PATCH`, leave out a field to keep it as
+All paths are under `/api` of the package `{{package}}`, for the `brx_request` tool (from a VM:
+`$BRX_URL/pkg/{{package}}/api`). In a `PATCH`, leave out a field to keep it as
 it is. A field marked "nullable" takes `null` to clear it.
 
 ## Folders and boards

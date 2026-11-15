@@ -14,7 +14,7 @@ use sqlx::{FromRow, SqliteConnection};
 use crate::{
     AppState,
     attachments::{self, Attachment},
-    boards,
+    automations, boards,
     comments::{self, Comment},
     error::{ApiError, line, text},
     events::{Change, NewEvent},
@@ -302,7 +302,7 @@ async fn create(
         Some(id) => Some(ensure_exists(change.conn(), id).await?),
         None => None,
     };
-    let task: Task = sqlx::query_as(
+    let mut task: Task = sqlx::query_as(
         "INSERT INTO tasks (board_id, column_id, parent_id, type_id, position, title, description,
              created_by)
          VALUES (?1, ?2, ?3, ?4,
@@ -331,6 +331,8 @@ async fn create(
             data: json!({ "column_id": column.id, "parent_id": body.parent_id }),
         })
         .await?;
+    automations::flag_userless(&mut change, &task, column.id).await?;
+    task = find(change.conn(), task.id).await?;
     change.commit(&state).await?;
     Ok((StatusCode::CREATED, Json(task)))
 }
@@ -477,7 +479,8 @@ async fn move_task(
 
 /// Moves a task to a column of any board, at `index` (the bottom when `None`), and records it;
 /// `by` is added to the event's summary, and `by_run` is the automation's run that moved it, if
-/// one did. Leaving its column clears its flag.
+/// one did. Leaving its column clears its flag; entering a pipeline's column without a user flags
+/// it (see [`automations::flag_userless`]).
 pub async fn relocate(
     change: &mut Change,
     id: i64,
@@ -558,7 +561,12 @@ pub async fn relocate(
             })
             .await?;
     }
-    find(change.conn(), id).await
+    let task = find(change.conn(), id).await?;
+    if column.id != before.column_id {
+        automations::flag_userless(change, &task, column.id).await?;
+        return find(change.conn(), id).await;
+    }
+    Ok(task)
 }
 
 /// Deletes a task with its comments and files. Its subtasks stay, as tasks of their own.

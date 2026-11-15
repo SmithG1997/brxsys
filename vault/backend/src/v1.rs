@@ -255,6 +255,12 @@ mod tests {
         let user = [("x-brxsys-user", "1"), ("x-brxsys-source-pkg", "vault")];
         let other = [("x-brxsys-user", "2")];
         let package = [("x-brxsys-source-pkg", "sandbox")];
+        // A VM naming the user through the system: still only the package's view.
+        let for_user = [
+            ("x-brxsys-user", "1"),
+            ("x-brxsys-source-pkg", "sandbox"),
+            ("x-brxsys-for-user", "1"),
+        ];
         let field = "/api/v1/entries/github/token";
 
         // The value as it is, for $(curl ...).
@@ -262,6 +268,10 @@ mod tests {
         assert_eq!(get(&app, field, &other).await, (200, "shared-token".into()));
         assert_eq!(
             get(&app, field, &package).await,
+            (200, "shared-token".into())
+        );
+        assert_eq!(
+            get(&app, field, &for_user).await,
             (200, "shared-token".into())
         );
 

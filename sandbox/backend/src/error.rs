@@ -12,6 +12,9 @@ use crate::incus;
 pub enum ApiError {
     BadRequest(String),
     Unauthorized,
+    /// A package made the call for a user (the system marks it with `X-Brxsys-For-User`): it
+    /// doesn't count as the user in person.
+    MadeForUser,
     NotFound,
     Conflict(String),
     Incus(incus::Error),
@@ -32,6 +35,10 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "sign in first".into()),
+            Self::MadeForUser => (
+                StatusCode::FORBIDDEN,
+                "a package's call made for a user can't act as the user here".into(),
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
             Self::Incus(err) => {

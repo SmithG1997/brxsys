@@ -202,14 +202,23 @@ async fn sign_out(_user: User, State(state): State<AppState>) -> Result<StatusCo
 }
 
 /// The account is managed by people: a call must carry a user, as the system's proxy names them
-/// in `X-Brxsys-User`.
+/// in `X-Brxsys-User`. A package's call made for a user (marked `X-Brxsys-For-User`) isn't the
+/// user in person, so it can't sign the account in or out.
 struct User;
+
+/// Set by the system on a package's call made for a user.
+const MADE_FOR_USER: &str = "x-brxsys-for-user";
 
 impl<S: Send + Sync> FromRequestParts<S> for User {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Response> {
-        if parts.headers.contains_key("x-brxsys-user") {
+        if parts.headers.contains_key(MADE_FOR_USER) {
+            Err(error(
+                StatusCode::FORBIDDEN,
+                "a package's call made for a user can't act as the user here",
+            ))
+        } else if parts.headers.contains_key("x-brxsys-user") {
             Ok(Self)
         } else {
             Err(error(
@@ -231,7 +240,36 @@ fn internal(err: std::io::Error) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::Request;
+
     use super::*;
+
+    async fn user(headers: &[(&str, &str)]) -> StatusCode {
+        let mut request = Request::get("/");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut parts = request.body(()).unwrap().into_parts().0;
+        match User::from_request_parts(&mut parts, &()).await {
+            Ok(User) => StatusCode::OK,
+            Err(response) => response.status(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_user_in_person_manages_the_account() {
+        assert_eq!(user(&[("x-brxsys-user", "1")]).await, StatusCode::OK);
+        assert_eq!(
+            user(&[("x-brxsys-source-pkg", "agent")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let for_user = [
+            ("x-brxsys-user", "1"),
+            ("x-brxsys-source-pkg", "sandbox"),
+            ("x-brxsys-for-user", "1"),
+        ];
+        assert_eq!(user(&for_user).await, StatusCode::FORBIDDEN);
+    }
 
     #[test]
     fn reads_the_check_result() {
