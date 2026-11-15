@@ -5,7 +5,8 @@
 //! file to the system's file store, for showing it to the user in the chat.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -41,6 +42,8 @@ const SKIPPED_DIR: &str = ".git";
 pub const SHARE_FILE: &str = "share_file";
 /// What the system's file store takes at most.
 const MAX_SHARE_BYTES: u64 = 25 * 1024 * 1024;
+/// The longest file name the system's file store takes, in characters.
+const MAX_SHARE_FILENAME_CHARS: usize = 255;
 /// An upload that takes longer is given up.
 const SHARE_TIMEOUT: Duration = Duration::from_secs(120);
 /// What the chat shows as images, as the system serves them inline; other files are links.
@@ -294,6 +297,11 @@ impl Shared {
         if meta.is_dir() {
             return Err(format!("{path} is a directory: share a file in it"));
         }
+        // Devices, FIFOs and sockets: reading them may never end (`/dev/zero`) or never start.
+        let not_a_file = || format!("{path} isn't a regular file: only files can be shared");
+        if !meta.is_file() {
+            return Err(not_a_file());
+        }
         let too_big = |len: u64| {
             format!(
                 "{path} is too big to share ({}): the file store takes at most {} MB",
@@ -314,10 +322,27 @@ impl Shared {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .ok_or_else(|| format!("{path} has no file name: give a filename"))?;
-        let bytes = fs::read(&local).map_err(|err| failed(&path, err))?;
-        // It may have grown since.
+        if filename.chars().count() > MAX_SHARE_FILENAME_CHARS {
+            return Err(format!(
+                "the filename is too long: the file store takes at most \
+                 {MAX_SHARE_FILENAME_CHARS} characters"
+            ));
+        }
+        let file = fs::File::open(&local).map_err(|err| failed(&path, err))?;
+        // It may have been replaced since.
+        if !file.metadata().map_err(|err| failed(&path, err))?.is_file() {
+            return Err(not_a_file());
+        }
+        // It may have grown since: read no more than one byte over the limit.
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_SHARE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| failed(&path, err))?;
         if bytes.len() as u64 > MAX_SHARE_BYTES {
-            return Err(too_big(bytes.len() as u64));
+            return Err(format!(
+                "{path} is too big to share: the file store takes at most {} MB",
+                MAX_SHARE_BYTES / 1024 / 1024
+            ));
         }
         Ok((path, filename, bytes))
     }
@@ -640,7 +665,7 @@ async fn upload(
         .await
         .map_err(|err| format!("the system answered something else: {err}"))?;
     Ok(ToolOutput::text(format!(
-        "Uploaded {path} as file {} ({}, {}). To show it to the user, put this in your reply:\n\n{}",
+        "Uploaded it as file {} ({}, {}). To show it to the user, put this in your reply:\n\n{}",
         file.id,
         file.content_type,
         size(file.size),
@@ -652,7 +677,7 @@ async fn upload(
 fn markdown(file: &Uploaded) -> String {
     let mut name = String::new();
     for c in file.filename.chars() {
-        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>') {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '&') {
             name.push('\\');
         }
         name.push(c);
@@ -1001,7 +1026,7 @@ mod tests {
         assert_eq!(
             text(&output),
             format!(
-                "Uploaded /shared/shots/page.PNG as file {id} (image/png, 9 B). To show it to the \
+                "Uploaded it as file {id} (image/png, 9 B). To show it to the \
                  user, put this in your reply:\n\n![page.PNG](/api/files/{id})"
             )
         );
@@ -1012,16 +1037,16 @@ mod tests {
         assert_eq!(got["size"], 9);
 
         // Another name, encoded in the query and escaped in the Markdown; not an image: a link.
-        let input = json!({"path": "/shared/report.pdf", "filename": " a&b [1].pdf "});
+        let input = json!({"path": "/shared/report.pdf", "filename": " a&lt;b [1].pdf "});
         let output = shared.share_file(&api, input).await;
         assert!(!output.is_error, "{output:?}");
         assert!(
-            text(&output).ends_with(&format!("\n\n[a&b \\[1\\].pdf](/api/files/{id})")),
+            text(&output).ends_with(&format!("\n\n[a\\&lt;b \\[1\\].pdf](/api/files/{id})")),
             "{}",
             text(&output)
         );
         let got = seen.lock().unwrap().pop().unwrap();
-        assert_eq!(got["query"], "filename=a%26b+%5B1%5D.pdf");
+        assert_eq!(got["query"], "filename=a%26lt%3Bb+%5B1%5D.pdf");
         assert_eq!(got["content_type"], "application/pdf");
 
         // The system's refusal is the tool's error.
@@ -1039,6 +1064,14 @@ mod tests {
         symlink(dir.path().join("secret.png"), shared.root.join("out.png")).unwrap();
         let big = fs::File::create(shared.root.join("big.bin")).unwrap();
         big.set_len(MAX_SHARE_BYTES + 1).unwrap();
+        // Reading a FIFO would wait for a writer, a device might never end.
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(shared.root.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        let _socket = std::os::unix::net::UnixListener::bind(shared.root.join("socket")).unwrap();
+        let long = format!("{}.png", "a".repeat(MAX_SHARE_FILENAME_CHARS));
         for (input, error) in [
             (json!({"path": "/shared/missing.png"}), "doesn't exist"),
             (json!({"path": "/shared/shots"}), "is a directory"),
@@ -1047,6 +1080,9 @@ mod tests {
             (json!({"path": "/etc/passwd"}), "isn't in /shared"),
             (json!({"path": "/shared/big.bin"}), "too big to share (25.0 MB)"),
             (json!({"path": "/shared/report.pdf", "name": "x"}), "unknown field `name`"),
+            (json!({"path": "/shared/fifo"}), "isn't a regular file"),
+            (json!({"path": "/shared/socket"}), "isn't a regular file"),
+            (json!({"path": "/shared/report.pdf", "filename": long}), "filename is too long"),
         ] {
             let output = shared.share_file(&api, input.clone()).await;
             assert!(output.is_error, "{input}");
