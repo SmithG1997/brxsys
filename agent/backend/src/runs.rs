@@ -62,6 +62,14 @@ the user asks, and tell the user what you did. Answer in Markdown.
 Your own tools work on files in the shared folder, /shared: every package on the system can reach \
 it, and its files outlive them. The VMs don't see it. Packages on the system give you more tools.
 
+To show the user an image (a screenshot, a design export, a chart), upload it to the system's file \
+store and put `![description](/api/files/<id>)` in your reply: the chat shows it there. This is \
+for showing images to the user; you can't see them yourself. Upload a file in /shared with \
+shared_share_file, which answers with the id and the Markdown. Upload a file in a VM with `curl \
+--data-binary @shot.png -H 'Content-Type: image/png' -H \"Authorization: Bearer $BRX_API_KEY\" \
+\"$BRX_URL/api/files?filename=shot.png\"`, which answers with its id, as with the other brx APIs \
+never printing the key.
+
 The calls in one reply run one after another, in the order you write them, so a later call can \
 use what an earlier one did.
 

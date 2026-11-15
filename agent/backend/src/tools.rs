@@ -275,6 +275,9 @@ impl Tools {
             fields.remove(APPROVAL_FIELD);
         }
         let package = match &entry.source {
+            Source::Own(Own::Shared) if entry.definition.name == shared::SHARE_FILE => {
+                return self.shared.share_file(&self.api, input).await;
+            }
             Source::Own(Own::Shared) => {
                 return self.shared.call(&entry.definition.name, input).await;
             }
