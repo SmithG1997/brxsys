@@ -1012,6 +1012,163 @@ body,
   color: var(--bx-peach);
 }
 
+/* Tool calls in a row, in one row like a call's: one call at a time while the run goes on, sliding
+   up as the next one starts; opened, the list of all of them. */
+.chat-chain {
+  display: flex;
+  flex-direction: column;
+  align-self: flex-start;
+  width: min(85%, 640px);
+  min-width: 0;
+  border: 1px solid var(--bx-line);
+  border-radius: 10px;
+  background: var(--bx-surface);
+  font-size: var(--bx-text-small);
+}
+
+.chat-chain-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: var(--bx-text-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The row's height is fixed, a line's like a call's row: a call sliding in or out never moves the
+   conversation, nor does a call's row turning into a chain. */
+.chat-chain-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 1lh;
+  overflow: hidden;
+}
+
+/* A tool name shares the line with what it was called with: that gives way first. A really long
+   name is cut at 60% of the line (or a usual name's length), and shrinks further only when the
+   line is too narrow for it alone. */
+.chat-chain .chat-tool-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: max(60%, 20ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-chain .chat-tool-summary {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.chat-chain-line {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-chain-line--failed .chat-tool-icon {
+  color: var(--bx-rose);
+}
+
+.chat-chain-line--in {
+  animation: chat-chain-in 220ms ease-out both;
+}
+
+.chat-chain-line--out {
+  animation: chat-chain-out 220ms ease-out both;
+}
+
+@keyframes chat-chain-in {
+  from {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+}
+
+@keyframes chat-chain-out {
+  to {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+}
+
+.chat-chain-count {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--bx-text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chat-chain-failed {
+  color: var(--bx-rose);
+  white-space: nowrap;
+}
+
+.chat-chain-sep {
+  color: var(--bx-text-3);
+}
+
+.chat-chain-chevron {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--bx-text-3);
+  transition: transform 150ms ease-out;
+}
+
+.chat-chain--open .chat-chain-chevron {
+  transform: rotate(180deg);
+}
+
+.chat-chain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 6px 6px;
+}
+
+.chat-chain-list .chat-tool,
+.chat-chain-list .chat-thinking {
+  align-self: stretch;
+  max-width: 100%;
+}
+
+.chat-chain-list .chat-thinking {
+  padding: 0 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-chain-line--in,
+  .chat-chain-chevron {
+    animation: none;
+    transition: none;
+  }
+
+  .chat-chain-line--out {
+    display: none;
+  }
+}
+
+.chat-chain-busy {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
 /* A change of the session's settings that the model was told about, between the messages. */
 .chat-note {
   align-self: center;
@@ -1621,6 +1778,7 @@ body,
   .chat-bubble,
   .chat-thinking,
   .chat-tool,
+  .chat-chain,
   .chat-subagent,
   .chat-subagent-wait,
   .chat-approval,
@@ -1694,6 +1852,23 @@ body,
   .chat-composer .chat-settings-button {
     width: 40px;
     height: 40px;
+  }
+
+  /* A chain's row opens and closes it: as tall to tap as the other buttons. Closed, it reaches
+     past its edges into the gaps around it instead of growing, so that it stays as tall as the
+     call's row it replaces. */
+  .chat-chain-toggle {
+    position: relative;
+  }
+
+  .chat-chain:not(.chat-chain--open) .chat-chain-toggle::after {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
+  }
+
+  .chat-chain--open .chat-chain-toggle {
+    min-height: 40px;
   }
 }
 

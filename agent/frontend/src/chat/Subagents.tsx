@@ -4,7 +4,7 @@ import { useContext, useEffect, useState } from 'react'
 import { ApiError, api, subagentStatus, type Message, type SubagentStatus, type ToolResultBlock } from '../api'
 import { Markdown } from './Markdown'
 import { SubagentsContext, isOver, liveState, parseStart, statusLabel, statusTone, type Context } from './subagentState'
-import type { CallState } from './ToolCall'
+import type { CallState } from './calls'
 
 /** What a subagent's own messages say: how many calls it made, its latest, and its answer. */
 type Transcript = { toolCalls: number; activity: string | null; answer: string; lastAt: string | null }

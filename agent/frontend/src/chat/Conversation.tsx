@@ -18,7 +18,9 @@ import {
   type ContextSize,
   type Message,
   type ToolResultBlock,
+  type ToolUseBlock,
 } from '../api'
+import { buildPieces, type Piece, type Source } from './chains'
 import { matchCommands } from './commands'
 import { ContextMeter } from './ContextMeter'
 import { Markdown } from './Markdown'
@@ -33,7 +35,9 @@ import {
   waitReports,
   type SubagentsInfo,
 } from './subagentState'
-import { ToolCall, type CallState } from './ToolCall'
+import { callState } from './calls'
+import { ToolCall } from './ToolCall'
+import { ToolChain } from './ToolChain'
 import { useTouchOnly } from './touch'
 
 export type ConversationProps = {
@@ -187,6 +191,8 @@ export function Conversation({
   const pressing = useRef(false)
   /** A fold in the list was opened or closed by the user: its growth isn't followed. */
   const toggled = useRef(false)
+  /** ...and it was a chain's toggle: see the observer. */
+  const toggledChain = useRef(false)
   /** Shows the button that jumps to the end. */
   const [behind, setBehind] = useState(false)
 
@@ -214,7 +220,10 @@ export function Conversation({
 
   const follow = useCallback(() => {
     const element = scroller.current
-    if (!element || touching.current) return
+    // A fold the user opened or closed just now: the observer sees what it did to the size, and
+    // keeps them where they are. Following before it does (the reply grew in the same frame)
+    // would snap to the end.
+    if (!element || touching.current || toggled.current) return
     // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
     // the list may have grown in between, so this is the last moment to leave them there.
     if (byUser(element) && scrolledUp(element, lastTop.current)) leave()
@@ -428,13 +437,23 @@ export function Conversation({
     const observer = new ResizeObserver(() => {
       if (toggled.current) {
         // The user opened a fold: stay where they are, and offer the way back if it pushed the
-        // end away.
+        // end away. A chain's toggle by any amount: near the end still following, its next call
+        // would snap to the end after all.
+        const limit = toggledChain.current ? 1 : STICK_DISTANCE
         toggled.current = false
+        toggledChain.current = false
         const distance = element.scrollHeight - element.scrollTop - element.clientHeight
-        if (distance > STICK_DISTANCE) {
+        if (distance > limit) {
           stuck.current = false
           setBehind(true)
+        } else if (distance <= 1 && !stuck.current) {
+          // It left them at the very end (a fold closed again after a peek): follow again. The
+          // scroll didn't move, so no scroll event comes to see that.
+          stuck.current = true
+          setBehind(false)
         }
+        lastTop.current = element.scrollTop
+        lastMax.current = element.scrollHeight - element.clientHeight
         return
       }
       follow()
@@ -488,6 +507,41 @@ export function Conversation({
     message.content.some((block) => block.type === 'tool_use' && !results.has(block.id)),
   )
 
+  // The messages and the reply, with tool calls in a row grouped into chains across them.
+  const showReply = reply !== null && !compacting && (reply.length > 0 || !waiting)
+  const pieces = useMemo(() => {
+    const sources: Source[] = (messages ?? [])
+      .filter((message) => !isToolResults(message))
+      .map((message) => ({ key: `m${message.id}`, role: message.role, blocks: message.content, running }))
+    if (showReply && reply) sources.push({ key: 'reply', role: 'assistant', blocks: reply, running: true, writing: true })
+    const card = (block: ToolUseBlock, running: boolean) =>
+      subagentsContext !== null && cardKind(block, callState(block, results, running, current, approval), results) !== null
+    return buildPieces(sources, card, pending !== null || (running && compacting))
+  }, [messages, reply, showReply, running, compacting, pending, results, current, approval, subagentsContext])
+  const renderPiece = (piece: Piece) =>
+    piece.kind === 'chain' ? (
+      <ToolChain
+        key={piece.key}
+        entries={piece.entries}
+        live={piece.live}
+        results={results}
+        current={current}
+        approval={approval}
+        onAnswer={onAnswer}
+      />
+    ) : piece.kind === 'writing' ? (
+      <Bubble key={piece.key} role={piece.role} text="" writing />
+    ) : (
+      <BlockView
+        key={piece.key}
+        piece={piece}
+        results={results}
+        current={current}
+        approval={approval}
+        onAnswer={onAnswer}
+      />
+    )
+
   return (
     <SubagentsContext.Provider value={subagentsContext}>
     <section className={cx('chat-main', readOnly && 'chat-main--read-only')}>
@@ -497,10 +551,16 @@ export function Conversation({
         onScroll={onScroll}
         // A fold opened or closed by the user: its growth isn't followed (see the observer).
         onClickCapture={(event) => {
-          if (!(event.target instanceof Element) || !event.target.closest('summary')) return
+          if (!(event.target instanceof Element) || !event.target.closest('summary, .chat-chain-toggle')) return
           toggled.current = true
+          toggledChain.current = !!event.target.closest('.chat-chain-toggle')
           // In case it didn't change the size after all.
-          requestAnimationFrame(() => requestAnimationFrame(() => (toggled.current = false)))
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+              toggled.current = false
+              toggledChain.current = false
+            }),
+          )
         }}
       >
         <div className="chat-messages-content" ref={content}>
@@ -511,45 +571,24 @@ export function Conversation({
             </div>
           )}
           {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
-          {messages?.map(
-            (message) =>
-              !isToolResults(message) && (
-                <Blocks
-                  key={message.id}
-                  role={message.role}
-                  blocks={message.content}
-                  results={results}
-                  running={running}
-                  current={current}
-                  approval={approval}
-                  onAnswer={onAnswer}
-                />
-              ),
-          )}
-          {pending !== null && <Bubble role="user" text={pending} pending />}
-          {running && compacting && (
-            <p className="chat-note chat-compacting" role="status">
-              <span className="bx-spinner" aria-hidden />
-              Compacting the conversation…
-            </p>
-          )}
-          {compactError && !compacting && (
-            <Banner className="chat-run-error" title="Couldn't compact the conversation automatically">
-              {compactError}. It went on without it, and tries again before the next request.
-            </Banner>
-          )}
-          {reply && !compacting && (reply.length > 0 || !waiting) && (
-            <Blocks
-              role="assistant"
-              blocks={reply}
-              results={results}
-              running
-              current={current}
-              approval={approval}
-              onAnswer={onAnswer}
-              writing
-            />
-          )}
+          {/* One list, so that a chain (or a call) keeps its component when the reply that has it
+              is stored, and with it its state: open or closed, what slides. */}
+          {[
+            ...pieces.filter((piece) => !piece.reply).map(renderPiece),
+            pending !== null && <Bubble key="pending" role="user" text={pending} pending />,
+            running && compacting && (
+              <p key="compacting" className="chat-note chat-compacting" role="status">
+                <span className="bx-spinner" aria-hidden />
+                Compacting the conversation…
+              </p>
+            ),
+            compactError && !compacting && (
+              <Banner key="compact-error" className="chat-run-error" title="Couldn't compact the conversation automatically">
+                {compactError}. It went on without it, and tries again before the next request.
+              </Banner>
+            ),
+            ...pieces.filter((piece) => piece.reply).map(renderPiece),
+          ]}
           {runError && (
             <Banner
               className="chat-run-error"
@@ -604,108 +643,69 @@ export function Conversation({
   )
 }
 
-/** A message's blocks in order: reasoning folded away, text as bubbles, tool calls as rows. */
-function Blocks({
-  role,
-  blocks,
+/** Which card a call shows as among the subagents' (a start, or a wait for them), if it does:
+ * unless it needs an answer, failed, or won't run; those show as the calls they are. */
+function cardKind(
+  block: ToolUseBlock,
+  state: ReturnType<typeof callState>,
+  results: Map<string, ToolResultBlock>,
+): 'start' | 'wait' | null {
+  const plain = state === 'waiting' || state === 'not-run' || !!results.get(block.id)?.is_error
+  if (plain) return null
+  if (block.name === START_TOOL) return 'start'
+  if (block.name === WAIT_TOOL && waitIds(block.input)) return 'wait'
+  return null
+}
+
+/** A block of a message (or of the reply) outside a chain: reasoning folded away, text as a
+ * bubble, a tool call as a row, or a subagent's card. */
+function BlockView({
+  piece,
   results,
-  running,
   current,
   approval,
   onAnswer,
-  writing = false,
 }: {
-  role: Message['role']
-  blocks: ContentBlock[]
+  piece: Extract<Piece, { kind: 'block' }>
   results: Map<string, ToolResultBlock>
-  /** The run goes on: calls without a result run now or wait their turn. */
-  running: boolean
   current: string | null
   approval: Approval | null
   onAnswer: (call: string, approve: boolean) => void
-  /** Still coming: the last text ends in a caret, or there are dots before the first block. */
-  writing?: boolean
 }) {
   const subagents = useContext(SubagentsContext)
-  const shown = blocks.filter((block) => block.type !== 'tool_result')
-  if (writing && shown.length === 0) return <Bubble role={role} text="" writing />
+  const { role, block } = piece
+  if (block.type === 'text' && block.compaction) {
+    return <Compaction text={block.text} auto={block.auto} kept={piece.kept} />
+  }
+  if (block.type === 'text' && block.watchdog !== undefined) {
+    return <Watchdog from={block.watchdog} text={block.text} />
+  }
+  if (block.type === 'text' && block.approvals) {
+    return (
+      <p className="chat-note">
+        {/* A level that's gone shows by its name. */}
+        Approvals: {APPROVALS_LABELS[block.approvals] ?? block.approvals}
+      </p>
+    )
+  }
+  if (block.type === 'text') return <Bubble role={role} text={block.text} writing={piece.writing} />
+  if (block.type === 'thinking') return <Bubble role={role} text="" thinking={block.thinking} />
+  if (block.type !== 'tool_use') return null
+  const result = results.get(block.id) ?? null
+  const state = callState(block, results, piece.running, current, approval)
+  const card = subagents ? cardKind(block, state, results) : null
+  if (card === 'start') return <SubagentCard call={block.id} input={block.input} result={result} />
+  if (card === 'wait') return <SubagentWait ids={waitIds(block.input)!} state={state} />
   return (
-    <>
-      {shown.map((block, index) => {
-        const last = writing && index === shown.length - 1
-        // Already shown where it was said.
-        if (block.type === 'text' && block.kept) return null
-        if (block.type === 'text' && block.compaction) {
-          return (
-            <Compaction
-              key={index}
-              text={block.text}
-              auto={block.auto}
-              kept={shown.filter(isKeptAnswered).length}
-            />
-          )
-        }
-        if (block.type === 'text' && block.watchdog !== undefined) {
-          return <Watchdog key={index} from={block.watchdog} text={block.text} />
-        }
-        if (block.type === 'text' && block.approvals) {
-          return (
-            <p key={index} className="chat-note">
-              {/* A level that's gone shows by its name. */}
-              Approvals: {APPROVALS_LABELS[block.approvals] ?? block.approvals}
-            </p>
-          )
-        }
-        if (block.type === 'text') {
-          return <Bubble key={index} role={role} text={block.text} writing={last} />
-        }
-        if (block.type === 'thinking') {
-          return <Bubble key={index} role={role} text="" thinking={block.thinking} />
-        }
-        if (block.type === 'tool_use') {
-          const result = results.get(block.id) ?? null
-          const state: CallState =
-            approval?.id === block.id
-              ? 'waiting'
-              : result
-                ? 'finished'
-                : !running
-                  ? 'not-run'
-                  : current === block.id
-                    ? 'running'
-                    : 'queued'
-          // A subagent's start and the waits for them, unless they need an answer, failed, or
-          // won't run: those show as the calls they are.
-          const plain = state === 'waiting' || state === 'not-run' || !!result?.is_error
-          if (subagents && !plain && block.name === START_TOOL) {
-            return <SubagentCard key={block.id} call={block.id} input={block.input} result={result} />
-          }
-          const ids = block.name === WAIT_TOOL ? waitIds(block.input) : null
-          if (subagents && !plain && ids) {
-            return <SubagentWait key={block.id} ids={ids} state={state} />
-          }
-          return (
-            <ToolCall
-              key={block.id}
-              name={block.name}
-              input={block.input}
-              result={result}
-              state={state}
-              approval={approval?.id === block.id ? approval.reason : ''}
-              onAnswer={(approve) => onAnswer(block.id, approve)}
-            />
-          )
-        }
-        return null
-      })}
-    </>
+    <ToolCall
+      name={block.name}
+      input={block.input}
+      result={result}
+      state={state}
+      approval={approval?.id === block.id ? approval.reason : ''}
+      onAnswer={(approve) => onAnswer(block.id, approve)}
+    />
   )
-}
-
-/** Whether it's the text of a message a compaction by itself kept for the run that answers it:
- * shown above the divider, where it was said, though the model still has it word for word. */
-function isKeptAnswered(block: ContentBlock): boolean {
-  return block.type === 'text' && (block.kept === 'request' || block.kept === 'new')
 }
 
 /** Where the session was compacted: the model sees the conversation from here on, starting with
