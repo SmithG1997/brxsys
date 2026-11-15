@@ -284,6 +284,7 @@ fn reason(error: ApiError) -> String {
     match error {
         ApiError::NotFound(message)
         | ApiError::BadRequest(message)
+        | ApiError::Forbidden(message)
         | ApiError::Conflict(message) => message,
         ApiError::Unauthorized => "a signed-in user or a package is required".into(),
         ApiError::Internal(err) => {

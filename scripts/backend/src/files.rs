@@ -151,7 +151,13 @@ pub async fn read_file(dir: &Path, path: &str) -> Result<FileView, ApiError> {
         }
     }
 
-    let file = tokio::fs::File::open(&full).await?;
+    let file = tokio::fs::File::open(&full).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            ApiError::Forbidden(format!("the file {path:?} can't be read: permission denied"))
+        } else {
+            ApiError::from(err)
+        }
+    })?;
     let size = file.metadata().await?.len();
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES).read_to_end(&mut bytes).await?;
@@ -252,6 +258,21 @@ mod tests {
         assert!(file.truncated && !file.binary);
         assert_eq!(file.size, MAX_FILE_BYTES + 1);
         assert_eq!(file.content.unwrap().len(), MAX_FILE_BYTES as usize - 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_forbidden() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked");
+        std::fs::write(&path, "s").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway: nothing to check then.
+        if std::fs::File::open(&path).is_ok() {
+            return;
+        }
+        let err = read_file(dir.path(), "locked").await.unwrap_err();
+        assert!(matches!(err, ApiError::Forbidden(_)), "{err:?}");
     }
 
     #[tokio::test]

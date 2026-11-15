@@ -41,6 +41,8 @@ export function RunPage({ id }: { id: number }) {
   const run = useResource(`run/${id}`, () => api<Run>(`runs/${id}`), (run) => (isLive(run.status) ? 1000 : null))
   const [stopping, setStopping] = useState(false)
   const [stopError, setStopError] = useState<string | null>(null)
+  /** Stop came too late: the run had ended meanwhile (e.g. stopped in another tab). */
+  const [stopLate, setStopLate] = useState(false)
   const live = run.data ? isLive(run.data.status) : false
   const now = useNow(live)
   const crumbs = (
@@ -56,11 +58,13 @@ export function RunPage({ id }: { id: number }) {
   const stop = async () => {
     setStopping(true)
     setStopError(null)
+    setStopLate(false)
     try {
       await api<Run>(`runs/${id}/stop`, { method: 'POST' })
     } catch (error) {
       // 409: it ended meanwhile; the reload shows how.
-      if (!(error instanceof ApiError && error.status === 409)) setStopError(errorMessage(error))
+      if (error instanceof ApiError && error.status === 409) setStopLate(true)
+      else setStopError(errorMessage(error))
     } finally {
       setStopping(false)
       run.reload()
@@ -108,6 +112,7 @@ export function RunPage({ id }: { id: number }) {
       <Stack gap={5}>
         {run.error && <Banner tone="peach" title={`Couldn't refresh: ${run.error}`} />}
         {stopError && <Banner title={`Couldn't stop it: ${stopError}`} />}
+        {stopLate && <Banner tone="peach" title="The run had already ended, so there was nothing to stop." />}
         {data.error && <Banner title={data.error} tone={data.status === 'stopped' ? 'peach' : 'rose'} />}
         <Card>
           <CardHeader

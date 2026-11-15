@@ -17,7 +17,7 @@ import {
   useToast,
 } from '@brxsys/ui-kit'
 import { CalendarClock, Pencil, Plus, Trash2 } from '@brxsys/ui-kit/icons'
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, errorMessage, formatTime, formatTimeUntil, type Schedule, type Script } from './api'
 import { runHref, useResource } from './hooks'
 import { defaultParams, parseParams } from './params'
@@ -34,7 +34,7 @@ const localTimeZone = () => {
 /** When a schedule runs next, for people. */
 function nextRun(schedule: Schedule) {
   if (!schedule.enabled) return 'Disabled'
-  if (!schedule.next_run_at) return 'No next run'
+  if (!schedule.next_run_at) return 'Never runs: the cron matches no date'
   return `Next ${formatTimeUntil(schedule.next_run_at)} (${formatTime(schedule.next_run_at)})`
 }
 
@@ -158,6 +158,18 @@ export function Schedules({ script }: { script: Script }) {
   const schedules = useResource(`schedules/${script.name}`, () => api<Schedule[]>('schedules'), () => 30_000)
   const mine = schedules.data?.filter((schedule) => schedule.script === script.name) ?? null
   const [editing, setEditing] = useState<Schedule | 'new' | null>(null)
+  // The dialog is unmounted while it's open, so the browser doesn't give the focus back to the
+  // button that opened it: do that once it's gone.
+  const opener = useRef<HTMLElement | null>(null)
+  const edit = (target: Schedule | 'new') => {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setEditing(target)
+  }
+  useEffect(() => {
+    if (editing !== null || !opener.current) return
+    if (opener.current.isConnected) opener.current.focus()
+    opener.current = null
+  }, [editing])
   const [deleting, setDeleting] = useState<Schedule | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -197,7 +209,7 @@ export function Schedules({ script }: { script: Script }) {
         title="Schedules"
         description="Runs on a cron schedule. A time is skipped while the last run still goes on."
         actions={
-          <Button size="sm" icon={<Plus />} onClick={() => setEditing('new')} disabled={!!script.error}>
+          <Button size="sm" icon={<Plus />} onClick={() => edit('new')} disabled={!!script.error}>
             Add
           </Button>
         }
@@ -244,7 +256,7 @@ export function Schedules({ script }: { script: Script }) {
                     disabled={busy === schedule.id}
                     onChange={(event) => void toggle(schedule, event.currentTarget.checked)}
                   />
-                  <IconButton size="sm" variant="ghost" label="Edit the schedule" icon={<Pencil />} onClick={() => setEditing(schedule)} />
+                  <IconButton size="sm" variant="ghost" label="Edit the schedule" icon={<Pencil />} onClick={() => edit(schedule)} />
                   <IconButton
                     size="sm"
                     variant="ghost"
@@ -267,9 +279,11 @@ export function Schedules({ script }: { script: Script }) {
             setEditing(null)
             schedules.reload()
             toast({
-              message: saved.next_run_at
-                ? `Saved. It runs next ${formatTimeUntil(saved.next_run_at)}, ${formatTime(saved.next_run_at)}.`
-                : 'Saved. It is disabled, so it doesn’t run.',
+              message: !saved.enabled
+                ? 'Saved. It is disabled, so it doesn’t run.'
+                : saved.next_run_at
+                  ? `Saved. It runs next ${formatTimeUntil(saved.next_run_at)}, ${formatTime(saved.next_run_at)}.`
+                  : 'Saved, but the cron never matches a date, so it doesn’t run.',
             })
           }}
         />

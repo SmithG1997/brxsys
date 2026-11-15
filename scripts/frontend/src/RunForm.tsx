@@ -14,7 +14,8 @@ function ParamField({
   field: FormField
   value: string | boolean
   error?: string
-  onChange: (value: string | boolean) => void
+  /** `badInput`: a number field holds text the browser can't read as a number (e.g. `1e999`), so its value is empty. */
+  onChange: (value: string | boolean, badInput?: boolean) => void
 }) {
   const label = (
     <>
@@ -72,7 +73,7 @@ function ParamField({
           inputMode={field.kind === 'integer' ? 'numeric' : field.kind === 'number' ? 'decimal' : undefined}
           value={text}
           invalid={!!error}
-          onChange={(event) => onChange(event.currentTarget.value)}
+          onChange={(event) => onChange(event.currentTarget.value, event.currentTarget.validity.badInput)}
         />
       )
   }
@@ -89,6 +90,7 @@ export function RunForm({ script }: { script: Script }) {
   const [values, setValues] = useState(() => (fields ? initialValues(fields) : {}))
   const [json, setJson] = useState('{}')
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+  const [badInput, setBadInput] = useState<Record<string, boolean>>({})
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -99,8 +101,10 @@ export function RunForm({ script }: { script: Script }) {
     let params: unknown
     if (fields) {
       const result = collect(fields, values)
-      if ('errors' in result) {
-        setFieldErrors(result.errors)
+      const errors = 'errors' in result ? { ...result.errors } : {}
+      for (const field of fields) if (badInput[field.key]) errors[field.key] = 'Must be a number in range.'
+      if ('errors' in result || Object.keys(errors).length > 0) {
+        setFieldErrors(errors)
         return
       }
       params = result.params
@@ -133,7 +137,10 @@ export function RunForm({ script }: { script: Script }) {
               field={field}
               value={values[field.key]}
               error={fieldErrors[field.key]}
-              onChange={(value) => setValues((current) => ({ ...current, [field.key]: value }))}
+              onChange={(value, bad) => {
+                setValues((current) => ({ ...current, [field.key]: value }))
+                setBadInput((current) => ({ ...current, [field.key]: bad === true }))
+              }}
             />
           ))
         ) : (

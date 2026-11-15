@@ -7,6 +7,16 @@ export type Kind = 'string' | 'number' | 'integer' | 'boolean' | 'enum' | 'json'
 /** A field of the form: one property of the params object. */
 export type FormField = { key: string; schema: Schema; kind: Kind; required: boolean }
 
+/** Whether JSON.parse gave a number JSON can't carry (e.g. `1e999` is Infinity, sent as `null`). */
+function hasNonFinite(value: unknown): boolean {
+  if (typeof value === 'number') return !Number.isFinite(value)
+  if (Array.isArray(value)) return value.some(hasNonFinite)
+  if (value && typeof value === 'object') return Object.values(value).some(hasNonFinite)
+  return false
+}
+
+const TOO_BIG = 'A number is too big for JSON.'
+
 /** The schema's type, leaving out `null` (as in `["string", "null"]`). */
 export function typeOf(schema: Schema): string | undefined {
   if (Array.isArray(schema.type)) return schema.type.find((type) => type !== 'null')
@@ -70,13 +80,16 @@ export function collect(
       case 'integer': {
         const number = Number(text.trim())
         if (Number.isNaN(number)) errors[field.key] = 'Must be a number.'
+        else if (!Number.isFinite(number)) errors[field.key] = 'The number is too big.'
         else params[field.key] = number
         break
       }
       case 'enum':
       case 'json':
         try {
-          params[field.key] = JSON.parse(text)
+          const value: unknown = JSON.parse(text)
+          if (hasNonFinite(value)) errors[field.key] = TOO_BIG
+          else params[field.key] = value
         } catch {
           errors[field.key] = 'Must be valid JSON.'
         }
@@ -87,13 +100,20 @@ export function collect(
 }
 
 /** Parses the params textarea: a JSON object, or empty for `{}`. */
-export function parseParams(text: string): { params: unknown } | { error: string } {
+export function parseParams(text: string): { params: Record<string, unknown> } | { error: string } {
   if (text.trim() === '') return { params: {} }
+  let params: unknown
   try {
-    return { params: JSON.parse(text) }
+    params = JSON.parse(text)
   } catch (error) {
     return { error: `Params must be JSON: ${errorMessage(error)}` }
   }
+  // The API takes `null` or a non-object as no params; say so rather than run without them.
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return { error: 'Params must be a JSON object, e.g. {"name": "world"}.' }
+  }
+  if (hasNonFinite(params)) return { error: `Params: ${TOO_BIG}` }
+  return { params: params as Record<string, unknown> }
 }
 
 /** The fields' starting params, for a JSON textarea elsewhere (e.g. a new schedule). */

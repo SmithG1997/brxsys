@@ -69,7 +69,15 @@ textarea.mono {
   color: var(--bx-text-3);
 }
 
+/* The list's description is one line with an ellipsis; an error wraps instead, up to a few lines
+   (the script's page shows all of it). */
 .script-error {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+  white-space: normal;
   overflow-wrap: anywhere;
 }
 
