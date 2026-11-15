@@ -2,6 +2,7 @@ mod api;
 mod db;
 mod engine;
 mod error;
+mod files;
 mod runner;
 mod runs;
 mod schedules;

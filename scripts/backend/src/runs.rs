@@ -1,11 +1,12 @@
 //! Scripts and their runs over HTTP:
-//! - `GET /scripts`: every script, the broken ones with their `error`;
+//! - `GET /scripts`: every script, the broken ones with their `error`, each with its `last_run`
+//!   and `next_run_at` (the earliest of its enabled schedules);
 //! - `POST /scripts/{name}/runs` `{"params": {...}, "wait_s": 0..60}`: starts a run, and with
 //!   `wait_s` answers when it has ended or the time is up;
 //! - `GET /runs?script=&limit=` (newest first, without output), `GET /runs/{id}` (with it),
 //!   `POST /runs/{id}/stop`.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
     Json, Router,
@@ -21,6 +22,7 @@ use crate::{
     AppState,
     error::ApiError,
     runner::{Source, Start},
+    schedules::{self, LastRun},
     scripts::{self, Command, Image},
     user::User,
 };
@@ -71,6 +73,19 @@ pub struct ScriptView {
     /// What's wrong with its folder or `script.yml`; it can't run until that's fixed.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_run: Option<LastRun>,
+    /// When one of its schedules runs it next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_run_at: Option<String>,
+}
+
+/// A script's newest run.
+#[derive(sqlx::FromRow)]
+struct Latest {
+    script: String,
+    #[sqlx(flatten)]
+    run: LastRun,
 }
 
 async fn list_scripts(
@@ -80,38 +95,57 @@ async fn list_scripts(
     Ok(Json(scripts(&state).await?))
 }
 
-/// Every script, the broken ones with their `error`.
+/// Every script, the broken ones with their `error`, with its last run and next scheduled time.
 pub async fn scripts(state: &AppState) -> Result<Vec<ScriptView>, ApiError> {
     let listed = scripts::list(state.runner.scripts_dir()).await?;
+    let latest: Vec<Latest> = sqlx::query_as(
+        "SELECT script, id, status, error, created_at, started_at, ended_at FROM runs
+         WHERE id IN (SELECT MAX(id) FROM runs GROUP BY script)",
+    )
+    .fetch_all(state.runner.db())
+    .await?;
+    let mut last_runs: HashMap<String, LastRun> = latest
+        .into_iter()
+        .map(|latest| (latest.script, latest.run))
+        .collect();
+    let mut next_runs = schedules::next_runs(state).await?;
     let views = listed
         .into_iter()
-        .map(|listed| match listed.script {
-            Ok(script) => {
-                let (image, build) = match script.image {
-                    Image::Pull(image) => (Some(image), None),
-                    Image::Build(dockerfile) => (None, Some(dockerfile)),
-                };
-                ScriptView {
-                    name: listed.name,
-                    description: script.description,
-                    image,
-                    build,
-                    command: Some(script.command),
-                    parameters: script.parameters,
-                    timeout_s: Some(script.timeout_s),
-                    error: None,
+        .map(|listed| {
+            let last_run = last_runs.remove(&listed.name);
+            let next_run_at = next_runs.remove(&listed.name);
+            match listed.script {
+                Ok(script) => {
+                    let (image, build) = match script.image {
+                        Image::Pull(image) => (Some(image), None),
+                        Image::Build(dockerfile) => (None, Some(dockerfile)),
+                    };
+                    ScriptView {
+                        name: listed.name,
+                        description: script.description,
+                        image,
+                        build,
+                        command: Some(script.command),
+                        parameters: script.parameters,
+                        timeout_s: Some(script.timeout_s),
+                        error: None,
+                        last_run,
+                        next_run_at,
+                    }
                 }
+                Err(error) => ScriptView {
+                    name: listed.name,
+                    description: None,
+                    image: None,
+                    build: None,
+                    command: None,
+                    parameters: None,
+                    timeout_s: None,
+                    error: Some(error),
+                    last_run,
+                    next_run_at,
+                },
             }
-            Err(error) => ScriptView {
-                name: listed.name,
-                description: None,
-                image: None,
-                build: None,
-                command: None,
-                parameters: None,
-                timeout_s: None,
-                error: Some(error),
-            },
         })
         .collect();
     Ok(views)

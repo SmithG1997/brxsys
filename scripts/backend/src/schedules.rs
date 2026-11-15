@@ -278,9 +278,9 @@ pub fn router() -> Router<AppState> {
         .route("/schedules/{id}", get(show).patch(update).delete(delete))
 }
 
-/// A schedule's last run, in short.
+/// A schedule's (or a script's) last run, in short.
 #[derive(Serialize, sqlx::FromRow)]
-struct LastRun {
+pub struct LastRun {
     id: i64,
     /// queued, running, succeeded, failed, timed_out or stopped.
     status: String,
@@ -366,6 +366,26 @@ pub async fn views(state: &AppState, script: Option<&str>) -> Result<Vec<Schedul
         views.push(view(db, row, now).await?);
     }
     Ok(views)
+}
+
+/// Each script's next scheduled time, of its enabled schedules.
+pub async fn next_runs(state: &AppState) -> Result<HashMap<String, String>, ApiError> {
+    let rows: Vec<Row> = sqlx::query_as(select!("WHERE enabled"))
+        .fetch_all(state.runner.db())
+        .await?;
+    let now = Utc::now();
+    let mut next: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for row in rows {
+        if let Some(at) = row.next_after(now) {
+            next.entry(row.script)
+                .and_modify(|earliest| *earliest = (*earliest).min(at))
+                .or_insert(at);
+        }
+    }
+    Ok(next
+        .into_iter()
+        .map(|(script, at)| (script, timestamp(at)))
+        .collect())
 }
 
 async fn show(

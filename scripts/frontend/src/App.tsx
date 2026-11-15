@@ -1,66 +1,54 @@
-import { Banner, Card, Code, EmptyState, List, ListItem, PageHeader, Container } from '@brxsys/ui-kit'
-import { useEffect, useState, useSyncExternalStore } from 'react'
-import { session } from './session'
+import { Container, Nav, PageHeader, ToastProvider } from '@brxsys/ui-kit'
+import { FileCode, History } from '@brxsys/ui-kit/icons'
+import { useEffect } from 'react'
+import { useRoute } from './hooks'
+import { RunPage } from './RunPage'
+import { RunsPage } from './RunsTable'
+import { ScriptPage } from './ScriptPage'
+import { ScriptsPage } from './ScriptsPage'
 
-/** A script as `GET api/scripts` lists it: either runnable, or with what's wrong with it. */
-type Script = {
-  name: string
-  description?: string
-  image?: string
-  build?: string
-  error?: string
+/** The tabs over the two lists. */
+function Tabs({ current }: { current: 'scripts' | 'runs' }) {
+  return (
+    <Nav aria-label="Scripts and runs" className="tabs">
+      <a href="#/" className="bx-nav-item" aria-current={current === 'scripts' ? 'page' : undefined}>
+        <FileCode aria-hidden />
+        Scripts
+      </a>
+      <a href="#/runs" className="bx-nav-item" aria-current={current === 'runs' ? 'page' : undefined}>
+        <History aria-hidden />
+        Runs
+      </a>
+    </Nav>
+  )
 }
 
-/** A stub until the scripts page has its own UI: lists the scripts in /shared/scripts. */
+/** The scripts page: the scripts and every run, a script, a run. */
 export default function App() {
-  const state = useSyncExternalStore(session.subscribe, session.getState)
-  const token = state.status === 'ready' ? state.grant.token : null
-  const [scripts, setScripts] = useState<Script[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const route = useRoute()
+  const key = route.page === 'script' ? `script/${route.name}` : route.page === 'run' ? `run/${route.id}` : route.page
 
+  // A new view starts at its top.
   useEffect(() => {
-    let cancelled = false
-    session
-      .fetch('api/scripts')
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`couldn't list the scripts (${res.status})`)
-        return (await res.json()) as Script[]
-      })
-      .then((data) => !cancelled && setScripts(data))
-      .catch((err: Error) => !cancelled && setError(err.message))
-    return () => {
-      cancelled = true
-    }
-  }, [token])
+    window.scrollTo(0, 0)
+  }, [key])
 
   return (
-    <Container className="page">
-      <PageHeader
-        title="Scripts"
-        description="Folders in /shared/scripts with a script.yml, each run in its own container."
-      />
-      {error && <Banner title={error} />}
-      {scripts && scripts.length === 0 && (
-        <EmptyState
-          title="No scripts yet"
-          description="Add a folder to /shared/scripts with a script.yml to make one."
-        />
-      )}
-      {scripts && scripts.length > 0 && (
-        <Card>
-          <List>
-            {scripts.map((script) => (
-              <ListItem
-                key={script.name}
-                title={<Code className="script-name">{script.name}</Code>}
-                description={script.error ?? script.description}
-                meta={script.error ? 'broken script.yml' : (script.image ?? script.build)}
-                muted={!!script.error}
-              />
-            ))}
-          </List>
-        </Card>
-      )}
-    </Container>
+    <ToastProvider>
+      <Container className="page">
+        {(route.page === 'scripts' || route.page === 'runs') && (
+          <>
+            <PageHeader
+              title="Scripts"
+              description="Folders in /shared/scripts with a script.yml, each run in its own container."
+            />
+            <Tabs current={route.page} />
+            {route.page === 'scripts' ? <ScriptsPage /> : <RunsPage />}
+          </>
+        )}
+        {route.page === 'script' && <ScriptPage key={key} name={route.name} />}
+        {route.page === 'run' && <RunPage key={key} id={route.id} />}
+      </Container>
+    </ToastProvider>
   )
 }

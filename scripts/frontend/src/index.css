@@ -5,9 +5,221 @@
   padding-bottom: 48px;
 }
 
+.muted {
+  color: var(--bx-text-2);
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.pre-wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mono,
+textarea.mono {
+  font-family: var(--bx-font-mono);
+}
+
+.required {
+  color: var(--bx-rose);
+}
+
 /* A script's folder name can be 64 characters without a break: wrap it rather than widen the page. */
 .script-name {
   overflow-wrap: anywhere;
+  font-family: var(--bx-font-mono);
+}
+
+.tabs {
+  margin-bottom: 20px;
+}
+
+/* The scripts list: the whole row opens the script. */
+.link-row {
+  position: relative;
+}
+
+.row-link {
+  color: inherit;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.row-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.row-link:focus-visible {
+  outline: none;
+}
+
+.link-row:has(.row-link:focus-visible) {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: -2px;
+}
+
+.row-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--bx-text-3);
+}
+
+/* The list's description is one line with an ellipsis; an error wraps instead, up to a few lines
+   (the script's page shows all of it). */
+.script-error {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.script-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  text-align: right;
+}
+
+/* The script view: the run form, runs and schedules beside its definition and files. */
+.script-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 22px;
+  align-items: start;
+}
+
+.file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.file-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--bx-radius-control);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--bx-text-3);
+}
+
+.file-button:hover,
+.file-button[aria-pressed='true'] {
+  background: var(--bx-surface-2);
+}
+
+.file-button[aria-pressed='true'] .file-path {
+  font-weight: 600;
+}
+
+.file-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--bx-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.file-content,
+.run-log,
+.example {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.file-content {
+  max-height: 480px;
+  overflow: auto;
+}
+
+.example {
+  max-width: 100%;
+}
+
+/* The log scrolls inside itself, so it can follow new output at its end. */
+.run-log {
+  min-height: 120px;
+  max-height: min(65dvh, 640px);
+  overflow: auto;
+}
+
+.run-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.params {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.schedule-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.schedule-note {
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.schedule-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.schedule-last {
+  color: inherit;
+}
+
+.schedule-params {
+  overflow-wrap: anywhere;
+}
+
+.schedule-row .bx-list-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Tablets and phones: one column. */
+@media (width < 960px) {
+  .script-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* Phones: the ui-kit's phone breakpoint, written out (CSS variables can't be used in @media). See
@@ -16,5 +228,19 @@
   .page {
     padding-top: 20px;
     padding-bottom: 32px;
+  }
+
+  .script-meta {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .link-row,
+  .schedule-row {
+    flex-wrap: wrap;
+  }
+
+  .run-log {
+    max-height: 60dvh;
   }
 }

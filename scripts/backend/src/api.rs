@@ -3,12 +3,13 @@
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
 
-use crate::{AppState, runs, schedules};
+use crate::{AppState, files, runs, schedules};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(runs::router())
+        .merge(files::router())
         .merge(schedules::router())
         .with_state(state)
 }
@@ -637,6 +638,91 @@ parameters:
             runs.reverse();
             runs
         }
+    }
+
+    #[tokio::test]
+    async fn scripts_are_listed_with_their_last_run_and_next_scheduled_time() {
+        let api = Api::new().await;
+        api.script("hello", "image: alpine\ncommand: [print:hi]\n");
+        api.script("idle", "image: alpine\ncommand: [print:hi]\n");
+        api.run("hello", json!({})).await;
+        let second = api.run("hello", json!({})).await;
+        api.schedule(json!({"script": "hello", "cron": "0 3 * * *"}))
+            .await;
+        api.schedule(json!({"script": "hello", "cron": "* * * * *"}))
+            .await;
+        api.schedule(json!({"script": "idle", "cron": "* * * * *", "enabled": false}))
+            .await;
+        // The script.yml broke after it ran: the run is still shown.
+        api.script("hello", "image: alpine\n");
+
+        let (status, scripts) = api.call(Method::GET, "/scripts", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let hello = &scripts[0];
+        assert_eq!(hello["error"], "`command` is required");
+        assert_eq!(hello["last_run"]["id"], second["id"]);
+        assert_eq!(hello["last_run"]["status"], "succeeded");
+        // The earliest of its schedules: the next minute.
+        let next = at(hello["next_run_at"].as_str().unwrap());
+        let now = chrono::Utc::now();
+        assert!(
+            next > now && next - now <= chrono::TimeDelta::minutes(1),
+            "{next}"
+        );
+        let idle = &scripts[1];
+        assert_eq!(idle["name"], "idle");
+        assert_eq!(idle.get("last_run"), None);
+        assert_eq!(idle.get("next_run_at"), None);
+    }
+
+    #[tokio::test]
+    async fn a_scripts_files_can_be_listed_and_read() {
+        let api = Api::new().await;
+        api.script("hello", "image: alpine\ncommand: [print:hi]\n");
+        std::fs::create_dir(api.scripts.join("hello/lib")).unwrap();
+        std::fs::write(api.scripts.join("hello/lib/main.py"), "print('hi')\n").unwrap();
+        std::fs::write(api.scripts.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(api.scripts.join("secret"), api.scripts.join("hello/link"))
+            .unwrap();
+        std::os::unix::fs::symlink(api.scripts.join("hello"), api.scripts.join("alias")).unwrap();
+
+        let (status, listing) = api.call(Method::GET, "/scripts/hello/files", None).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(
+            listing,
+            json!({"files": [
+                {"path": "lib/main.py", "size": 12},
+                {"path": "script.yml", "size": 34},
+            ], "truncated": false})
+        );
+
+        let (status, file) = api
+            .call(Method::GET, "/scripts/hello/files/lib/main.py", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{file}");
+        assert_eq!(
+            file,
+            json!({"path": "lib/main.py", "size": 12, "content": "print('hi')\n",
+                   "truncated": false, "binary": false})
+        );
+
+        for (path, expected) in [
+            ("/scripts/hello/files/link", StatusCode::NOT_FOUND),
+            ("/scripts/hello/files/nope.py", StatusCode::NOT_FOUND),
+            ("/scripts/hello/files/lib", StatusCode::NOT_FOUND),
+            ("/scripts/hello/files/lib/%2E%2E/%2E%2E/secret", StatusCode::BAD_REQUEST),
+            ("/scripts/alias/files", StatusCode::NOT_FOUND),
+            ("/scripts/alias/files/script.yml", StatusCode::NOT_FOUND),
+            ("/scripts/absent/files", StatusCode::NOT_FOUND),
+            ("/scripts/../files", StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = api.call(Method::GET, path, None).await;
+            assert_eq!(status, expected, "{path}: {body}");
+        }
+        let (status, _) = api
+            .send(Method::GET, "/scripts/hello/files", None, false)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
