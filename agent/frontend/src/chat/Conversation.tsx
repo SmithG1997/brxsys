@@ -191,6 +191,8 @@ export function Conversation({
   const pressing = useRef(false)
   /** A fold in the list was opened or closed by the user: its growth isn't followed. */
   const toggled = useRef(false)
+  /** ...and it was a chain's toggle: see the observer. */
+  const toggledChain = useRef(false)
   /** Shows the button that jumps to the end. */
   const [behind, setBehind] = useState(false)
 
@@ -435,11 +437,13 @@ export function Conversation({
     const observer = new ResizeObserver(() => {
       if (toggled.current) {
         // The user opened a fold: stay where they are, and offer the way back if it pushed the
-        // end away, by any amount: near the end still following, the next growth (a chain's next
-        // call) would snap to the end after all.
+        // end away. A chain's toggle by any amount: near the end still following, its next call
+        // would snap to the end after all.
+        const limit = toggledChain.current ? 1 : STICK_DISTANCE
         toggled.current = false
+        toggledChain.current = false
         const distance = element.scrollHeight - element.scrollTop - element.clientHeight
-        if (distance > 1) {
+        if (distance > limit) {
           stuck.current = false
           setBehind(true)
         }
@@ -542,8 +546,14 @@ export function Conversation({
         onClickCapture={(event) => {
           if (!(event.target instanceof Element) || !event.target.closest('summary, .chat-chain-toggle')) return
           toggled.current = true
+          toggledChain.current = !!event.target.closest('.chat-chain-toggle')
           // In case it didn't change the size after all.
-          requestAnimationFrame(() => requestAnimationFrame(() => (toggled.current = false)))
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+              toggled.current = false
+              toggledChain.current = false
+            }),
+          )
         }}
       >
         <div className="chat-messages-content" ref={content}>

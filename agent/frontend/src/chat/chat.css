@@ -1051,13 +1051,21 @@ body,
   overflow: hidden;
 }
 
-/* A long tool name shares the line with what it was called with, cut short too. */
+/* A tool name shares the line with what it was called with: that gives way first. A really long
+   name is cut at 60% of the line (or a usual name's length), and shrinks further only when the
+   line is too narrow for it alone. */
 .chat-chain .chat-tool-name {
   flex: 0 1 auto;
   min-width: 0;
+  max-width: max(60%, 20ch);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-chain .chat-tool-summary {
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .chat-chain-line {
