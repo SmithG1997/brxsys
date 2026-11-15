@@ -144,7 +144,10 @@ export function buildPieces(
     })
   }
   flush(!closed)
-  if (dots) pieces.push(dots)
+  // Between the calls of a chain that goes on, the reply has said nothing yet: the chain shows
+  // that it's at work. Dots under it would come and go with each call and move the conversation.
+  const end = pieces.at(-1)
+  if (dots && !(end?.kind === 'chain' && end.live)) pieces.push(dots)
   return pieces
 }
 

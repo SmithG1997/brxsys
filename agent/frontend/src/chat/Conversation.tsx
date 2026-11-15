@@ -218,7 +218,10 @@ export function Conversation({
 
   const follow = useCallback(() => {
     const element = scroller.current
-    if (!element || touching.current) return
+    // A fold the user opened or closed just now: the observer sees what it did to the size, and
+    // keeps them where they are. Following before it does (the reply grew in the same frame)
+    // would snap to the end.
+    if (!element || touching.current || toggled.current) return
     // The user scrolled up just now, and the scroll event isn't here yet (WebKit sends it late):
     // the list may have grown in between, so this is the last moment to leave them there.
     if (byUser(element) && scrolledUp(element, lastTop.current)) leave()
@@ -432,10 +435,11 @@ export function Conversation({
     const observer = new ResizeObserver(() => {
       if (toggled.current) {
         // The user opened a fold: stay where they are, and offer the way back if it pushed the
-        // end away.
+        // end away, by any amount: near the end still following, the next growth (a chain's next
+        // call) would snap to the end after all.
         toggled.current = false
         const distance = element.scrollHeight - element.scrollTop - element.clientHeight
-        if (distance > STICK_DISTANCE) {
+        if (distance > 1) {
           stuck.current = false
           setBehind(true)
         }

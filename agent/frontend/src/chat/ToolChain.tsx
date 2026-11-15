@@ -40,6 +40,9 @@ export function ToolChain({
   const visible = calls[shown]
   const waiting = states[shown] === 'waiting'
   const going = live || waiting
+  /** Between its calls, with none running: the reply's dots don't show under it, so it says it's
+   * still at work itself. */
+  const between = live && !waiting && !states.includes('running')
 
   const [expanded, setExpanded] = useState(false)
   /** The call shown last, and the one sliding out (null when none does). A chain that starts while
@@ -86,7 +89,7 @@ export function ToolChain({
           <span className="chat-chain-viewport">
             {expanded || !going ? (
               <span className="chat-chain-line">
-                {live && states.some((state) => state === 'running') ? (
+                {live ? (
                   <span className="bx-spinner chat-tool-icon" aria-label="Running" />
                 ) : (
                   <Wrench className="chat-tool-icon" aria-hidden />
@@ -119,6 +122,7 @@ export function ToolChain({
           </span>
           {!expanded && going && (
             <span className="chat-chain-count">
+              {between && <span className="bx-spinner chat-chain-busy" aria-label="Working" />}
               <span>
                 {shown + 1} / {calls.length}
               </span>

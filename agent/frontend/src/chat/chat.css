@@ -1041,13 +1041,23 @@ body,
   cursor: pointer;
 }
 
-/* The row's height is fixed: a call sliding in or out never moves the conversation. */
+/* The row's height is fixed, a line's like a call's row: a call sliding in or out never moves the
+   conversation, nor does a call's row turning into a chain. */
 .chat-chain-viewport {
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
-  height: 20px;
+  height: 1lh;
   overflow: hidden;
+}
+
+/* A long tool name shares the line with what it was called with, cut short too. */
+.chat-chain .chat-tool-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chat-chain-line {
@@ -1088,6 +1098,7 @@ body,
 .chat-chain-count {
   display: flex;
   flex: none;
+  align-items: center;
   gap: 6px;
   color: var(--bx-text-3);
   font-variant-numeric: tabular-nums;
@@ -1142,6 +1153,12 @@ body,
   .chat-chain-line--out {
     display: none;
   }
+}
+
+.chat-chain-busy {
+  flex: none;
+  width: 12px;
+  height: 12px;
 }
 
 /* A change of the session's settings that the model was told about, between the messages. */
@@ -1829,8 +1846,20 @@ body,
     height: 40px;
   }
 
-  /* A chain's row opens and closes it: as tall as the other buttons. */
+  /* A chain's row opens and closes it: as tall to tap as the other buttons. Closed, it reaches
+     past its edges into the gaps around it instead of growing, so that it stays as tall as the
+     call's row it replaces. */
   .chat-chain-toggle {
+    position: relative;
+  }
+
+  .chat-chain:not(.chat-chain--open) .chat-chain-toggle::after {
+    content: '';
+    position: absolute;
+    inset: -5px 0;
+  }
+
+  .chat-chain--open .chat-chain-toggle {
     min-height: 40px;
   }
 }
