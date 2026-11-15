@@ -18,6 +18,11 @@ const res = await session.fetch('api/me')
 
 `session.getState()` / `session.subscribe()` work with React's `useSyncExternalStore`.
 
+Background tabs throttle or freeze the refresh timer, so `session.fetch` waits for a fresh token
+when the current one has run out (or is about to), asks again when the page comes back
+(`visibilitychange`, `pageshow`, `online`), and retries a request refused with 401 once with a
+fresh token.
+
 Embedding other packages' pages (e.g. a dashboard):
 
 ```ts

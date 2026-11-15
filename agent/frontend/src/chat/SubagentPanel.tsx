@@ -101,6 +101,7 @@ export function SubagentPanel({
         onSend={() => false}
         onStop={() => api.stop(session.id).catch(onFail)}
         onAnswer={(call, approve) => api.approve(session.id, call, approve).catch(onFail)}
+        reconnecting={following && (run?.reconnecting ?? false)}
         context={session.context}
         readOnly
         revealApproval

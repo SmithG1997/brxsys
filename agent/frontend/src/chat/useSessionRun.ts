@@ -2,11 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   addToReply,
   api,
+  ApiError,
   isToolResults,
+  isTransient,
   type ContentBlock,
   type ContextSize,
   type Message,
   type RunEvent,
+  type StreamOptions,
   type SubagentState,
   type ToolResultBlock,
 } from '../api'
@@ -34,6 +37,8 @@ export type Live = {
   subagents: Record<number, SubagentState>
   /** The newest message the last run knew of; a newer one makes its error out of date. */
   newest: number
+  /** Its stream broke off (or went silent), and it's being followed again. */
+  reconnecting: boolean
 }
 
 export const NO_RESULTS: Record<string, ToolResultBlock> = {}
@@ -50,6 +55,41 @@ export const IDLE: Live = {
   results: NO_RESULTS,
   subagents: NO_SUBAGENTS,
   newest: 0,
+  reconnecting: false,
+}
+
+/** How long to wait before following a run again after its stream broke off, in ms: doubled after
+ * each try that fails, up to the most. */
+const RECONNECT_MIN_MS = 1_000
+const RECONNECT_MAX_MS = 15_000
+/** A stream that lasted this long before it broke off worked: the wait starts over, in ms. */
+const RECONNECT_STABLE_MS = 30_000
+/** A stream with nothing from it (the backend sends a keep-alive every 15 s) for this long when
+ * the page comes back is taken for broken and followed again at once, in ms. */
+const STALE_MS = 20_000
+/** How long following a run again may take to answer before it's tried again, in ms. */
+const OPEN_MS = 20_000
+/** Refusals (401) in a row after which a run isn't followed again: the login is gone. */
+const MAX_REFUSALS = 3
+/** Events of one return to the page within this long load the session once, in ms. */
+const RETURN_DEBOUNCE_MS = 1_000
+
+/** Opens a run's stream; aborting the signal drops the stream, not the run. */
+export type StartRun = (stream: StreamOptions & { signal: AbortSignal }) => Promise<AsyncGenerator<RunEvent>>
+
+/** A run followed here: how to drop its stream, and when it last heard from it. */
+type Link = {
+  abort: () => void
+  heard: number
+  /** Whether it's followed again when the stream breaks off: only once the run surely exists, so
+   * a message that failed to send says so rather than look answered. */
+  resumable: boolean
+  /** Ends the wait before following again. */
+  wake: () => void
+  /** It waits before following again. */
+  paused: boolean
+  /** The stream was dropped to follow again at once: no wait. */
+  hurry: boolean
 }
 
 type Loaded = { session: number; messages: Message[] | null; error: string | null }
@@ -82,7 +122,17 @@ export function useSessionRun(
   /** Runs followed here, by session: the reply so far, and how the last one ended. */
   const [runs, setRuns] = useState<Record<number, Live>>({})
   /** Sessions whose run is being followed, so it's followed once. */
-  const following = useRef(new Set<number>())
+  const following = useRef(new Map<number, Link>())
+  /** The page around the hook is gone: streams that break off aren't followed again. */
+  const gone = useRef(false)
+  useEffect(() => {
+    gone.current = false
+    const links = following.current
+    return () => {
+      gone.current = true
+      for (const link of links.values()) link.wake()
+    }
+  }, [])
   const heard = useRef(callbacks)
   useEffect(() => {
     heard.current = callbacks
@@ -121,22 +171,106 @@ export function useSessionRun(
     )
   }, [])
 
+  /** Loads the session's messages again, if they're the ones shown, keeping those a run added. */
+  const reload = useCallback((session: number) => {
+    api.messages(session).then(
+      (fetched) =>
+        setLoaded((current) =>
+          current?.session === session
+            ? { session, messages: current.messages ? mergeMessages(current.messages, fetched) : fetched, error: null }
+            : current,
+        ),
+      () => {},
+    )
+  }, [])
+
   /** The messages shown, for telling which ones a run knew about. */
   const shownMessages = useRef(loaded)
   useEffect(() => {
     shownMessages.current = loaded
   }, [loaded])
 
-  /** Follows a run of the session to its end: the stored messages, and the reply as it comes. */
+  /** Follows a run of the session to its end: the stored messages, and the reply as it comes. A
+   * stream that breaks off or goes silent is followed again (from where the run is then) until the
+   * run ends. `start` opens the first one; `attached` when it only follows a run that goes on,
+   * rather than starting one (sending a message), so it may be tried again from the start. */
   const follow = useCallback(
-    async (session: number, start: () => Promise<AsyncGenerator<RunEvent>>) => {
+    async (session: number, start: StartRun, attached = false) => {
       if (following.current.has(session)) return
-      following.current.add(session)
+      const link: Link = {
+        abort: () => {},
+        heard: Date.now(),
+        resumable: attached,
+        wake: () => {},
+        paused: false,
+        hurry: false,
+      }
+      following.current.set(session, link)
       const shown = shownMessages.current
       let newest = newestId(shown?.session === session ? (shown.messages ?? []) : [])
+      let reconnected = false
+      /** Events other than `done` heard since the run was last followed again. */
+      let heardSince = 0
       updateRun(session, () => ({ ...IDLE, running: true }))
+
+      /** The run's events, across the streams it's followed with. */
+      async function* events(): AsyncGenerator<RunEvent> {
+        let open = start
+        let wait = RECONNECT_MIN_MS
+        let refusals = 0
+        for (;;) {
+          const controller = new AbortController()
+          link.abort = () => controller.abort()
+          let opened = 0
+          // Following again mustn't hang on a request nothing answers (sending isn't cut short).
+          const opening = link.resumable ? setTimeout(() => controller.abort(), OPEN_MS) : undefined
+          try {
+            const stream = await open({ signal: controller.signal, onActivity: () => (link.heard = Date.now()) })
+            clearTimeout(opening)
+            opened = link.heard = Date.now()
+            refusals = 0
+            // The run surely exists now: following it again is safe.
+            link.resumable = true
+            if (reconnected) {
+              // The run tells the reply so far, its calls and what waits again, from where it is.
+              updateRun(session, (run) => ({
+                ...run,
+                compacting: false,
+                reply: [],
+                results: NO_RESULTS,
+                current: null,
+                approval: null,
+                reconnecting: false,
+              }))
+            }
+            for await (const event of stream) {
+              link.heard = Date.now()
+              if (event.type !== 'done') heardSince++
+              yield event
+            }
+            return
+          } catch (err) {
+            clearTimeout(opening)
+            // A message that failed to send says so rather than look answered.
+            if (!link.resumable || !isTransient(err) || gone.current) throw err
+            if (err instanceof ApiError && err.status === 401 && ++refusals >= MAX_REFUSALS) throw err
+            updateRun(session, (run) => ({ ...run, reconnecting: true }))
+            if (opened && Date.now() - opened >= RECONNECT_STABLE_MS) wait = RECONNECT_MIN_MS
+            if (link.hurry) link.hurry = false
+            else {
+              await pause(wait, link)
+              wait = Math.min(wait * 2, RECONNECT_MAX_MS)
+            }
+            if (gone.current) throw err
+            heardSince = 0
+            open = (stream) => api.follow(session, stream)
+            reconnected = true
+          }
+        }
+      }
+
       try {
-        for await (const event of await start()) {
+        for await (const event of events()) {
           if (event.type === 'compacting') {
             updateRun(session, (run) => ({ ...run, compacting: true }))
           } else if (event.type === 'compacted') {
@@ -196,6 +330,20 @@ export function useSessionRun(
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
+        // What was stored while the stream was down, e.g. when the run ended meanwhile.
+        if (reconnected) reload(session)
+        // A run that failed while the stream was down tells just `done` when followed again: its
+        // error is the session's.
+        if (reconnected && heardSince === 0 && !gone.current) {
+          api.sessions().then(
+            (sessions) => {
+              const ended = sessions.find((s) => s.id === session)
+              const error = ended?.last_end === 'error' ? ended.last_error : null
+              if (error) updateRun(session, (run) => (run.running || run.error ? run : { ...run, error }))
+            },
+            () => {},
+          )
+        }
         // What failed stays known, for how its error is shown, until a later run adds messages.
         updateRun(session, (run) => ({
           ...IDLE,
@@ -208,14 +356,52 @@ export function useSessionRun(
         heard.current.onEnd?.(session)
       }
     },
-    [append, updateRun],
+    [append, updateRun, reload],
   )
 
   // A session opened while its run goes on (started elsewhere, or before the page was reloaded)
   // follows it from where it is.
   useEffect(() => {
-    if (active !== null && running) void follow(active, () => api.follow(active))
+    if (active !== null && running) void follow(active, (stream) => api.follow(active, stream), true)
   }, [active, running, follow])
+
+  // Back from the background, or online again: streams that went quiet meanwhile (a suspended
+  // tab's connection is cut, or its fetch just stops) are followed again at once rather than when
+  // their watchdog notices, waits for another try end, and the session shown loads again.
+  const shownRun = useRef({ active, running })
+  useEffect(() => {
+    shownRun.current = { active, running }
+  })
+  useEffect(() => {
+    // One return often comes as several events (shown, online): the session loads once.
+    let loadedAt = 0
+    const onReturn = (event: Event) => {
+      if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return
+      if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
+      for (const link of following.current.values()) {
+        if (link.paused) link.wake()
+        else if (link.resumable && Date.now() - link.heard >= STALE_MS) {
+          // Counts as heard, so another event of the same return leaves the new try alone.
+          link.heard = Date.now()
+          link.hurry = true
+          link.abort()
+        }
+      }
+      const { active, running } = shownRun.current
+      if (active === null || Date.now() - loadedAt < RETURN_DEBOUNCE_MS) return
+      loadedAt = Date.now()
+      reload(active)
+      if (running) void follow(active, (stream) => api.follow(active, stream), true)
+    }
+    document.addEventListener('visibilitychange', onReturn)
+    window.addEventListener('pageshow', onReturn)
+    window.addEventListener('online', onReturn)
+    return () => {
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('online', onReturn)
+    }
+  }, [follow, reload])
 
   // A session open here that changed elsewhere loads its messages again, e.g. for a package's message
   // whose run was over before the list could show it running. A run followed meanwhile appends to
@@ -262,3 +448,18 @@ function mergeMessages(shown: Message[], fetched: Message[]): Message[] {
 }
 
 const newestId = (messages: Message[]) => messages.reduce((newest, message) => Math.max(newest, message.id), 0)
+
+/** Waits `ms`, or until the link is woken. */
+function pause(ms: number, link: Link): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      link.wake = () => {}
+      link.paused = false
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    link.wake = done
+    link.paused = true
+  })
+}

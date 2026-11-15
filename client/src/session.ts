@@ -32,6 +32,8 @@ export type SessionOptions = {
 }
 
 const REFRESH_BEFORE_MS = 60_000
+/** A token this close to its end isn't sent: a fresh one is waited for instead. */
+const EXPIRY_MARGIN_MS = 5_000
 const RETRY_MIN_MS = 1_000
 const RETRY_MAX_MS = 30_000
 
@@ -47,6 +49,10 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
   let timer: ReturnType<typeof setTimeout> | undefined
   let retryMs = RETRY_MIN_MS
   let closed = false
+  /** The request for a token under way, so several callers wait for the same one. */
+  let asking: Promise<void> | null = null
+  /** Until when calls don't wait for a token after asking failed: the scheduled retry asks. */
+  let failedUntil = 0
   let settle: () => void
   const settled = new Promise<void>((resolve) => (settle = resolve))
 
@@ -61,12 +67,18 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     if (!closed) timer = setTimeout(() => void refresh(), ms)
   }
 
-  const refresh = async () => {
+  const refresh = () => {
+    asking ??= askAndKeep().finally(() => (asking = null))
+    return asking
+  }
+
+  const askAndKeep = async () => {
     try {
       const grant = await ask(timeout)
       const expiresAt = Date.now() + grant.expires_in * 1000
       lastGrant = { grant, expiresAt }
       retryMs = RETRY_MIN_MS
+      failedUntil = 0
       set({ status: 'ready', grant, expiresAt })
       schedule(Math.max(grant.expires_in * 1000 - REFRESH_BEFORE_MS, grant.expires_in * 500))
     } catch (err) {
@@ -78,25 +90,76 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
         lastGrant = null
         set({ status: 'error', error })
       }
+      failedUntil = Date.now() + retryMs
       schedule(retryMs)
       retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
     }
   }
 
+  /** Whether the token is gone, or ends within `margin` ms. */
+  const expiring = (margin: number) => state.status !== 'ready' || state.expiresAt - Date.now() < margin
+
+  // Timers are throttled in background tabs and frozen in suspended ones, so the refresh may not
+  // have happened when the page comes back: ask then if the token is near its end or past it.
+  const onReturn = (event: Event) => {
+    if (closed || state.status === 'anonymous' || state.status === 'loading') return
+    if (event.type === 'visibilitychange' && document.visibilityState !== 'visible') return
+    if (event.type === 'pageshow' && !(event as PageTransitionEvent).persisted) return
+    if (expiring(REFRESH_BEFORE_MS)) void refresh()
+  }
+  const listenForReturn = (listen: boolean) => {
+    if (listen) {
+      document.addEventListener('visibilitychange', onReturn)
+      window.addEventListener('pageshow', onReturn)
+      window.addEventListener('online', onReturn)
+    } else {
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('online', onReturn)
+    }
+  }
+
   if (window.parent === window) set({ status: 'anonymous' })
-  else void refresh()
+  else {
+    void refresh()
+    listenForReturn(true)
+  }
 
   const currentToken = () => (state.status === 'ready' ? state.grant.token : null)
+  /** Whether a call may wait for a fresh token: not right after asking failed (each would wait out
+   * the timeout). */
+  const mayAsk = () => !closed && Date.now() >= failedUntil
+  /** The token, waiting for a fresh one first when it has run out or is about to. */
   const token = async () => {
     await settled
+    if (state.status === 'ready' && mayAsk() && expiring(EXPIRY_MARGIN_MS)) await refresh()
     return currentToken()
   }
-  const authFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const value = await token()
+  const send = (value: string | null, input: RequestInfo | URL, init?: RequestInit) => {
     if (!value) return fetch(input, init)
     const headers = new Headers(init?.headers)
     headers.set('Authorization', `Bearer ${value}`)
     return fetch(input, { ...init, headers })
+  }
+  const authFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const value = await token()
+    const response = await send(value, input, init)
+    // Refused: the token may have run out on the way (or the clock is off), or asking for one
+    // failed, so once more with a fresh one. Not for bodies that can be read only once.
+    if (
+      response.status !== 401 ||
+      state.status === 'anonymous' ||
+      !mayAsk() ||
+      input instanceof Request ||
+      init?.body instanceof ReadableStream
+    ) {
+      return response
+    }
+    await refresh()
+    const fresh = currentToken()
+    if (!fresh || fresh === value) return response
+    void response.body?.cancel().catch(() => {})
+    return send(fresh, input, init)
   }
 
   return {
@@ -126,6 +189,7 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     close() {
       closed = true
       clearTimeout(timer)
+      listenForReturn(false)
     },
   }
 }

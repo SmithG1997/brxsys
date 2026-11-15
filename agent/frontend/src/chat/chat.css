@@ -600,6 +600,21 @@ body,
   height: 16px;
 }
 
+.chat-reconnecting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 14px 6px 10px;
+  border: 1px solid var(--bx-surface-3);
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow);
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  pointer-events: none;
+}
+
 .chat-settings {
   align-self: stretch;
   display: flex;
