@@ -39,7 +39,7 @@ const RETRY_MAX_MS = 30_000
 /** After a fresh token was refused too, how long a refused call isn't retried with another one, in
  * ms: doubled each time that happens again, up to the most. */
 const REFUSED_MIN_MS = 10_000
-const REFUSED_MAX_MS = 5 * 60_000
+const REFUSED_MAX_MS = 60_000
 
 /**
  * The page side of the token handshake: asks the embedding frame for a token for this user and
@@ -159,14 +159,16 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
     if (
       response.status !== 401 ||
       state.status === 'anonymous' ||
-      !mayAsk() ||
-      Date.now() < refusedUntil ||
       input instanceof Request ||
       init?.body instanceof ReadableStream
     ) {
       return response
     }
-    await refresh()
+    // Right after fresh tokens were refused too, polls don't ask for a new one, but one that came
+    // meanwhile (e.g. the scheduled refresh) is still tried. Changes (sending a message) are rare
+    // and the user's own: they still ask.
+    const changes = (init?.method ?? 'GET').toUpperCase() !== 'GET'
+    if (mayAsk() && (changes || Date.now() >= refusedUntil)) await refresh()
     const fresh = currentToken()
     if (!fresh || fresh === value) return response
     void response.body?.cancel().catch(() => {})

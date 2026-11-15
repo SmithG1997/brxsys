@@ -22,7 +22,8 @@ Background tabs throttle or freeze the refresh timer, so `session.fetch` waits f
 when the current one has run out (or is about to), asks again when the page comes back
 (`visibilitychange`, `pageshow`, `online`), and retries a request refused with 401 once with a
 fresh token. When the fresh token is refused too, refused requests aren't retried for a while
-(10 s, doubling up to 5 min), so a lost login doesn't ask for a token on every call.
+(10 s, doubling up to a minute), so a lost login doesn't ask for a token on every call. A token that
+came meanwhile is still tried, and requests other than `GET` still ask for one.
 
 Embedding other packages' pages (e.g. a dashboard):
 

@@ -127,6 +127,8 @@ export function useSessionRun(
   const [runs, setRuns] = useState<Record<number, Live>>({})
   /** Sessions whose run is being followed, so it's followed once. */
   const following = useRef(new Map<number, Link>())
+  /** When the last run followed here of each session stopped being followed, as `Date.now()`. */
+  const ended = useRef(new Map<number, number>())
   /** The page around the hook is gone: streams that break off aren't followed again. */
   const gone = useRef(false)
   useEffect(() => {
@@ -197,9 +199,10 @@ export function useSessionRun(
   /** Follows a run of the session to its end: the stored messages, and the reply as it comes. A
    * stream that breaks off or goes silent is followed again (from where the run is then) until the
    * run ends. `start` opens the first one; `attached` when it only follows a run that goes on,
-   * rather than starting one (sending a message), so it may be tried again from the start. */
+   * rather than starting one (sending a message), so it may be tried again from the start; `again`
+   * when following it here stopped before (e.g. it gave up) while the run went on. */
   const follow = useCallback(
-    async (session: number, start: StartRun, attached = false) => {
+    async (session: number, start: StartRun, attached = false, again = false) => {
       if (following.current.has(session)) return
       const link: Link = {
         abort: () => {},
@@ -212,7 +215,9 @@ export function useSessionRun(
       following.current.set(session, link)
       const shown = shownMessages.current
       let newest = newestId(shown?.session === session ? (shown.messages ?? []) : [])
-      let reconnected = false
+      // Picked up again: what was stored meanwhile loads, and an error the run ended with is the
+      // session's, as after a stream that broke off.
+      let reconnected = again
       /** Events other than `done` heard since the run was last followed again. */
       let heardSince = 0
       updateRun(session, () => ({ ...IDLE, running: true }))
@@ -338,6 +343,7 @@ export function useSessionRun(
         updateRun(session, (run) => ({ ...run, error: err instanceof Error ? err.message : String(err) }))
       } finally {
         following.current.delete(session)
+        ended.current.set(session, Date.now())
         // What was stored while the stream was down, e.g. when the run ended meanwhile.
         if (reconnected) reload(session)
         // A run that failed while the stream was down tells just `done` when followed again: its
@@ -372,6 +378,16 @@ export function useSessionRun(
   useEffect(() => {
     if (active !== null && running) void follow(active, (stream) => api.follow(active, stream), true)
   }, [active, running, follow])
+
+  // Following the run here stopped (it gave up, e.g. on refusals through a long token outage, or a
+  // send's answer broke off), but a session list asked for since then says it goes on: follow it
+  // again, so it doesn't stay shown as failed with no Stop.
+  useEffect(() => {
+    if (active === null || !running || listedAt === undefined || following.current.has(active)) return
+    const endedAt = ended.current.get(active)
+    if (endedAt === undefined || listedAt <= endedAt) return
+    void follow(active, (stream) => api.follow(active, stream), true, true)
+  }, [active, running, listedAt, follow])
 
   // The session list says the run is over, and its stream hasn't told anything since before the
   // list was asked for: the stream went silent (e.g. a tunnel dropped it without closing it).
