@@ -20,12 +20,12 @@ Use the `brx_request` tool, with `package` set to the kanban package from the br
 
 ## Doing the step
 
-Do what the prompt says. Don't move the task yourself unless the prompt tells you to: the
-pipeline moves it after you report. When it does, make the move with `brx_request`, not `curl`
-from a VM: a move without a user starts no run and flags the task. If you need a decision from
-a person, report failure and say in the summary what's needed: the task gets flagged with it,
-and someone answers. A step that stops without reporting gets a message from the kanban's
-watchdog asking it to go on or to finish and report.
+Do what the prompt says. Don't move the task yourself unless the prompt tells you to: the pipeline
+moves it after you report. When the prompt tells you to move it, use `brx_request`, not `curl` from
+a VM: a move without a user starts no run and flags the task. If you need a decision from a person,
+report failure and say in the summary what's needed: the task gets flagged with it, and someone
+answers. A step that stops without reporting gets a message from the kanban's watchdog asking it to
+go on or to finish and report.
 
 ## Reporting: once, at the end
 

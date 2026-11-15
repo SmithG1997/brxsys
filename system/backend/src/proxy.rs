@@ -296,14 +296,16 @@ struct ForUser {
     made_for_user: bool,
 }
 
-/// The caller as the package sees it, and the session to pass on: a package's call made for a
-/// user (see [`FOR_USER`]) is that user's in the package, marked with [`MADE_FOR_USER`]. Any package may do this for now, as the
-/// system has one owner; a real check can come with more users. An unknown user is refused rather
-/// than sent on without one. Other callers' requests already carry their user, so they can't name
-/// one or a session. Both headers are taken out of the request, and so is the package's token
-/// when it names a user: the target knows the caller from the identity headers, and a target that
-/// echoes the request mustn't hand the token to that user (e.g. into the agent's chat). The
-/// session is passed on only as one positive number; anything else is dropped.
+/// The caller as the package sees it, and the session to pass on: a package's call made for a user
+/// (see [`FOR_USER`]) is that user's in the package, marked with [`MADE_FOR_USER`]. Any package may
+/// do this for now, as the system has one owner; a real check can come with more users. Until then
+/// the targets keep what only the user should do in person (the agent's sessions, the vault's
+/// private entries, the sandbox's VMs, the provider's account) from calls marked so. An unknown
+/// user is refused rather than sent on without one. Other callers' requests already carry their
+/// user, so they can't name one or a session. Both headers are taken out of the request, and so is
+/// the package's token when it names a user: the target knows the caller from the identity headers,
+/// and a target that echoes the request mustn't hand the token to that user (e.g. into the agent's
+/// chat). The session is passed on only as one positive number; anything else is dropped.
 async fn for_user(
     db: &SqlitePool,
     caller: Option<Caller>,

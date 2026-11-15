@@ -417,7 +417,7 @@ fn describe(err: ApiError) -> String {
         ApiError::Incus(err) => err.message,
         ApiError::BadRequest(message) | ApiError::Conflict(message) => message,
         ApiError::NotFound => "not found".into(),
-        ApiError::Unauthorized => "not allowed".into(),
+        ApiError::Unauthorized | ApiError::MadeForUser => "not allowed".into(),
     }
 }
 

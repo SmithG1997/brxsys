@@ -11,6 +11,9 @@ use serde::Serialize;
 pub enum ApiError {
     /// The call carries no user: the page was opened outside the system, or by a package's backend.
     Unauthorized,
+    /// A package made the call for a user (the system marks it with `X-Brxsys-For-User`): it
+    /// doesn't count as the user in person.
+    MadeForUser,
     /// The call carries neither a user nor a package: it has no key, or one the system doesn't know.
     NoCaller,
     NotFound,
@@ -46,6 +49,10 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "a signed-in user is required".into(),
+            ),
+            Self::MadeForUser => (
+                StatusCode::FORBIDDEN,
+                "a package's call made for a user can't act as the user here".into(),
             ),
             Self::NoCaller => (
                 StatusCode::UNAUTHORIZED,
