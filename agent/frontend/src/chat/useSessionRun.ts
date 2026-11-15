@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   addToReply,
   api,
@@ -8,6 +9,7 @@ import {
   type ContentBlock,
   type ContextSize,
   type Message,
+  type MessagePage,
   type RunEvent,
   type StreamOptions,
   type SubagentState,
@@ -95,7 +97,31 @@ type Link = {
   hurry: boolean
 }
 
-type Loaded = { session: number; messages: Message[] | null; error: string | null }
+/** The messages loaded of a session: its latest page, and the older pages loaded since. */
+type Loaded = {
+  session: number
+  messages: Message[] | null
+  error: string | null
+  /** The session has older messages than the first one loaded. */
+  hasMore: boolean
+  /** An older page is being loaded. */
+  loadingOlder: boolean
+  /** Why loading the last older page failed. */
+  olderError: string | null
+}
+
+const loadedPage = (session: number, page: MessagePage): Loaded => ({
+  session,
+  messages: page.messages,
+  error: null,
+  hasMore: page.has_more,
+  loadingOlder: false,
+  olderError: null,
+})
+
+/** How many messages a catch-up with what was stored since asks for at once: it loads all of them,
+ * so that no gap is left. */
+const CATCH_UP_PAGE = 500
 
 /** What the page around the hook hears about the runs it follows. */
 export type RunCallbacks = {
@@ -108,10 +134,10 @@ export type RunCallbacks = {
 }
 
 /**
- * A session's messages and its run, as a page shows them: loads the messages of the session
- * shown, follows its run while it goes on (also one started elsewhere, or before a reload), and
- * loads them again when the session changed elsewhere. Runs of other sessions followed here go on
- * when another one is shown; `runs` has them all.
+ * A session's messages and its run, as a page shows them: loads the latest page of messages of the
+ * session shown (older ones with `loadOlder`), follows its run while it goes on (also one started
+ * elsewhere, or before a reload), and loads what's newer when the session changed elsewhere. Runs
+ * of other sessions followed here go on when another one is shown; `runs` has them all.
  *
  * `running` and `updatedAt` are the session's, as the session list has them; `listedAt` when that
  * list was asked for (`Date.now()`), if it's known.
@@ -153,11 +179,18 @@ export function useSessionRun(
   useEffect(() => {
     if (active === null || active === loadedSession) return
     let cancelled = false
-    api.messages(active).then(
-      (messages) => !cancelled && setLoaded({ session: active, messages, error: null }),
+    api.messagePage(active).then(
+      (page) => !cancelled && setLoaded(loadedPage(active, page)),
       (err: unknown) =>
         !cancelled &&
-        setLoaded({ session: active, messages: null, error: err instanceof Error ? err.message : String(err) }),
+        setLoaded({
+          session: active,
+          messages: null,
+          error: err instanceof Error ? err.message : String(err),
+          hasMore: false,
+          loadingOlder: false,
+          olderError: null,
+        }),
     )
     return () => {
       cancelled = true
@@ -177,24 +210,73 @@ export function useSessionRun(
     )
   }, [])
 
-  /** Loads the session's messages again, if they're the ones shown, keeping those a run added. */
+  /** The messages shown, for telling which ones a run knew about, and where the next older page
+   * starts. Kept before the page's effects run, so they see what they rendered. */
+  const shownMessages = useRef(loaded)
+  useLayoutEffect(() => {
+    shownMessages.current = loaded
+  }, [loaded])
+
+  /** Loads what the session stored after the newest message shown, if it's the one shown: older
+   * pages already loaded stay, and so do messages a run added meanwhile. */
   const reload = useCallback((session: number) => {
-    api.messages(session).then(
-      (fetched) =>
-        setLoaded((current) =>
-          current?.session === session
-            ? { session, messages: current.messages ? mergeMessages(current.messages, fetched) : fetched, error: null }
-            : current,
-        ),
+    const shown = shownMessages.current
+    const newest = shown?.session === session ? newestId(shown.messages ?? []) : 0
+    fetchNewer(session, newest).then(
+      (fetched) => setLoaded((current) => (current?.session === session ? withNewer(current, fetched) : current)),
       () => {},
     )
   }, [])
 
-  /** The messages shown, for telling which ones a run knew about. */
-  const shownMessages = useRef(loaded)
-  useEffect(() => {
-    shownMessages.current = loaded
-  }, [loaded])
+  /** The older page being loaded, so that it's asked for once. */
+  const olderRequest = useRef<{ session: number; before: number } | null>(null)
+  /** Loads the page before the oldest message shown, if there is one. `beforeAdding` is called
+   * right before the page is shown, which happens at once (the list keeps its place by what it
+   * notes then). */
+  const loadOlder = useCallback((beforeAdding?: () => void) => {
+    const shown = shownMessages.current
+    const first = shown?.messages?.[0]
+    if (!shown || !first || !shown.hasMore) return
+    const { session } = shown
+    const before = first.id
+    const asked = olderRequest.current
+    if (asked?.session === session && asked.before === before) return
+    olderRequest.current = { session, before }
+    // Only onto the messages it was asked for: the session may have been loaded again meanwhile.
+    const onto = (change: (current: Loaded) => Loaded) =>
+      setLoaded((current) =>
+        current?.session === session && current.messages?.[0]?.id === before ? change(current) : current,
+      )
+    onto((current) => ({ ...current, loadingOlder: true, olderError: null }))
+    api
+      .messagePage(session, { before })
+      .then(
+        (page) => {
+          // Noted only when the page is shown: else nothing would put the note to use.
+          const now = shownMessages.current
+          if (now?.session === session && now.messages?.[0]?.id === before) beforeAdding?.()
+          flushSync(() =>
+            onto((current) => ({
+              ...current,
+              messages: mergeMessages(current.messages ?? [], page.messages),
+              hasMore: page.has_more,
+              loadingOlder: false,
+              olderError: null,
+            })),
+          )
+        },
+        (err: unknown) =>
+          onto((current) => ({
+            ...current,
+            loadingOlder: false,
+            olderError: err instanceof Error ? err.message : String(err),
+          })),
+      )
+      .finally(() => {
+        const asked = olderRequest.current
+        if (asked?.session === session && asked.before === before) olderRequest.current = null
+      })
+  }, [])
 
   /** Follows a run of the session to its end: the stored messages, and the reply as it comes. A
    * stream that breaks off or goes silent is followed again (from where the run is then) until the
@@ -442,7 +524,7 @@ export function useSessionRun(
     }
   }, [follow, reload])
 
-  // A session open here that changed elsewhere loads its messages again, e.g. for a package's message
+  // A session open here that changed elsewhere loads what's new, e.g. for a package's message
   // whose run was over before the list could show it running. A run followed meanwhile appends to
   // them, so both are kept.
   const seenUpdate = useRef<{ session: number; at: string } | null>(null)
@@ -452,13 +534,12 @@ export function useSessionRun(
     seenUpdate.current = { session: active, at: updatedAt }
     if (seen?.session !== active || seen.at === updatedAt) return
     let cancelled = false
-    api.messages(active).then(
+    const shown = shownMessages.current
+    fetchNewer(active, shown?.session === active ? newestId(shown.messages ?? []) : 0).then(
       (fetched) =>
         !cancelled &&
         setLoaded((current) =>
-          current?.session === active && current.messages
-            ? { ...current, messages: mergeMessages(current.messages, fetched) }
-            : current,
+          current?.session === active && current.messages ? withNewer(current, fetched) : current,
         ),
       () => {},
     )
@@ -469,7 +550,7 @@ export function useSessionRun(
 
   /** Shows these messages for the session without loading them, e.g. none for one just created. */
   const markLoaded = useCallback((session: number, messages: Message[]) => {
-    setLoaded({ session, messages, error: null })
+    setLoaded(loadedPage(session, { messages, has_more: false }))
   }, [])
 
   const run = active === null ? null : (runs[active] ?? null)
@@ -477,7 +558,52 @@ export function useSessionRun(
   // started while this page was elsewhere or before it could follow it, answered since.
   const outdated = !!run && !run.running && (messages ?? []).some((message) => message.id > run.newest)
 
-  return { messages, error: current?.error ?? null, run, runs, outdated, follow, markLoaded }
+  return {
+    messages,
+    error: current?.error ?? null,
+    /** Older messages than the first one in `messages` can be loaded with `loadOlder`. */
+    hasMore: current?.hasMore ?? false,
+    loadingOlder: current?.loadingOlder ?? false,
+    olderError: current?.olderError ?? null,
+    loadOlder,
+    run,
+    runs,
+    outdated,
+    follow,
+    markLoaded,
+  }
+}
+
+/** What was stored after `newest`: `messages`, all of them. Nothing shown yet (`newest` 0): the
+ * latest page, with `hasMore`. */
+type Newer = { messages: Message[]; hasMore?: boolean }
+
+/** Every message stored in the session after `newest`, paged back from the newest, so that no gap
+ * is left between them and the ones shown; with nothing shown, its latest page. */
+async function fetchNewer(session: number, newest: number): Promise<Newer> {
+  if (newest === 0) {
+    const page = await api.messagePage(session)
+    return { messages: page.messages, hasMore: page.has_more }
+  }
+  let page = await api.messagePage(session, { after: newest, limit: CATCH_UP_PAGE })
+  const messages = page.messages
+  while (page.has_more && messages.length > 0) {
+    page = await api.messagePage(session, { after: newest, before: messages[0].id, limit: CATCH_UP_PAGE })
+    messages.unshift(...page.messages)
+  }
+  return { messages }
+}
+
+/** The messages shown with the newer ones fetched. A latest page fetched for none shown tells
+ * whether there are older ones, unless a run's messages came before it meanwhile. */
+function withNewer(current: Loaded, fetched: Newer): Loaded {
+  const messages = current.messages ? mergeMessages(current.messages, fetched.messages) : fetched.messages
+  const first = fetched.messages[0]
+  const hasMore =
+    fetched.hasMore !== undefined && (first === undefined || messages[0]?.id === first.id)
+      ? fetched.hasMore
+      : current.hasMore
+  return { ...current, messages, error: null, hasMore }
 }
 
 /** The messages of both lists, once each, in the order they were stored. */

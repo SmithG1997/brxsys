@@ -1,4 +1,4 @@
-import { Banner, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
+import { Banner, Button, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
 import { ArrowDown, ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
 import {
   useCallback,
@@ -82,6 +82,15 @@ export type ConversationProps = {
   subagents?: SubagentsInfo
   /** Scrolls to the call that waits for approval when one does (a subagent opened to answer it). */
   revealApproval?: boolean
+  /** The session has older messages than the first one in `messages`: `onLoadOlder` loads them,
+   * when the list is scrolled near its top. */
+  hasMore?: boolean
+  /** Older messages are on the way. */
+  loadingOlder?: boolean
+  /** Why loading older messages failed: the top of the list offers to try again. */
+  olderError?: string | null
+  /** Loads the older messages; `beforeAdding` is called right before they're shown. */
+  onLoadOlder?: (beforeAdding: () => void) => void
 }
 
 export type Approval = { id: string; reason: string }
@@ -96,6 +105,10 @@ const INPUT_WINDOW = 1000
  * (WebKit scrolls the list when the composer takes the focus on load), in ms. Later, it's the
  * user's too: find in page, a screen reader, the scrollbar. */
 const SETTLE_WINDOW = 500
+
+/** How close to the top of the list older messages start loading, in px: a couple of screens, so
+ * that they're there before a flick up reaches the top (putting the scroll back stops it in WebKit). */
+const OLDER_DISTANCE = 1500
 
 /** Keys that scroll the list when it (or something in it) has the focus. */
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
@@ -159,6 +172,10 @@ export function Conversation({
   footer,
   subagents,
   revealApproval = false,
+  hasMore = false,
+  loadingOlder = false,
+  olderError = null,
+  onLoadOlder,
 }: ConversationProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -425,6 +442,37 @@ export function Conversation({
     }
   }, [follow, leave])
 
+  // Older messages added above keep what's in view where it is (WebKit has no scroll anchoring, and
+  // Chromium's may pick another anchor). The list's position and height are noted right before
+  // they're shown (`noteBeforeOlder`), and the scroll is put back before anything else sees it.
+  const firstId = messages?.[0]?.id
+  /** The first message in the list as last shown. */
+  const shownFirst = useRef(firstId)
+  /** Where the list was scrolled and how tall it was before older messages came, and which
+   * message was first then. */
+  const beforeOlder = useRef<{ top: number; height: number; first: number | undefined } | null>(null)
+  const noteBeforeOlder = useCallback(() => {
+    const element = scroller.current
+    if (element)
+      beforeOlder.current = { top: element.scrollTop, height: element.scrollHeight, first: shownFirst.current }
+  }, [])
+  useLayoutEffect(() => {
+    const element = scroller.current
+    const was = beforeOlder.current
+    const first = shownFirst.current
+    shownFirst.current = firstId
+    beforeOlder.current = null
+    // Only for the messages it was noted for (none came meanwhile, e.g. the session loaded again).
+    if (!element || !was || was.first !== first || firstId === undefined || first === undefined || firstId >= first)
+      return
+    element.scrollTop = was.top + (element.scrollHeight - was.height)
+    // Neither the user's scroll nor the browser's: following, leaving the end and "Jump to latest"
+    // stay as they were, and what tells those apart starts from here.
+    lastTop.current = element.scrollTop
+    lastHeight.current = element.clientHeight
+    lastMax.current = element.scrollHeight - element.clientHeight
+  }, [firstId])
+
   // Follow the conversation to its end as it grows: new messages and the reply as it comes.
   useLayoutEffect(follow, [follow, messages, pending, reply, runError, approval, liveResults, compacting, compactError])
 
@@ -468,6 +516,38 @@ export function Conversation({
     }
   }, [follow])
 
+  // Older messages load when the top of the list comes near the view, also when what's loaded
+  // doesn't fill it, until there are none; not while a page is on the way, nor after one failed
+  // (the row at the top offers to try again). Asked on each scroll too: an intersection observer
+  // only tells changes it saw, and WebKit may miss the row leaving and coming back between two.
+  const older = useRef<HTMLDivElement>(null)
+  const olderState = useRef({ hasMore, loadingOlder, olderError, onLoadOlder })
+  useLayoutEffect(() => {
+    olderState.current = { hasMore, loadingOlder, olderError, onLoadOlder }
+  })
+  const loadOlder = useCallback(() => olderState.current.onLoadOlder?.(noteBeforeOlder), [noteBeforeOlder])
+  const loadOlderIfNear = useCallback(() => {
+    const element = scroller.current
+    const row = older.current
+    const { hasMore, loadingOlder, olderError } = olderState.current
+    // Not shown (no height): nothing to fill.
+    if (!element || !row || !hasMore || loadingOlder || olderError || element.clientHeight === 0) return
+    if (row.getBoundingClientRect().bottom > element.getBoundingClientRect().top - OLDER_DISTANCE) loadOlder()
+  }, [loadOlder])
+  useEffect(loadOlderIfNear, [loadOlderIfNear, messages, hasMore, loadingOlder, olderError])
+  const olderRow = messages !== null && hasMore
+  useEffect(() => {
+    const element = scroller.current
+    const row = older.current
+    if (!olderRow || !element || !row || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(loadOlderIfNear, {
+      root: element,
+      rootMargin: `${OLDER_DISTANCE}px 0px 0px 0px`,
+    })
+    observer.observe(row)
+    return () => observer.disconnect()
+  }, [olderRow, loadOlderIfNear])
+
   const send = (text: string) => {
     if (!onSend(text)) return false
     // What's sent shows at the end, wherever the user was reading.
@@ -481,7 +561,8 @@ export function Conversation({
     for (const [id, result] of Object.entries(liveResults)) results.set(id, result)
     return results
   }, [messages, liveResults])
-  // What the wait calls told of each subagent, for their cards.
+  // What the wait calls loaded told of each subagent, for their cards: only what its session doesn't
+  // tell yet (see useSubagent).
   const subagentsContext = useMemo(() => {
     if (!subagents) return null
     const said = reply ? [...(messages ?? []), { content: reply }] : (messages ?? [])
@@ -548,7 +629,10 @@ export function Conversation({
       <div
         className="chat-messages"
         ref={scroller}
-        onScroll={onScroll}
+        onScroll={() => {
+          onScroll()
+          loadOlderIfNear()
+        }}
         // A fold opened or closed by the user: its growth isn't followed (see the observer).
         onClickCapture={(event) => {
           if (!(event.target instanceof Element) || !event.target.closest('summary, .chat-chain-toggle')) return
@@ -571,6 +655,25 @@ export function Conversation({
             </div>
           )}
           {empty && <EmptyState className="chat-empty" icon={<Sparkle />} title="New session" />}
+          {olderRow && (
+            <div ref={older} className="chat-older">
+              {olderError ? (
+                <>
+                  <span className="chat-older-error" title={olderError}>
+                    Couldn’t load older messages: {olderError}
+                  </span>
+                  <Button size="sm" variant="ghost" onClick={loadOlder}>
+                    Retry
+                  </Button>
+                </>
+              ) : (
+                <span className="chat-older-loading" role={loadingOlder ? 'status' : undefined}>
+                  <span className="bx-spinner" aria-hidden />
+                  Loading older messages…
+                </span>
+              )}
+            </div>
+          )}
           {/* One list, so that a chain (or a call) keeps its component when the reply that has it
               is stored, and with it its state: open or closed, what slides. */}
           {[
