@@ -2,11 +2,16 @@
 //! - `GET /scripts`: every script, the broken ones with their `error`, each with its `last_run`
 //!   and `next_run_at` (the earliest of its enabled schedules);
 //! - `POST /scripts/{name}/runs` `{"params": {...}, "wait_s": 0..60}`: starts a run, and with
-//!   `wait_s` answers when it has ended or the time is up;
+//!   `wait_s` answers when it has ended or the time is up. Other packages may say what starts it
+//!   (`source`: `api` or `kanban`, and `source_ref`, e.g. the kanban's step), give it extra env
+//!   vars (`env`, only `KANBAN_*` names) and override the script's `timeout_s`;
 //! - `GET /runs?script=&limit=` (newest first, without output), `GET /runs/{id}` (with it),
 //!   `POST /runs/{id}/stop`.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -32,6 +37,13 @@ const MAX_WAIT_S: u64 = 60;
 /// How long a stop waits for the run to end before answering.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 const DEFAULT_LIMIT: i64 = 50;
+/// The longest `source_ref` a start may give.
+const MAX_SOURCE_REF: usize = 200;
+/// The extra env vars a start may give, and how long each value may be.
+const MAX_ENV: usize = 20;
+const MAX_ENV_VALUE: usize = 4096;
+/// The prefix of every extra env var's name: callers can't set the script's own vars.
+const ENV_PREFIX: &str = "KANBAN_";
 const MAX_LIMIT: i64 = 500;
 
 /// The run's columns, with `$output` as the output (`x''` to leave it out).
@@ -158,6 +170,63 @@ struct StartBody {
     params: Option<Value>,
     #[serde(default)]
     wait_s: Option<u64>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    source_ref: Option<String>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+}
+
+impl StartBody {
+    /// What started the run, and its reference: `api` unless the caller says `kanban`.
+    fn source(&self) -> Result<(Source, Option<String>), ApiError> {
+        let source = match self.source.as_deref() {
+            None | Some("api") => Source::Api,
+            Some("kanban") => Source::Kanban,
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "source must be \"api\" or \"kanban\"".into(),
+                ));
+            }
+        };
+        let source_ref = self.source_ref.as_deref().map(str::trim);
+        if let Some(source_ref) = source_ref
+            && (source_ref.chars().count() > MAX_SOURCE_REF
+                || source_ref.chars().any(char::is_control))
+        {
+            return Err(ApiError::BadRequest(format!(
+                "source_ref must be at most {MAX_SOURCE_REF} characters on one line"
+            )));
+        }
+        let source_ref = source_ref.filter(|s| !s.is_empty()).map(str::to_owned);
+        Ok((source, source_ref))
+    }
+
+    /// The extra env vars, checked: a few `KANBAN_*` names with short values.
+    fn env(&self) -> Result<Vec<(String, String)>, ApiError> {
+        let env = self.env.clone().unwrap_or_default();
+        if env.len() > MAX_ENV {
+            return Err(ApiError::BadRequest(format!(
+                "env can have at most {MAX_ENV} variables"
+            )));
+        }
+        for (name, value) in &env {
+            if !name.starts_with(ENV_PREFIX) || !scripts::valid_env_name(name) {
+                return Err(ApiError::BadRequest(format!(
+                    "env: {name:?} isn't allowed: only {ENV_PREFIX}* variable names"
+                )));
+            }
+            if value.len() > MAX_ENV_VALUE || value.contains('\0') {
+                return Err(ApiError::BadRequest(format!(
+                    "env: {name} must be at most {MAX_ENV_VALUE} bytes, without NUL"
+                )));
+            }
+        }
+        Ok(env.into_iter().collect())
+    }
 }
 
 async fn start_run(
@@ -173,6 +242,16 @@ async fn start_run(
             "wait_s can be at most {MAX_WAIT_S}"
         )));
     }
+    if let Some(timeout_s) = body.timeout_s
+        && !(1..=scripts::MAX_TIMEOUT_S).contains(&timeout_s)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "timeout_s must be 1 to {}",
+            scripts::MAX_TIMEOUT_S
+        )));
+    }
+    let (source, source_ref) = body.source()?;
+    let env = body.env()?;
     let params = match body.params {
         None | Some(Value::Null) => json!({}),
         Some(params) => params,
@@ -184,9 +263,10 @@ async fn start_run(
             params,
             user_id: user.id,
             username: user.name,
-            source: Source::Api,
-            source_ref: None,
-            env: Vec::new(),
+            source,
+            source_ref,
+            env,
+            timeout_s: body.timeout_s,
         })
         .await?;
     if wait_s > 0 {

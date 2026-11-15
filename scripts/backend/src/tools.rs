@@ -332,6 +332,7 @@ async fn run(state: &AppState, user: &User, name: &str, value: Value) -> Result<
                     source: Source::Tool,
                     source_ref: None,
                     env: Vec::new(),
+                    timeout_s: None,
                 })
                 .await
                 .map_err(reason)?;

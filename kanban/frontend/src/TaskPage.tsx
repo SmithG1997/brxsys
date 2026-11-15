@@ -13,6 +13,7 @@ import {
   Pencil,
   Plus,
   SquareArrowOutUpRight,
+  Terminal,
   Trash2,
   X,
 } from '@brxsys/ui-kit/icons'
@@ -677,6 +678,8 @@ function RunItem({ run, onStop }: { run: Run; onStop: () => void }) {
 function StepRow({ step }: { step: RunStep }) {
   const session =
     step.session_id !== null && step.agent && !step.session_removed ? `/pages/${step.agent}/#${step.session_id}` : null
+  // A script step has a run in the scripts package rather than a session.
+  const scriptRun = step.kind === 'script' && step.script_package && step.script_run_id !== null ? `/pages/${step.script_package}/#/runs/${step.script_run_id}` : null
   return (
     <div className="run-step">
       <span className={cx('step-dot', `bx-tone-${stepTone[step.status]}`)} aria-hidden />
@@ -698,6 +701,12 @@ function StepRow({ step }: { step: RunStep }) {
         </a>
       ) : (
         step.session_id !== null && <span className="step-session step-session--gone">{step.session_id}</span>
+      )}
+      {scriptRun && (
+        <a className="step-session" href={scriptRun} target="_top" title={`Open the script's run ${step.script_run_id}`}>
+          <Terminal aria-hidden />
+          {step.script_run_id}
+        </a>
       )}
       {step.summary && <p className="step-summary">{step.summary}</p>}
     </div>

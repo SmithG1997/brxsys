@@ -188,7 +188,7 @@ export function sourceLabel(run: Pick<Run, 'source' | 'source_ref'>): string {
     case 'schedule':
       return run.source_ref ? `Schedule #${run.source_ref}` : 'Schedule'
     case 'kanban':
-      return run.source_ref ? `Kanban (${run.source_ref})` : 'Kanban'
+      return run.source_ref ? `Kanban step #${run.source_ref}` : 'Kanban'
     default:
       return run.source_ref ? `${run.source} (${run.source_ref})` : run.source
   }

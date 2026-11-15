@@ -5,6 +5,13 @@
 //! kanban's `automation-step` skill (see `skills.rs`), and reports how the step went over HTTP with
 //! the step's token (`POST /api/steps/{id}/finish`); the run goes on along that output.
 //!
+//! A script step is a run of a script in the scripts package instead (see `scripts.rs`), started
+//! for the same user as soon as the run reaches it: script steps don't wait in the queue, don't
+//! count against the limits and have no round limit. The automations ask the scripts package about
+//! its run every few seconds, so a restart of either package loses nothing; exit 0 goes on along
+//! `success`, anything else (or a run that's gone) along `failure`, with the run's status, exit code
+//! and the end of its output as the step's report.
+//!
 //! Runs and steps are kept however they end, a step that ran again in a loop as a step of its
 //! own; only the sessions go, when their task is closed (moved to a done column) or deleted.
 //!
@@ -21,7 +28,8 @@
 //!   ends that branch. A run whose branches have all ended succeeds.
 //! - A move node ends the run and moves the task, which starts the next column's pipeline; a fail
 //!   node ends it and flags the task. Either stops the run's other branches.
-//! - The task leaving the column some other way stops the run, keeping its sessions.
+//! - The task leaving the column some other way stops the run, keeping its sessions. A run that
+//!   ends stops its script steps' runs.
 //!
 //! Joins: a link into a join is either one that can arrive before the join ever went on (its
 //! source is reachable from the start without passing the join), or one that comes round a loop
@@ -71,6 +79,7 @@ use crate::{
     error::ApiError,
     events::{Change, Event, NewEvent},
     pipelines::{self, Node, Pipeline},
+    scripts::{ScriptRun, Scripts, StartRun},
     settings, skills, tasks,
     user::User,
 };
@@ -81,6 +90,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 const MAX_TITLE: usize = 200;
 /// What the agent's summary is cut to.
 pub const MAX_SUMMARY: usize = 5_000;
+/// How much of a script run's output goes into its step's report: the end of it.
+const SCRIPT_OUTPUT: usize = 4_096;
 /// How many times the watchdog nudges a step, unless its node says.
 const DEFAULT_NUDGES: i64 = 3;
 /// How long the watchdog waits after a session's error before it tells it to go on, by how many
@@ -103,6 +114,7 @@ macro_rules! active {
 
 pub struct Automations {
     pub agent: Agent,
+    pub scripts: Scripts,
     /// The kanban's package name, as the agent knows its skills by it.
     package: String,
     lock: Mutex<()>,
@@ -151,6 +163,14 @@ struct Queued {
     column_position: i64,
     task_position: i64,
     in_flight: bool,
+}
+
+/// A script step whose run goes on, with the run's id once it started.
+#[derive(FromRow)]
+struct ScriptStep {
+    #[sqlx(flatten)]
+    step: Step,
+    script_run_id: Option<i64>,
 }
 
 /// A step being reported, with what the report is checked against.
@@ -219,10 +239,15 @@ pub struct StepView {
     node_id: i64,
     name: String,
     round: i64,
+    /// `agent` or `script`.
+    kind: String,
     status: String,
     agent: Option<String>,
     session_id: Option<i64>,
     session_removed: bool,
+    /// The scripts package and its run, for a script step.
+    script_package: Option<String>,
+    script_run_id: Option<i64>,
     summary: String,
     /// How many times the watchdog nudged it.
     nudges: i64,
@@ -250,9 +275,10 @@ impl Run {
 }
 
 impl Automations {
-    pub fn new(agent: Agent, package: String) -> Self {
+    pub fn new(agent: Agent, scripts: Scripts, package: String) -> Self {
         Self {
             agent,
+            scripts,
             package,
             lock: Mutex::new(()),
         }
@@ -269,7 +295,7 @@ impl Automations {
                         return;
                     }
                 }
-                _ = check.tick() => state.automations.check_agents(&state).await,
+                _ = check.tick() => state.automations.check_steps(&state).await,
             }
             state.automations.catch_up(&state).await;
         }
@@ -492,6 +518,9 @@ impl Automations {
         let node = run.node(node_id)?;
         match node.kind.as_str() {
             "agent" => self.queue(state, run, &node).await,
+            // A script that can't start goes on along its failure at once, maybe to more nodes:
+            // boxed, as it recurses.
+            "script" => Box::pin(self.run_script(state, run, &node)).await,
             "join" => {
                 if self.join(state, run, &node, from, port).await? {
                     // Joins lead on to more nodes, maybe other joins: boxed, as it recurses.
@@ -635,10 +664,10 @@ impl Automations {
         if queued.is_empty() {
             return Ok(());
         }
-        // The tasks whose sessions run (or wait), one for each.
+        // The tasks whose sessions run (or wait), one for each. Script steps don't count.
         let sessions: Vec<i64> = sqlx::query_scalar(
             "SELECT r.task_id FROM run_steps s JOIN runs r ON r.id = s.run_id
-             WHERE s.status IN ('running', 'waiting')",
+             WHERE s.status IN ('running', 'waiting') AND s.kind = 'agent'",
         )
         .fetch_all(&mut *conn)
         .await?;
@@ -882,6 +911,22 @@ impl Automations {
             )));
         }
         let run = load_run(&state.db, step.run_id).await?;
+        let status = self.complete(state, &run, &step, success, summary).await?;
+        Ok(format!(
+            "Reported: {status}. The automation goes on from here; you're done."
+        ))
+    }
+
+    /// A step that's going on has ended: it's kept with its summary, and the run goes on along
+    /// its output. Its status.
+    async fn complete(
+        &self,
+        state: &AppState,
+        run: &Run,
+        step: &Step,
+        success: bool,
+        summary: &str,
+    ) -> Result<&'static str, ApiError> {
         let status = if success { "succeeded" } else { "failed" };
         let summary: String = summary.trim().chars().take(MAX_SUMMARY).collect();
         let mut change = Change::begin(state, &run.user()).await?;
@@ -896,14 +941,111 @@ impl Automations {
         .execute(change.conn())
         .await?;
         let said = format!("“{}” {}", step.name, status);
-        record_step(&mut change, &run, &step, &said).await?;
+        record_step(&mut change, run, step, &said).await?;
         change.commit(state).await?;
         let port = if success { "success" } else { "failure" };
-        self.go_on(state, &run, step.node_id, port).await?;
+        self.go_on(state, run, step.node_id, port).await?;
         self.settle(state, run.id).await?;
-        Ok(format!(
-            "Reported: {status}. The automation goes on from here; you're done."
-        ))
+        Ok(status)
+    }
+
+    /// Starts a script step at once (see the module's docs): a run of its script for the run's
+    /// user, with the params' placeholders filled in and the step's ids in its env.
+    async fn run_script(&self, state: &AppState, run: &Run, node: &Node) -> Result<(), ApiError> {
+        let rounds: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM run_steps WHERE run_id = ? AND node_id = ?")
+                .bind(run.id)
+                .bind(node.id)
+                .fetch_one(&state.db)
+                .await?;
+        let step_id: i64 = sqlx::query_scalar(
+            "INSERT INTO run_steps (run_id, node_id, name, round, kind, status, script_package,
+                 started_at)
+             VALUES (?, ?, ?, ?, 'script', 'running', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             RETURNING id",
+        )
+        .bind(run.id)
+        .bind(node.id)
+        .bind(&node.name)
+        .bind(rounds + 1)
+        .bind(&self.scripts.package)
+        .fetch_one(&state.db)
+        .await?;
+        let step = Step {
+            id: step_id,
+            run_id: run.id,
+            node_id: node.id,
+            name: node.name.clone(),
+            status: "running".into(),
+            session_id: None,
+        };
+        let mut conn = state.db.acquire().await?;
+        let task = tasks::find(&mut conn, run.task_id).await?;
+        drop(conn);
+        let fill = [
+            ("{task.id}", task.id.to_string()),
+            ("{task.title}", task.title.clone()),
+            ("{board.id}", task.board_id.to_string()),
+            ("{column.id}", task.column_id.to_string()),
+            ("{run.id}", run.id.to_string()),
+            ("{step.id}", step_id.to_string()),
+        ];
+        let params = fill_placeholders(&node.config["params"], &fill);
+        let script = node.config["script"].as_str().unwrap_or_default();
+        let started = self
+            .scripts
+            .start(
+                run.user_id,
+                StartRun {
+                    script,
+                    params: &params,
+                    timeout_s: node.config["timeout_s"].as_i64(),
+                    step_id,
+                    env: vec![
+                        ("KANBAN_TASK_ID", task.id.to_string()),
+                        ("KANBAN_RUN_ID", run.id.to_string()),
+                        ("KANBAN_STEP_ID", step_id.to_string()),
+                    ],
+                },
+            )
+            .await;
+        let started = match started {
+            Ok(started) => started,
+            Err(err) => {
+                let summary = format!("couldn't start the script “{script}”: {err}");
+                self.complete(state, run, &step, false, &summary).await?;
+                return Ok(());
+            }
+        };
+        let mut change = Change::begin(state, &run.user()).await?;
+        sqlx::query("UPDATE run_steps SET script_run_id = ? WHERE id = ?")
+            .bind(started.id)
+            .bind(step_id)
+            .execute(change.conn())
+            .await?;
+        let said = format!("started “{}” (script run {})", step.name, started.id);
+        record_step(&mut change, run, &step, &said).await?;
+        change.commit(state).await?;
+        // It may have failed already, e.g. its script.yml is broken.
+        if started.ended() {
+            self.script_ended(state, run, &step, &started).await?;
+        }
+        Ok(())
+    }
+
+    /// A script step's run has ended: the step goes on along its output, with the run as its
+    /// report.
+    async fn script_ended(
+        &self,
+        state: &AppState,
+        run: &Run,
+        step: &Step,
+        script_run: &ScriptRun,
+    ) -> Result<(), ApiError> {
+        let success = script_run.status == "succeeded";
+        self.complete(state, run, step, success, &script_report(script_run))
+            .await?;
+        Ok(())
     }
 
     /// Ends a run once nothing of it is going on any more: all its branches have ended.
@@ -953,6 +1095,19 @@ impl Automations {
                 && let Err(err) = self.agent.stop(run.user_id, session).await
             {
                 tracing::warn!(session, %err, "couldn't stop an agent");
+            }
+        }
+        let script_runs: Vec<i64> = sqlx::query_scalar(concat!(
+            "SELECT script_run_id FROM run_steps
+             WHERE run_id = ? AND script_run_id IS NOT NULL AND status IN ",
+            active!()
+        ))
+        .bind(run_id)
+        .fetch_all(&state.db)
+        .await?;
+        for script_run in script_runs {
+            if let Err(err) = self.scripts.stop(run.user_id, script_run).await {
+                tracing::warn!(script_run, %err, "couldn't stop a script's run");
             }
         }
 
@@ -1057,15 +1212,62 @@ impl Automations {
         Ok(())
     }
 
-    /// Asks the agent about the sessions of steps that run or wait: one that stopped without
-    /// reporting waits, and the watchdog may nudge it; one that's going again runs, and one
-    /// that's gone stops its step.
-    async fn check_agents(&self, state: &AppState) {
+    /// Checks on the steps going on: the agents' sessions, and the scripts' runs.
+    pub async fn check_steps(&self, state: &AppState) {
         let _lock = self.lock.lock().await;
         if let Err(err) = self.check(state).await {
             tracing::error!(?err, "automations couldn't check on the agents");
         }
+        if let Err(err) = self.check_scripts(state).await {
+            tracing::error!(?err, "automations couldn't check on the scripts");
+        }
         self.act(state).await;
+    }
+
+    /// Asks the scripts package about the runs of script steps going on: one that has ended
+    /// finishes its step, and one the package doesn't know fails it.
+    async fn check_scripts(&self, state: &AppState) -> Result<(), ApiError> {
+        let steps: Vec<ScriptStep> = sqlx::query_as(
+            "SELECT id, run_id, node_id, name, status, session_id, script_run_id FROM run_steps
+             WHERE kind = 'script' AND status = 'running'",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        for ScriptStep {
+            step,
+            script_run_id,
+        } in steps
+        {
+            let run = load_run(&state.db, step.run_id).await?;
+            // An earlier step may have ended the run.
+            if run.status != "running" {
+                continue;
+            }
+            // Starting it and keeping its run's id happen under the lock this holds too, so only
+            // a restart in between leaves a step without one.
+            let Some(script_run_id) = script_run_id else {
+                let summary = "the kanban restarted while starting the script, so its run is lost";
+                self.complete(state, &run, &step, false, summary).await?;
+                continue;
+            };
+            match self.scripts.run(run.user_id, script_run_id).await {
+                Ok(Some(script_run)) if script_run.ended() => {
+                    self.script_ended(state, &run, &step, &script_run).await?;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let summary = format!(
+                        "script run {script_run_id} is lost: {} says it doesn't exist",
+                        self.scripts.package
+                    );
+                    self.complete(state, &run, &step, false, &summary).await?;
+                }
+                Err(err) => {
+                    tracing::debug!(script_run_id, %err, "couldn't ask the scripts package");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn check(&self, state: &AppState) -> Result<(), ApiError> {
@@ -1314,6 +1516,51 @@ fn duration(seconds: f64) -> String {
     }
 }
 
+/// The params with the placeholders in their strings filled in, at any depth.
+fn fill_placeholders(value: &serde_json::Value, fill: &[(&str, String)]) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => Value::String(
+            fill.iter()
+                .fold(text.clone(), |text, (name, with)| text.replace(name, with)),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| fill_placeholders(item, fill))
+                .collect(),
+        ),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, item)| (key.clone(), fill_placeholders(item, fill)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// A script step's report: how its run ended, and the end of its output.
+fn script_report(run: &ScriptRun) -> String {
+    let mut report = format!("Script run {} {}", run.id, run.status.replace('_', " "));
+    if let Some(code) = run.exit_code {
+        report += &format!(", exit code {code}");
+    }
+    if let Some(error) = run.error.as_deref().filter(|error| !error.is_empty()) {
+        report += &format!(": {error}");
+    }
+    let output = run.output.as_deref().unwrap_or_default().trim_end();
+    if !output.is_empty() {
+        let mut start = output.len().saturating_sub(SCRIPT_OUTPUT);
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        let cut = if start > 0 { "…" } else { "" };
+        report += &format!("\n\nOutput:\n{cut}{}", &output[start..]);
+    }
+    report
+}
+
 fn name_of(pipeline: &Pipeline, id: i64) -> String {
     pipeline
         .nodes
@@ -1353,6 +1600,67 @@ pub fn router() -> Router<AppState> {
         .route("/runs/{id}/stop", post(stop))
         .route("/steps/{id}/finish", post(finish))
         .route("/tasks/{id}/flag", delete(clear_flag))
+        .route("/scripts", get(scripts_to_pick))
+}
+
+/// The scripts a script step can run, for the pipeline editor's picker: the scripts package's
+/// list as the user sees it. `available` is false when the package isn't there (or can't be
+/// reached), and the editor takes a script's name as text then.
+#[derive(Serialize)]
+struct ScriptsToPick {
+    package: String,
+    available: bool,
+    scripts: Vec<ScriptToPick>,
+    /// What the params' strings may say, filled in as the step starts.
+    placeholders: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ScriptToPick {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// What's wrong with it; it can't run until that's fixed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_s: Option<i64>,
+}
+
+async fn scripts_to_pick(
+    user: User,
+    State(state): State<AppState>,
+) -> Result<Json<ScriptsToPick>, ApiError> {
+    let scripts = &state.automations.scripts;
+    let listed = match user.id {
+        Some(id) => scripts.list(id).await,
+        None => Err("only a user can list the scripts".into()),
+    };
+    let text = |script: &serde_json::Value, key: &str| script[key].as_str().map(str::to_owned);
+    let (available, list, error) = match listed {
+        Ok(Some(list)) => (true, list, None),
+        Ok(None) => (false, Vec::new(), None),
+        Err(err) => (false, Vec::new(), Some(err)),
+    };
+    Ok(Json(ScriptsToPick {
+        package: scripts.package.clone(),
+        available,
+        scripts: list
+            .iter()
+            .filter_map(|script| {
+                Some(ScriptToPick {
+                    name: text(script, "name")?,
+                    description: text(script, "description"),
+                    error: text(script, "error"),
+                    timeout_s: script["timeout_s"].as_i64(),
+                })
+            })
+            .collect(),
+        placeholders: pipelines::PLACEHOLDERS,
+        error,
+    }))
 }
 
 /// The task's runs, newest first, with their steps.
@@ -1369,8 +1677,9 @@ pub async fn runs_of_task(
     .fetch_all(&mut *conn)
     .await?;
     let steps: Vec<StepView> = sqlx::query_as(
-        "SELECT s.id, s.run_id, s.node_id, s.name, s.round, s.status, s.agent, s.session_id,
-             s.session_removed, s.summary, s.nudges, s.created_at, s.started_at, s.ended_at
+        "SELECT s.id, s.run_id, s.node_id, s.name, s.round, s.kind, s.status, s.agent,
+             s.session_id, s.session_removed, s.script_package, s.script_run_id, s.summary,
+             s.nudges, s.created_at, s.started_at, s.ended_at
          FROM run_steps s JOIN runs r ON r.id = s.run_id
          WHERE r.task_id = ? ORDER BY s.id",
     )
@@ -1544,6 +1853,9 @@ pub async fn flag_userless(
 
 #[cfg(test)]
 mod queue_tests;
+
+#[cfg(test)]
+mod script_tests;
 
 #[cfg(test)]
 mod watchdog_tests;

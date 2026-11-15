@@ -4,7 +4,7 @@ Each column of a board can have a **pipeline**: a graph of nodes that runs when 
 column. Each run is kept with its steps. Use the API with the `brx_request` tool as in the
 `{{package}}/boards` skill (`$K` stands for `/api`).
 
-A run's steps are agent sessions of a user: the user the move or create that started it was made
+A run's steps are agent sessions or script runs of a user: the user the move or create that started it was made
 for, and a pipeline's own move goes on as its run's user. A move without a user (a package's key,
 e.g. `curl` from a VM) starts no run and flags the task instead, even when the task ran before.
 
@@ -20,6 +20,7 @@ saved. Edges are `{from, port, to}`, with node ids.
 |---|---|---|
 | `start` | `next` | Exactly one per pipeline. Nothing links into it. |
 | `agent` | `success`, `failure` | `prompt`, `model` (`""`), `approvals` (`relaxed`), `max_rounds` (3, 1–20), `max_nudges` (3, 0–10), `color` (`accent`), `icon` (`bot`). It needs a `name`. |
+| `script` | `success`, `failure` | `script` (required), `params` (`{}`), `timeout_s` (null, 1–3600), `color` (`accent`), `icon` (`terminal`). Its `name` defaults to the script's. |
 | `join` | `next` | `mode`: `all` (default) or `any`. |
 | `move` | none | `outcome`: `success` (default) or `failure`. `target_column_id` is a column on the same board, not this one. |
 | `fail` | none | Flags the task where it is. |
@@ -48,7 +49,29 @@ saved. Edges are `{from, port, to}`, with node ids.
   once all its branches have ended. A `failure` that leads nowhere fails the run and flags the
   task.
 - An output linked to several nodes goes on to all of them at once.
-- A loop must have an agent step in it.
+- A loop must have an agent step in it: script steps have no round limit, so a loop of joins and
+  scripts only is refused.
+
+## Script steps
+
+A `script` node runs a script of the scripts package (`GET $K/scripts` lists them as the run's
+user would see them, with the placeholders) instead of an agent session.
+
+- **Start:** as soon as the run reaches it, for the run's user (the script's `BRX_USER_ID`), with
+  the run's `source` `kanban` and `source_ref` the step's id. Script steps don't wait in the queue
+  and don't count against the agent limits.
+- **Params:** `params` is the script's params object. Its strings may say `{task.id}`,
+  `{task.title}`, `{board.id}`, `{column.id}`, `{run.id}` and `{step.id}`, filled in as the step
+  starts, e.g. `{"branch": "task-{task.id}"}`. The script also gets `KANBAN_TASK_ID`,
+  `KANBAN_RUN_ID` and `KANBAN_STEP_ID` in its environment.
+- **timeout_s** overrides the script's own timeout; null keeps it.
+- **Outcome:** exit 0 goes on along `success`. Anything else goes along `failure`: a non-zero
+  exit, a timeout, a stop, a script that couldn't start or is missing, or a run the scripts
+  package lost.
+- **Report:** the step's `summary` is the run's status, exit code and the last 4 KB of output.
+  The step has `kind` `script`, `script_package` and `script_run_id` (no session), and the task
+  page links to the run on the scripts page.
+- Stopping the run, or the task leaving the column, stops the script's run.
 
 ## Saving a pipeline
 
@@ -97,8 +120,9 @@ saved. Edges are `{from, port, to}`, with node ids.
 - **A run has:** `status` (`running`, `succeeded`, `failed` or `stopped`), a `reason`, the
   `column_name` it started in, the `username` whose sessions it uses, and `steps`.
 - **Each step has:** `name`, `round` (which time this step ran in the run), `status` (`queued`,
-  `running`, `waiting`, `succeeded`, `failed` or `stopped`), `session_id`, `session_removed` and
-  the agent's `summary`.
+  `running`, `waiting`, `succeeded`, `failed` or `stopped`), `kind` (`agent` or `script`),
+  `session_id`, `session_removed`, a script step's `script_package` and `script_run_id`, and the
+  `summary` (the agent's report, or the script run's status, exit code and output).
 - The task's `flag` (in `GET $K/tasks/<id>`) says why its last run failed.
 
 How to read a run:
@@ -107,7 +131,8 @@ How to read a run:
    model or couldn't be reached.
 2. Read the steps in order. A step `waiting` stopped without reporting, usually because its
    session asked the user something. It goes on once someone answers in that session.
-3. Read a step's session with `sessions_read` and its `session_id`, unless `session_removed` is
+3. A script step's run is at `/api/runs/<script_run_id>` of its `script_package`, with all of
+   its output. Read an agent step's session with `sessions_read` and its `session_id`, unless `session_removed` is
    true (closing the task deletes its sessions).
 4. A step that's `queued` is waiting for the agent limits (`GET $K/settings`): a free session
    in total or for its task, or, if its task isn't in flight yet, its turn among the board's

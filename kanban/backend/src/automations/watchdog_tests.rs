@@ -16,7 +16,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{AppState, agent::Agent, automations::Automations, events::Events};
+use crate::{AppState, agent::Agent, automations::Automations, events::Events, scripts::Scripts};
 
 /// The fake agent's sessions: what each one's status says, and the messages sent to them.
 #[derive(Default)]
@@ -100,7 +100,11 @@ impl Kanban {
             db,
             events: Events::new(),
             files: dir.path().to_path_buf().into(),
-            automations: Arc::new(Automations::new(Agent::at(&agent), "kanban".into())),
+            automations: Arc::new(Automations::new(
+                Agent::at(&agent),
+                Scripts::at("http://127.0.0.1:9"),
+                "kanban".into(),
+            )),
         };
         let mut kanban = Self {
             app: crate::api::router(state.clone()),
@@ -201,7 +205,7 @@ impl Kanban {
 
     /// The automations check on the agents, as they do every few seconds.
     async fn check(&self) {
-        self.state.automations.check_agents(&self.state).await;
+        self.state.automations.check_steps(&self.state).await;
     }
 
     /// The watchdog's messages so far.

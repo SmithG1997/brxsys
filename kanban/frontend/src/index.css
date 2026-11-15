@@ -2330,6 +2330,30 @@ body,
   max-width: 560px;
 }
 
+.pipe-fields--script {
+  grid-template-columns: minmax(0, 1fr) 180px;
+}
+
+.pipe-params {
+  min-height: 140px;
+  font-family: var(--bx-font-mono);
+  font-size: 13px;
+}
+
+.pipe-script-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  color: var(--bx-accent-text);
+  font-size: 12.5px;
+}
+
+.pipe-script-link .lucide {
+  width: 13px;
+  height: 13px;
+}
+
 .segmented button[aria-checked='true'] {
   background: var(--bx-surface);
   color: var(--bx-text);

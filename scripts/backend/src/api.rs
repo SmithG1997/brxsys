@@ -302,6 +302,7 @@ parameters:
                     ("EXTRA".into(), "yes".into()),
                     ("BRX_URL".into(), "http://elsewhere".into()),
                 ],
+                timeout_s: None,
             })
             .await
             .unwrap();
@@ -319,6 +320,63 @@ parameters:
         assert_eq!(run["source"], "kanban");
         assert_eq!(run["source_ref"], "step 12");
         assert_eq!(run["user_id"], 3);
+    }
+
+    #[tokio::test]
+    async fn the_api_takes_a_source_kanban_env_and_a_timeout() {
+        let api = Api::new().await;
+        api.script(
+            "step",
+            "image: alpine\ncommand: [env:KANBAN_TASK_ID env:KANBAN_STEP_ID sleep:5000]\ntimeout_s: 600\n",
+        );
+        let (status, run) = api
+            .call(
+                Method::POST,
+                "/scripts/step/runs",
+                Some(json!({
+                    "source": "kanban",
+                    "source_ref": "12",
+                    "env": {"KANBAN_TASK_ID": "7", "KANBAN_STEP_ID": "12"},
+                    "timeout_s": 1,
+                    "wait_s": 30,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{run}");
+        assert_eq!(run["status"], "timed_out");
+        assert_eq!(run["error"], "timed out after 1 s");
+        assert_eq!(lines(&run), ["KANBAN_TASK_ID=7", "KANBAN_STEP_ID=12"]);
+        assert_eq!(run["source"], "kanban");
+        assert_eq!(run["source_ref"], "12");
+
+        // Without them it's a start by hand, with the script's own timeout.
+        api.script("plain", "image: alpine\ncommand: [print:hi]\n");
+        let run = api.run("plain", json!({})).await;
+        assert_eq!(run["source"], "api");
+        assert_eq!(run["source_ref"], Value::Null);
+
+        let start = |body: Value| api.call(Method::POST, "/scripts/plain/runs", Some(body));
+        for (body, says) in [
+            (json!({"source": "tool"}), "source must be"),
+            (json!({"source_ref": "a\nb"}), "source_ref must be"),
+            (json!({"env": {"BRX_URL": "x"}}), "only KANBAN_*"),
+            (json!({"env": {"KANBAN_1-X": "x"}}), "only KANBAN_*"),
+            (
+                json!({"env": {"KANBAN_X": "x".repeat(5000)}}),
+                "at most 4096",
+            ),
+            (json!({"timeout_s": 0}), "timeout_s must be 1 to 3600"),
+            (json!({"timeout_s": 3601}), "timeout_s must be 1 to 3600"),
+        ] {
+            let (status, answer) = start(body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+            assert!(
+                answer["error"].as_str().unwrap().contains(says),
+                "{body}: {answer}"
+            );
+        }
+        let (status, _) = start(json!({"env": {"KANBAN_X": 1}})).await;
+        assert!(status.is_client_error());
     }
 
     #[tokio::test]
@@ -710,7 +768,10 @@ parameters:
             ("/scripts/hello/files/link", StatusCode::NOT_FOUND),
             ("/scripts/hello/files/nope.py", StatusCode::NOT_FOUND),
             ("/scripts/hello/files/lib", StatusCode::NOT_FOUND),
-            ("/scripts/hello/files/lib/%2E%2E/%2E%2E/secret", StatusCode::BAD_REQUEST),
+            (
+                "/scripts/hello/files/lib/%2E%2E/%2E%2E/secret",
+                StatusCode::BAD_REQUEST,
+            ),
             ("/scripts/alias/files", StatusCode::NOT_FOUND),
             ("/scripts/alias/files/script.yml", StatusCode::NOT_FOUND),
             ("/scripts/absent/files", StatusCode::NOT_FOUND),

@@ -258,6 +258,7 @@ impl Scheduler {
             source: Source::Schedule,
             source_ref: Some(source_ref),
             env: Vec::new(),
+            timeout_s: None,
         };
         match self.runner.start(start.clone()).await {
             Ok(_) => Ok(()),
