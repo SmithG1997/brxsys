@@ -377,6 +377,14 @@ parameters:
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = start("typed", json!({"params": {"n": 1}, "unknown": 1})).await;
         assert!(status.is_client_error());
+        // Too big for SCRIPT_PARAMS, though under the body limit.
+        let big = "x".repeat(crate::runner::MAX_PARAMS);
+        let (status, body) = start("typed", json!({"params": {"n": 1, "s": big}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"].as_str().unwrap().contains("over the limit"),
+            "{body}"
+        );
 
         let (status, body) = start("absent", json!({})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

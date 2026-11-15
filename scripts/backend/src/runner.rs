@@ -24,6 +24,9 @@ use crate::{
 pub const MAX_RUNNING: usize = 4;
 /// Pulling or building an image may take this long.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The most params a run takes, as JSON: they're also one env var (`SCRIPT_PARAMS`), and Linux
+/// refuses to start a program with an env var over 128 KB.
+pub const MAX_PARAMS: usize = 64 * 1024;
 /// How often a running run's output is saved.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// How often old runs are deleted (see [`prune`]).
@@ -181,14 +184,20 @@ impl Runner {
         });
     }
 
-    /// Starts a run, and answers its id. A script without a folder is a 404 and params its
-    /// schema refuses are a 400; a broken `script.yml` makes a run that failed at once, saying why.
+    /// Starts a run, and answers its id. A script without a folder is a 404, and params over
+    /// [`MAX_PARAMS`] or that its schema refuses are a 400; a broken `script.yml` makes a run that failed at once, saying why.
     pub async fn start(self: &Arc<Self>, start: Start) -> Result<i64, ApiError> {
         let script = scripts::load(&self.config.scripts_dir, &start.script)
             .await
             .ok_or_else(|| {
                 ApiError::NotFound(format!("there's no script named {:?}", start.script))
             })?;
+        let size = start.params.to_string().len();
+        if size > MAX_PARAMS {
+            return Err(ApiError::BadRequest(format!(
+                "params are {size} bytes as JSON, over the limit of {MAX_PARAMS}"
+            )));
+        }
         // A run that fails before it's queued has ended at once.
         let insert = |status: &'static str| {
             sqlx::query_scalar::<_, i64>(

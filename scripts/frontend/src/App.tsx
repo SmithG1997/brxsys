@@ -52,7 +52,7 @@ export default function App() {
             {scripts.map((script) => (
               <ListItem
                 key={script.name}
-                title={<Code>{script.name}</Code>}
+                title={<Code className="script-name">{script.name}</Code>}
                 description={script.error ?? script.description}
                 meta={script.error ? 'broken script.yml' : (script.image ?? script.build)}
                 muted={!!script.error}

@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -16,8 +17,9 @@ use bollard::{
     errors::Error as BollardError,
     models::{ContainerCreateBody, HostConfig, Mount, MountType, NetworkConnectRequest},
     query_parameters::{
-        AttachContainerOptions, BuildImageOptions, CreateImageOptions, KillContainerOptions,
-        ListContainersOptions, ListImagesOptions, RemoveContainerOptions, RemoveImageOptions,
+        AttachContainerOptions, BuildImageOptions, ContainerArchiveInfoOptions, CreateImageOptions,
+        KillContainerOptions, ListContainersOptions, ListImagesOptions, RemoveContainerOptions,
+        RemoveImageOptions,
     },
 };
 use futures_util::{StreamExt, future::BoxFuture};
@@ -47,12 +49,19 @@ const PIDS: i64 = 512;
 /// Runs don't run as root, so the files they write in the shared folder belong to the same user
 /// as everyone else's there (the system's default uid).
 const RUN_USER: &str = "1000:1000";
+/// Runs the command with its stderr going into its stdout, so the two come in order: Docker reads
+/// them from two pipes, and the order between those is lost.
+const MERGE_SHELL: &str = "/bin/sh";
+const MERGE_SCRIPT: &str = "exec \"$@\" 2>&1";
 
 pub struct Docker {
     client: bollard::Docker,
     shared: Mount,
     networks: Vec<String>,
     owner: String,
+    /// One lock per image being pulled or script being built, so runs that start together wait
+    /// for the first one's image instead of making it at the same time.
+    preparing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Docker {
@@ -113,7 +122,18 @@ impl Docker {
             shared,
             networks,
             owner: format!("{system}/{package}"),
+            preparing: Mutex::default(),
         })
+    }
+
+    /// The lock for making one image: held while it's pulled or built.
+    fn preparing(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        self.preparing
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone()
     }
 
     async fn pull(&self, image: &str, output: &Output) -> Result<String, String> {
@@ -245,13 +265,22 @@ impl Docker {
         }
     }
 
-    async fn create(&self, launch: &Launch) -> Result<String, BollardError> {
-        let (program, args) = launch.command.split_first().expect("a command isn't empty");
+    /// Creates the run's container. With `merge`, its command runs under [`MERGE_SHELL`] with
+    /// stderr into stdout.
+    async fn create(&self, launch: &Launch, merge: bool) -> Result<String, BollardError> {
+        // The command is the whole command line, whatever the image's entrypoint is.
+        let (entrypoint, cmd) = if merge {
+            let mut cmd = vec!["-c".to_owned(), MERGE_SCRIPT.into(), "sh".into()];
+            cmd.extend(launch.command.iter().cloned());
+            (MERGE_SHELL.to_owned(), cmd)
+        } else {
+            let (program, args) = launch.command.split_first().expect("a command isn't empty");
+            (program.clone(), args.to_vec())
+        };
         let body = ContainerCreateBody {
             image: Some(launch.image.clone()),
-            // The command is the whole command line, whatever the image's entrypoint is.
-            entrypoint: Some(vec![program.clone()]),
-            cmd: Some(args.to_vec()),
+            entrypoint: Some(vec![entrypoint]),
+            cmd: Some(cmd),
             env: Some(launch.env.clone()),
             working_dir: Some(launch.workdir.clone()),
             user: Some(RUN_USER.into()),
@@ -291,6 +320,33 @@ impl Docker {
             }
         }
         Ok(id)
+    }
+
+    /// Creates the run's container with stderr merged into stdout when the image has a shell
+    /// for it, without otherwise (e.g. a distroless image), saying so in the output.
+    async fn create_merged(
+        &self,
+        launch: &Launch,
+        output: &Output,
+    ) -> Result<String, BollardError> {
+        let id = self.create(launch, true).await?;
+        let shell = self
+            .client
+            .get_container_archive_info(
+                &id,
+                Some(ContainerArchiveInfoOptions {
+                    path: MERGE_SHELL.into(),
+                }),
+            )
+            .await;
+        if shell.is_ok() {
+            return Ok(id);
+        }
+        self.remove(&id).await;
+        output.line(&format!(
+            "The image has no {MERGE_SHELL}: stdout and stderr may come out of order."
+        ));
+        self.create(launch, false).await
     }
 
     /// Attaches to the created container, starts it, feeds it stdin and copies its output until
@@ -382,8 +438,16 @@ impl Engine for Docker {
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             match &script.image {
-                Image::Pull(image) => self.pull(image, output).await,
-                Image::Build(dockerfile) => self.build(script, dockerfile, output).await,
+                Image::Pull(image) => {
+                    let lock = self.preparing(format!("pull {}", with_tag(image)));
+                    let _making = lock.lock().await;
+                    self.pull(image, output).await
+                }
+                Image::Build(dockerfile) => {
+                    let lock = self.preparing(format!("build {}", script.name));
+                    let _making = lock.lock().await;
+                    self.build(script, dockerfile, output).await
+                }
             }
         })
     }
@@ -395,7 +459,7 @@ impl Engine for Docker {
         stop: BoxFuture<'a, ()>,
     ) -> BoxFuture<'a, Result<i64, String>> {
         Box::pin(async move {
-            let id = self.create(&launch).await.map_err(|err| {
+            let id = self.create_merged(&launch, output).await.map_err(|err| {
                 format!("couldn't create the container: {}", docker_message(&err))
             })?;
             let finished = self.attach_and_wait(&id, launch.stdin, output);
