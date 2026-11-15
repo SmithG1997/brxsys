@@ -30,7 +30,7 @@ export function SubagentPanel({
   // The parent's run hears of it first; the list may be a few seconds old.
   const liveRunning = live?.status === 'running' || live?.status === 'waiting_for_approval'
   const running = session.running || liveRunning
-  const { messages, error, run, outdated } = useSessionRun(session.id, {
+  const { messages, error, hasMore, loadingOlder, olderError, loadOlder, run, outdated } = useSessionRun(session.id, {
     running,
     updatedAt: session.updated_at,
   })
@@ -89,6 +89,10 @@ export function SubagentPanel({
         key={session.id}
         messages={messages}
         error={error}
+        hasMore={hasMore}
+        loadingOlder={loadingOlder}
+        olderError={olderError}
+        onLoadOlder={loadOlder}
         pending={null}
         reply={following ? (run?.reply ?? null) : null}
         runError={outdated ? null : (run?.error ?? null)}

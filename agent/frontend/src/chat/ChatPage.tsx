@@ -270,6 +270,10 @@ export function ChatPage() {
   const {
     messages,
     error: loadMessagesError,
+    hasMore,
+    loadingOlder,
+    olderError,
+    loadOlder,
     run: activeRun,
     runs,
     outdated,
@@ -568,6 +572,10 @@ export function ChatPage() {
             key={active ?? 'new'}
             messages={messages}
             error={loadMessagesError}
+            hasMore={hasMore}
+            loadingOlder={loadingOlder}
+            olderError={olderError}
+            onLoadOlder={loadOlder}
             pending={pending && pending.session === active ? pending.text : null}
             reply={activeRun?.running ? activeRun.reply : null}
             runError={outdated ? null : (activeRun?.error ?? null)}

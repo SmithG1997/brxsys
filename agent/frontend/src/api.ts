@@ -143,6 +143,19 @@ export type Message = {
   created_at: string
 }
 
+/** A page of a session's messages, oldest first. */
+export type MessagePage = {
+  messages: Message[]
+  /** Whether the range asked for has older messages than the page. */
+  has_more: boolean
+}
+
+/** Which page of a session's messages: the `limit` newest below `before` and above `after`. */
+export type PageRange = { before?: number; after?: number; limit?: number }
+
+/** How many messages a page has, unless the call says (the API's default). */
+export const PAGE_SIZE = 50
+
 /** What a run sends while it answers (see `runs.rs`). */
 export type RunEvent =
   /** The run compacts the session rather than answering: it ends with the stored summary. A run
@@ -311,7 +324,16 @@ export const api = {
    * whether there are any. */
   providers: () => request<Provider[]>('providers'),
 
+  /** Every message of the session. */
   messages: (sessionId: number) => request<Message[]>(`sessions/${sessionId}/messages`),
+  /** A page of the session's messages: the newest ones in the range. A page doesn't start with
+   * the results of calls whose reply is before it, so it can be longer than `limit`. */
+  messagePage: (sessionId: number, { before, after, limit = PAGE_SIZE }: PageRange = {}) => {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (before !== undefined) query.set('before', String(before))
+    if (after !== undefined) query.set('after', String(after))
+    return request<MessagePage>(`sessions/${sessionId}/messages?${query}`)
+  },
   /** Sends a message with the model, and follows the run that answers it. */
   send: async (sessionId: number, text: string, model: ModelChoice, { signal, onActivity }: StreamOptions = {}) =>
     runEvents(
