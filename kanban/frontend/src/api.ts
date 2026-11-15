@@ -109,25 +109,39 @@ export type RunStatus = 'running' | 'succeeded' | 'failed' | 'stopped'
 /** queued: waits for a free agent; waiting: its agent stopped without reporting (e.g. asks). */
 export type StepStatus = 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'stopped'
 
-/** An agent step of a run: one round of a pipeline node, with its session in the agent. */
+/** A step of a run: one round of a pipeline node, with its session in the agent, or its run in the scripts package. */
 export type RunStep = {
   id: number
   run_id: number
   node_id: number
   name: string
   round: number
+  kind: 'agent' | 'script'
   status: StepStatus
   /** The agent package, once started. */
   agent: string | null
   session_id: number | null
   /** The session was deleted from the agent (the task was closed). */
   session_removed: boolean
+  /** A script step's scripts package and run, once started. */
+  script_package: string | null
+  script_run_id: number | null
   summary: string
   /** How many times the watchdog told it to go on. */
   nudges: number
   created_at: string
   started_at: string | null
   ended_at: string | null
+}
+
+/** The scripts a script step can run, from the scripts package; `available` is false when it isn't there. */
+export type ScriptsToPick = {
+  package: string
+  available: boolean
+  scripts: { name: string; description?: string; error?: string; timeout_s?: number }[]
+  /** What the params' strings may say, filled in as the step starts. */
+  placeholders: string[]
+  error?: string
 }
 
 /** A run of a column's pipeline for a task. */
@@ -148,7 +162,7 @@ export type Tree = { folders: Folder[]; boards: Board[] }
 export type BoardView = { board: Board; columns: Column[]; types: TaskType[]; tasks: TaskCard[] }
 
 /** What a pipeline's node is: where a run starts, an agent step, a join of links, or an end. */
-export type NodeKind = 'start' | 'agent' | 'join' | 'move' | 'fail'
+export type NodeKind = 'start' | 'agent' | 'script' | 'join' | 'move' | 'fail'
 
 /** What a node has set for its kind; the backend fills in every field of the kind. */
 export type NodeConfig = {
@@ -163,6 +177,10 @@ export type NodeConfig = {
   max_rounds?: number
   /** How many times the watchdog may tell a step that stopped without reporting to go on; 0 is off. */
   max_nudges?: number
+  /** Script steps: the script's name, its params (strings may hold placeholders) and a timeout overriding the script's. */
+  script?: string
+  params?: Record<string, unknown>
+  timeout_s?: number | null
   /** Join: go on when all links coming in have arrived, or any one. */
   mode?: 'all' | 'any'
   /** Move: whether the run ends as succeeded or failed. */
@@ -299,6 +317,7 @@ export const api = {
   stopRun: (id: number) => post<void>(`runs/${id}/stop`),
   clearFlag: (taskId: number) => del(`tasks/${taskId}/flag`),
 
+  scripts: () => request<ScriptsToPick>('scripts'),
   pipelines: (boardId: number) => request<Pipeline[]>(`boards/${boardId}/pipelines`),
   savePipeline: (columnId: number, pipeline: PipelineInput) =>
     request<Pipeline>(`columns/${columnId}/pipeline`, { method: 'PUT', json: pipeline }),

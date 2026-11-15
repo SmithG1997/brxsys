@@ -48,7 +48,9 @@ mod tests {
 
     use std::sync::Arc;
 
-    use crate::{AppState, agent::Agent, automations::Automations, events::Events};
+    use crate::{
+        AppState, agent::Agent, automations::Automations, events::Events, scripts::Scripts,
+    };
 
     struct Api {
         app: axum::Router,
@@ -66,6 +68,7 @@ mod tests {
                 // Nothing answers there: no test here gets as far as an agent.
                 automations: Arc::new(Automations::new(
                     Agent::at("http://127.0.0.1:9"),
+                    Scripts::at("http://127.0.0.1:9"),
                     "kanban".into(),
                 )),
             };

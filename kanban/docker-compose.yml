@@ -40,6 +40,11 @@ services:
       AGENT_PACKAGE: ${AGENT_PACKAGE:-dev_agent}
       AGENT_SYSTEM_URL: ${AGENT_SYSTEM_URL:-}
       AGENT_SYSTEM_TOKEN: ${AGENT_SYSTEM_TOKEN:-}
+      # The scripts package that runs the script steps, found the same way: by default the
+      # system's `scripts`; SCRIPTS_SYSTEM_URL/TOKEN reach another system's, as for the agent.
+      SCRIPTS_PACKAGE: ${SCRIPTS_PACKAGE:-scripts}
+      SCRIPTS_SYSTEM_URL: ${SCRIPTS_SYSTEM_URL:-}
+      SCRIPTS_SYSTEM_TOKEN: ${SCRIPTS_SYSTEM_TOKEN:-}
       # The remote system it's also tunnelled into, if any: its pages are registered there too.
       BRXSYS_DEV_REMOTE_URL: ${BRXSYS_REMOTE_URL:-}
       BRXSYS_DEV_REMOTE_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}

@@ -40,8 +40,7 @@ pub enum Source {
     /// The agent's tools.
     Tool,
     Schedule,
-    // The kanban's script steps (a later task).
-    #[allow(dead_code)]
+    /// The kanban's script steps.
     Kanban,
 }
 
@@ -69,6 +68,8 @@ pub struct Start {
     pub source_ref: Option<String>,
     /// Extra env vars, over the script's own; they can't override the runner's.
     pub env: Vec<(String, String)>,
+    /// Overrides the script's own `timeout_s`.
+    pub timeout_s: Option<u64>,
 }
 
 /// Where scripts are and what their containers are given.
@@ -386,7 +387,8 @@ impl Runner {
             stdin: start.params.to_string().into_bytes(),
         };
         let kill = Mutex::new(None);
-        let timeout = Duration::from_secs(script.timeout_s);
+        let timeout_s = start.timeout_s.unwrap_or(script.timeout_s);
+        let timeout = Duration::from_secs(timeout_s);
         let stop = async {
             let why = tokio::select! {
                 () = tokio::time::sleep(timeout) => Kill::Timeout,
@@ -400,7 +402,7 @@ impl Runner {
             (Some(Kill::Timeout), result) => Ended {
                 status: "timed_out",
                 exit_code: result.ok(),
-                error: Some(format!("timed out after {} s", script.timeout_s)),
+                error: Some(format!("timed out after {timeout_s} s")),
             },
             (Some(Kill::Stop(by)), result) => Ended {
                 exit_code: result.ok(),

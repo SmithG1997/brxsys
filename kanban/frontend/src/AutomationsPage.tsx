@@ -1,7 +1,7 @@
 import { Button, cx, EmptyState, Field, IconButton, Input, Modal, Pill, Select, Textarea, useToast } from '@brxsys/ui-kit'
-import { ArrowLeft, Bot, Check, Copy, Monitor, Trash2, TriangleAlert, Unlink, Workflow } from '@brxsys/ui-kit/icons'
+import { ArrowLeft, Bot, Check, Copy, ExternalLink, Monitor, Trash2, TriangleAlert, Unlink, Workflow } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, type BoardView, type Column, type NodeConfig } from './api'
+import { api, type BoardView, type Column, type NodeConfig, type ScriptsToPick } from './api'
 import { TONES } from './BoardSettings'
 import { PHONE_MEDIA, useMedia } from './media'
 import { PipelineFlow, type Selection } from './PipelineFlow'
@@ -9,6 +9,7 @@ import {
   addNode,
   duplicateNode,
   edgeId,
+  isStep,
   KINDS,
   nodeTitle,
   portLabel,
@@ -174,7 +175,7 @@ export function AutomationsPage({ board, columnId, version, onColumn, onBack }: 
       <div className="pipe-tabs" role="tablist" aria-label="Columns">
         {board.columns.map((c) => {
           const d = draftOf(c.id)
-          const steps = d?.nodes.filter((n) => n.kind === 'agent').length ?? 0
+          const steps = d?.nodes.filter((n) => isStep(n.kind)).length ?? 0
           return (
             <button
               key={c.id}
@@ -378,8 +379,9 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
   const update = (changes: Partial<DraftNode>) => onChange((d) => updateNode(d, key, changes))
   const set = (changes: NodeConfig) => onChange((d) => updateNode(d, key, { config: { ...d.nodes.find((n) => n.key === key)!.config, ...changes } }))
   const config = node.config
-  const Icon = node.kind === 'agent' ? (STEP_ICONS[config.icon ?? 'bot'] ?? Bot) : kind.icon
-  const tone = node.kind === 'agent' ? (config.color ?? 'accent') : kind.tone
+  const step = isStep(node.kind)
+  const Icon = step ? (STEP_ICONS[config.icon ?? (node.kind === 'script' ? 'terminal' : 'bot')] ?? kind.icon) : kind.icon
+  const tone = step ? (config.color ?? kind.tone) : kind.tone
 
   return (
     <div className={`pipe-panel pipe-panel--${node.kind}`}>
@@ -392,7 +394,7 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
             shellClassName="pipe-name"
             value={node.name}
             maxLength={60}
-            placeholder={kind.label}
+            placeholder={node.kind === 'script' ? config.script?.trim() || kind.label : kind.label}
             invalid={node.kind === 'agent' && !node.name.trim()}
             onChange={(event) => update({ name: event.target.value })}
           />
@@ -438,38 +440,7 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
             />
           </Section>
           <div className="pipe-agent-side">
-            <Section title="Look">
-              <div className="pipe-look">
-                <div className="swatches" role="radiogroup" aria-label="Colour">
-                  {TONES.map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      role="radio"
-                      aria-checked={config.color === t}
-                      aria-label={t}
-                      className={cx('swatch', `bx-tone-${t}`, config.color === t && 'swatch--on')}
-                      onClick={() => set({ color: t })}
-                    />
-                  ))}
-                </div>
-                <div className="pipe-icons" role="radiogroup" aria-label="Icon">
-                  {Object.entries(STEP_ICONS).map(([id, I]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      role="radio"
-                      aria-checked={config.icon === id}
-                      aria-label={id}
-                      className={cx('pipe-icon-pick', config.icon === id && 'pipe-icon-pick--on')}
-                      onClick={() => set({ icon: id })}
-                    >
-                      <I aria-hidden />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </Section>
+            <Look config={config} onSet={set} />
             <Section title="Agent">
               <div className="pipe-fields">
                 <Field label="Model">
@@ -503,6 +474,8 @@ function NodeSettings({ draft, column, columns, onChange, onSelect, node }: Conf
           </div>
         </div>
       )}
+
+      {node.kind === 'script' && <ScriptSettings config={config} onSet={set} />}
 
       {node.kind === 'join' && <JoinSettings node={node} onSet={(mode) => set({ mode })} />}
 
@@ -552,6 +525,175 @@ function JoinSettings({ node, onSet }: { node: DraftNode; onSet: (mode: 'all' | 
         ]}
         onSet={onSet}
       />
+    </div>
+  )
+}
+
+/** A step's colour and icon. */
+function Look({ config, onSet }: { config: NodeConfig; onSet: (changes: NodeConfig) => void }) {
+  const set = onSet
+  return (
+    <Section title="Look">
+      <div className="pipe-look">
+        <div className="swatches" role="radiogroup" aria-label="Colour">
+          {TONES.map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="radio"
+              aria-checked={config.color === t}
+              aria-label={t}
+              className={cx('swatch', `bx-tone-${t}`, config.color === t && 'swatch--on')}
+              onClick={() => set({ color: t })}
+            />
+          ))}
+        </div>
+        <div className="pipe-icons" role="radiogroup" aria-label="Icon">
+          {Object.entries(STEP_ICONS).map(([id, I]) => (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={config.icon === id}
+              aria-label={id}
+              className={cx('pipe-icon-pick', config.icon === id && 'pipe-icon-pick--on')}
+              onClick={() => set({ icon: id })}
+            >
+              <I aria-hidden />
+            </button>
+          ))}
+        </div>
+      </div>
+    </Section>
+  )
+}
+
+/** The scripts to pick from, loaded once per page. */
+let scriptsToPick: Promise<ScriptsToPick> | null = null
+
+function useScripts(): ScriptsToPick | null {
+  const [scripts, setScripts] = useState<ScriptsToPick | null>(null)
+  useEffect(() => {
+    let current = true
+    scriptsToPick ??= api.scripts().catch((err: unknown) => {
+      scriptsToPick = null
+      return { package: 'scripts', available: false, scripts: [], placeholders: [], error: err instanceof Error ? err.message : String(err) }
+    })
+    void scriptsToPick.then((s) => current && setScripts(s))
+    return () => {
+      current = false
+    }
+  }, [])
+  return scripts
+}
+
+/** Params as the editor shows them: pretty JSON, `{}` when there are none. */
+const paramsText = (params: NodeConfig['params']) => JSON.stringify(params ?? {}, null, 2)
+
+/** The params, if the text is a JSON object; else why not. */
+function parseParams(text: string): Record<string, unknown> | string {
+  if (!text.trim()) return {}
+  try {
+    const value: unknown = JSON.parse(text)
+    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+    return 'The params are a JSON object, like {"branch": "{task.id}"}.'
+  } catch (err) {
+    return `Not JSON: ${err instanceof Error ? err.message : String(err)}`
+  }
+}
+
+/** A script step: which script of the scripts package, its params, a timeout, and its look. */
+function ScriptSettings({ config, onSet }: { config: NodeConfig; onSet: (changes: NodeConfig) => void }) {
+  const scripts = useScripts()
+  const [params, setParams] = useState(() => paramsText(config.params))
+  const [timeout, setTimeoutText] = useState(config.timeout_s ? String(config.timeout_s) : '')
+  const parsed = parseParams(params)
+  const timeoutValid = !timeout.trim() || parseWhole(timeout, 1, 3600) !== null
+  const name = config.script ?? ''
+  const picked = scripts?.scripts.find((s) => s.name === name)
+  // Without the scripts package (or its list), the name is typed in.
+  const listed = scripts?.available && !scripts.error
+  const scriptError = !name.trim()
+    ? 'Pick the script the step runs.'
+    : listed && !picked
+      ? `There's no script “${name}” in the scripts package.`
+      : picked?.error
+        ? `The script is broken: ${picked.error}`
+        : undefined
+  const hint = picked?.description ?? (scripts && !listed ? (scripts.error ?? `The scripts package (${scripts.package}) isn't there; type the script's name.`) : undefined)
+  const placeholders = scripts?.placeholders ?? ['{task.id}', '{task.title}', '{board.id}', '{column.id}', '{run.id}', '{step.id}']
+
+  return (
+    <div className="pipe-agent">
+      <Section title="Script">
+        <div className="pipe-fields pipe-fields--script">
+          <Field label="Script" error={scripts ? scriptError : undefined} hint={scriptError ? undefined : hint}>
+            {listed ? (
+              <Select aria-label="Script" value={name} aria-invalid={!!scriptError || undefined} onChange={(event) => onSet({ script: event.target.value })}>
+                <option value="">Pick a script…</option>
+                {name && !picked && <option value={name}>{name} (not found)</option>}
+                {scripts.scripts.map((s) => (
+                  <option key={s.name} value={s.name}>
+                    {s.error ? `${s.name} (broken)` : s.name}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <Input aria-label="Script" maxLength={64} value={name} placeholder="e.g. deploy" invalid={!!scripts && !name.trim()} onChange={(event) => onSet({ script: event.target.value })} />
+            )}
+          </Field>
+          <Field
+            label="Timeout (seconds)"
+            error={timeoutValid ? undefined : 'A whole number from 1 to 3600, or empty.'}
+            hint={timeoutValid ? `Empty is the script's own${picked?.timeout_s ? ` (${picked.timeout_s} s)` : ''}.` : undefined}
+          >
+            <Input
+              type="number"
+              aria-label="Timeout (seconds)"
+              min={1}
+              max={3600}
+              value={timeout}
+              invalid={!timeoutValid}
+              onChange={(event) => {
+                const text = event.target.value
+                setTimeoutText(text)
+                if (!text.trim()) onSet({ timeout_s: null })
+                else {
+                  const n = parseWhole(text, 1, 3600)
+                  if (n !== null) onSet({ timeout_s: n })
+                }
+              }}
+            />
+          </Field>
+        </div>
+        {scripts?.available && (
+          <a className="pipe-script-link" href={`/pages/${scripts.package}/`} target="_top">
+            <ExternalLink aria-hidden /> The scripts and their runs
+          </a>
+        )}
+        <Field
+          label="Params"
+          error={typeof parsed === 'string' ? parsed : undefined}
+          hint={typeof parsed === 'string' ? undefined : `A JSON object for the script. Its strings may say ${placeholders.join(', ')}.`}
+        >
+          <Textarea
+            aria-label="Params"
+            className="pipe-prompt pipe-params"
+            rows={7}
+            spellCheck={false}
+            value={params}
+            aria-invalid={typeof parsed === 'string' || undefined}
+            onChange={(event) => {
+              setParams(event.target.value)
+              const next = parseParams(event.target.value)
+              if (typeof next !== 'string') onSet({ params: next })
+            }}
+          />
+        </Field>
+      </Section>
+      <div className="pipe-agent-side">
+        <Look config={config} onSet={onSet} />
+      </div>
     </div>
   )
 }

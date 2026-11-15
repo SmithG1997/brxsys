@@ -10,6 +10,7 @@ mod events;
 mod folders;
 mod patch;
 mod pipelines;
+mod scripts;
 mod settings;
 mod skills;
 mod spa;
@@ -86,6 +87,7 @@ async fn main() {
         files: Arc::new(data_dir.clone()),
         automations: Arc::new(automations::Automations::new(
             agent::Agent::from_env(),
+            scripts::Scripts::from_env(),
             env::var("BRXSYS_PKG_NAME").unwrap_or_else(|_| "kanban".into()),
         )),
     };

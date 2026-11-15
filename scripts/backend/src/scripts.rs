@@ -187,7 +187,7 @@ pub fn parse(name: &str, dir: &Path, text: &str) -> Result<Script, String> {
     })
 }
 
-fn valid_env_name(name: &str) -> bool {
+pub fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()

@@ -24,6 +24,7 @@ import {
   edgeId,
   KINDS,
   connect,
+  isStep,
   nodeTitle,
   outputs,
   PORT_COLORS,
@@ -58,8 +59,9 @@ const NodeView = memo(function NodeView({ data, selected }: NodeProps<StepNode>)
     )
   }
   const kind = KINDS[node.kind]
-  const Icon = node.kind === 'agent' ? (STEP_ICONS[node.config.icon ?? 'bot'] ?? kind.icon) : kind.icon
-  const tone = node.kind === 'agent' ? (node.config.color ?? 'accent') : kind.tone
+  const step = isStep(node.kind)
+  const Icon = step ? (STEP_ICONS[node.config.icon ?? (node.kind === 'script' ? 'terminal' : 'bot')] ?? kind.icon) : kind.icon
+  const tone = step ? (node.config.color ?? kind.tone) : kind.tone
   return (
     <div className={cx('flow-node', `flow-node--${node.kind}`, selected && 'flow-node--on')} data-node={node.key}>
       {node.kind !== 'start' && <Handle type="target" position={Position.Left} id="in" className="flow-handle flow-handle--in" />}
@@ -98,6 +100,11 @@ function describe(node: DraftNode): Pick<Data, 'sub' | 'warning'> {
       return { sub: null, warning: null }
     case 'agent':
       return { sub: promptLine(node.config.prompt), warning: null }
+    case 'script': {
+      const script = node.config.script?.trim()
+      if (!script) return { sub: null, warning: 'Pick a script' }
+      return { sub: node.name.trim() && node.name.trim() !== script ? `Runs ${script}` : 'Runs a script', warning: null }
+    }
     case 'join':
       return { sub: null, warning: null }
     case 'move':

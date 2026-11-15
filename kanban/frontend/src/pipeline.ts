@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   SquareCheck,
   TestTube,
+  Terminal,
   Wrench,
   type LucideIcon,
 } from '@brxsys/ui-kit/icons'
@@ -24,7 +25,7 @@ export type Draft = PipelineInput
 export type DraftNode = NodeInput
 export type DraftEdge = Draft['edges'][number]
 
-/** The icons an agent step can have. */
+/** The icons a step (an agent's or a script's) can have. */
 export const STEP_ICONS: Record<string, LucideIcon> = {
   bot: Bot,
   hammer: Hammer,
@@ -37,6 +38,7 @@ export const STEP_ICONS: Record<string, LucideIcon> = {
   pr: GitPullRequest,
   docs: FileText,
   deploy: Rocket,
+  terminal: Terminal,
 }
 
 /** Each kind of node: how it's called and drawn. */
@@ -50,6 +52,11 @@ export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: To
     label: 'Agent step',
     icon: Bot,
     tone: 'accent',
+  },
+  script: {
+    label: 'Script step',
+    icon: Terminal,
+    tone: 'blue',
   },
   join: {
     label: 'Join',
@@ -69,7 +76,7 @@ export const KINDS: Record<NodeKind, { label: string; icon: LucideIcon; tone: To
 }
 
 /** The kinds that can be added; a pipeline has its one start from the beginning. */
-export const ADDABLE: NodeKind[] = ['agent', 'move', 'fail']
+export const ADDABLE: NodeKind[] = ['agent', 'script', 'move', 'fail']
 
 /** The outputs a node has, which links leave from; the backend has the same. */
 export function outputs(node: Pick<DraftNode, 'kind'>): string[] {
@@ -78,6 +85,7 @@ export function outputs(node: Pick<DraftNode, 'kind'>): string[] {
     case 'join':
       return ['next']
     case 'agent':
+    case 'script':
       return ['success', 'failure']
     default:
       return []
@@ -107,8 +115,12 @@ export function nodeTitle(node: DraftNode, columns: Column[]): string {
     return column ? `Move to ${column.name}` : 'Move to…'
   }
   if (node.kind === 'join') return node.config.mode === 'any' ? 'Join: any' : 'Join: all'
+  if (node.kind === 'script') return node.name || node.config.script || KINDS.script.label
   return node.name || KINDS[node.kind].label
 }
+
+/** Whether a node is a step: an agent's or a script's, which runs and ends well or not. */
+export const isStep = (kind: NodeKind) => kind === 'agent' || kind === 'script'
 
 const START: DraftNode = { id: null, key: 'start', kind: 'start', name: '', x: 40, y: 160, config: {}, target_column_id: null }
 
@@ -131,6 +143,7 @@ const newKey = () => `new-${Date.now().toString(36)}-${++fresh}`
 const DEFAULTS: Record<NodeKind, () => { name: string; config: NodeConfig }> = {
   start: () => ({ name: '', config: {} }),
   agent: () => ({ name: '', config: { prompt: '', color: 'accent', icon: 'bot', model: '', approvals: 'relaxed', max_rounds: 3, max_nudges: 3 } }),
+  script: () => ({ name: '', config: { script: '', params: {}, color: 'blue', icon: 'terminal' } }),
   join: () => ({ name: '', config: { mode: 'all' } }),
   move: () => ({ name: '', config: { outcome: 'success' } }),
   fail: () => ({ name: 'Flag the task', config: {} }),
@@ -248,7 +261,7 @@ export function connect(draft: Draft, from: string, port: string, to: string): D
     const target = draft.nodes.find((n) => n.key === to)!
     const loop = reaches(draft, to, from)
     // Close in front of the target's input (halfway down a step), clear of what's left of it.
-    const [withJoin, join] = addNode(draft, 'join', target.x - 52, target.y + (target.kind === 'agent' ? 42 : 10), true)
+    const [withJoin, join] = addNode(draft, 'join', target.x - 52, target.y + (isStep(target.kind) ? 42 : 10), true)
     next = updateNode(withJoin, join, { config: { mode: loop ? 'any' : 'all' } })
     next = {
       ...next,

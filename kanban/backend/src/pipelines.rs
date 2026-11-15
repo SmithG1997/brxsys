@@ -5,6 +5,9 @@
 //!   that needs an answer isn't finished: it asks, and goes on along one of the two once it is.
 //!   Links can lead back to an earlier step, for feedback: a failed check to a fixer, the fixer
 //!   back to the check. A round limit stops such a loop.
+//! - `script`: a run of a script in the scripts package (see `scripts.rs`), with params whose
+//!   strings may hold placeholders (see [`PLACEHOLDERS`]); outputs `success` (it exited 0) and
+//!   `failure` (anything else). It has no round limit, so a loop needs an agent step in it too.
 //! - `join`: where several links come into one node. It goes on when all of them have arrived,
 //!   or when any one has (e.g. a check reached first from the step it checks, later from a fixer).
 //!
@@ -14,7 +17,8 @@
 //!   it where it is.
 //!
 //! Only the configuration lives here; `automations.rs` runs it. The editor saves a column's
-//! pipeline whole. The agent package is the only thing a pipeline knows of: a model is one of its names.
+//! pipeline whole. Of the other packages a pipeline knows only names: a model of the agent's, a
+//! script of the scripts package's.
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,7 +49,29 @@ const MAX_ROUNDS: i64 = 20;
 /// The most times the watchdog may nudge a step (see `automations.rs`).
 const MAX_NUDGES: i64 = 10;
 
-const KINDS: &[&str] = &["start", "agent", "join", "move", "fail"];
+/// The longest script name: the scripts package's names are at most 64 characters.
+const MAX_SCRIPT: usize = 64;
+/// The most a script step's params may take, as JSON.
+const MAX_PARAMS: usize = 20_000;
+/// A script step's `timeout_s`, as the scripts package takes it.
+const MAX_TIMEOUT_S: i64 = 3600;
+
+const KINDS: &[&str] = &["start", "agent", "script", "join", "move", "fail"];
+
+/// What a script step's params may say in their strings, filled in as the step starts.
+pub const PLACEHOLDERS: &[&str] = &[
+    "{task.id}",
+    "{task.title}",
+    "{board.id}",
+    "{column.id}",
+    "{run.id}",
+    "{step.id}",
+];
+
+/// Whether a node of this kind is a step of a run: an agent or a script.
+pub fn is_step(kind: &str) -> bool {
+    matches!(kind, "agent" | "script")
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Node {
@@ -99,7 +125,7 @@ pub struct Pipeline {
 pub fn outputs(kind: &str) -> Vec<String> {
     match kind {
         "start" | "join" => vec!["next".into()],
-        "agent" => ["success", "failure"].map(String::from).into(),
+        "agent" | "script" => ["success", "failure"].map(String::from).into(),
         _ => Vec::new(),
     }
 }
@@ -279,6 +305,36 @@ fn config(kind: &str, what: &str, raw: &Value) -> Result<Value, ApiError> {
                 "max_nudges": number("max_nudges", 3, 0..=MAX_NUDGES, "nudges")?,
             })
         }
+        "script" => {
+            let script = string("script", "");
+            let script = line("script", &script, MAX_SCRIPT).map_err(|_| {
+                bad(format!(
+                    "{what}: pick a script (a name of at most {MAX_SCRIPT} characters)"
+                ))
+            })?;
+            let params = match raw.get("params") {
+                None | Some(Value::Null) => json!({}),
+                Some(params @ Value::Object(_)) => params.clone(),
+                Some(_) => return Err(bad(format!("{what}: the params must be a JSON object"))),
+            };
+            if params.to_string().len() > MAX_PARAMS {
+                return Err(bad(format!(
+                    "{what}: the params must be at most {MAX_PARAMS} characters as JSON"
+                )));
+            }
+            let timeout_s = match raw.get("timeout_s") {
+                None | Some(Value::Null) => Value::Null,
+                Some(_) => json!(number("timeout_s", 0, 1..=MAX_TIMEOUT_S, "timeout")?),
+            };
+            let icon = short("icon", &string("icon", "terminal"), 40)?;
+            json!({
+                "script": script,
+                "params": params,
+                "timeout_s": timeout_s,
+                "color": tone(&string("color", "accent"))?,
+                "icon": if icon.is_empty() { "terminal".into() } else { icon },
+            })
+        }
         "join" => {
             let mode = string("mode", "all");
             one_of("join's mode", &mode, &["all", "any"])?;
@@ -294,7 +350,7 @@ fn config(kind: &str, what: &str, raw: &Value) -> Result<Value, ApiError> {
 }
 
 /// Refuses loops that have no agent step in them. Feedback loops go through agent steps, which
-/// have a round limit; a loop of only joins would go round at once, forever.
+/// have a round limit; a loop of only joins (or scripts, which have none) could go round forever.
 fn check_loops(nodes: &[Node], edges: &[(usize, String, usize)]) -> Result<(), ApiError> {
     let plain: Vec<(usize, usize)> = edges
         .iter()
@@ -366,9 +422,18 @@ async fn save(
         }
         let kind = input.kind.as_str();
         one_of("node kind", kind, KINDS)?;
-        // Steps need a name; the other nodes show what they do when they have none.
+        // Steps need a name; the other nodes show what they do when they have none. A script step
+        // is named after its script unless it's given a name.
         let name = if kind == "agent" {
             line("step name", &input.name, MAX_NAME)?
+        } else if kind == "script" && input.name.trim().is_empty() {
+            let script = input.config.get("script").and_then(Value::as_str);
+            let script = script.unwrap_or_default().trim();
+            script
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_NAME)
+                .collect()
         } else {
             short("name", &input.name, MAX_NAME)?
         };
@@ -514,7 +579,7 @@ async fn save(
     .execute(change.conn())
     .await?;
     let after = of_column(change.conn(), column_id).await?;
-    let steps = after.nodes.iter().filter(|n| n.kind == "agent").count();
+    let steps = after.nodes.iter().filter(|n| is_step(&n.kind)).count();
     change
         .record(NewEvent {
             board_id: Some(column.board_id),

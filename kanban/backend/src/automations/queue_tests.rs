@@ -19,7 +19,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{AppState, agent::Agent, automations::Automations, events::Events};
+use crate::{AppState, agent::Agent, automations::Automations, events::Events, scripts::Scripts};
 
 /// What the fake agent saw: the sessions started, in order, and those that stopped without
 /// reporting.
@@ -100,7 +100,11 @@ impl Kanban {
             db,
             events: Events::new(),
             files: dir.into(),
-            automations: Arc::new(Automations::new(Agent::at(agent), "kanban".into())),
+            automations: Arc::new(Automations::new(
+                Agent::at(agent),
+                Scripts::at("http://127.0.0.1:9"),
+                "kanban".into(),
+            )),
         };
         (crate::api::router(state.clone()), state)
     }
@@ -523,7 +527,7 @@ async fn ex11_a_step_waiting_for_an_answer_keeps_the_slot() {
     let (_, _, session) = k.step("Triage", "A").await;
     k.seen.lock().unwrap().idle.insert(session);
     for _ in 0..3 {
-        k.state.automations.check_agents(&k.state).await;
+        k.state.automations.check_steps(&k.state).await;
         k.automate().await;
     }
     let status: String = sqlx::query_scalar("SELECT status FROM run_steps WHERE session_id = ?")
