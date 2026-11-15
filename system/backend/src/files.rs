@@ -8,17 +8,18 @@ use std::{
     io,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
             CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
-            CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+            CONTENT_TYPE, VARY, X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
@@ -47,6 +48,8 @@ const ID_BYTES: usize = 16;
 /// Uploads in progress are written to temp files with this prefix in the files dir, and renamed
 /// to their id when complete.
 const TEMP_PREFIX: &str = ".upload-";
+/// An upload whose client sends nothing for this long is dropped, with its temp file.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// Shown inline; anything else (SVG, HTML, ...) is a download, so it can't run on our origin.
 const INLINE_TYPES: [&str; 5] = [
     "image/png",
@@ -157,10 +160,12 @@ struct UploadQuery {
 async fn upload(
     caller: Caller,
     State(files): State<Files>,
-    Query(query): Query<UploadQuery>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<FileView>), ApiError> {
+    // e.g. `filename` twice: a JSON error like the others, not axum's plain-text one.
+    let Query(query) = query.map_err(|err| ApiError::BadRequest(err.body_text()))?;
     let filename = clean_filename(query.filename.as_deref().unwrap_or_default())?;
     let content_type = content_type(&headers, &filename)?;
     // Refused early when the client says it's too large; the stream is counted anyway.
@@ -180,7 +185,11 @@ async fn upload(
     let mut file = tokio::fs::File::from_std(temp.reopen()?);
     let mut size: u64 = 0;
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = tokio::time::timeout(IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| ApiError::BadRequest("upload stalled".into()))?;
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|err| ApiError::BadRequest(format!("upload failed: {err}")))?;
         size += chunk.len() as u64;
         if size > MAX_SIZE {
@@ -310,6 +319,9 @@ async fn download(
             CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=31536000, immutable"),
         ),
+        // The cache is keyed on the URL alone otherwise: a browser would answer a later request
+        // without a token (a tab, an <img>, after signing out) from it.
+        (VARY, HeaderValue::from_static("Authorization")),
         (
             CONTENT_DISPOSITION,
             HeaderValue::from_str(&disposition).map_err(ApiError::internal)?,
@@ -362,16 +374,12 @@ fn is_valid_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The name's last path segment, without control characters, bidi controls (which can make
-/// `evil\u{202e}gnp.exe` look like `evilexe.png`) and surrounding whitespace.
+/// The name's last path segment, without control characters, invisible ones (bidi controls,
+/// which can make `evil\u{202e}gnp.exe` look like `evilexe.png`, zero-width and tag characters)
+/// and surrounding whitespace.
 fn clean_filename(name: &str) -> Result<String, ApiError> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base
-        .chars()
-        .filter(|&c| {
-            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect();
+    let clean: String = base.chars().filter(|&c| !is_invisible(c)).collect();
     let clean = clean.trim();
     if clean.is_empty() || clean == "." || clean == ".." {
         return Err(ApiError::BadRequest("filename is required".into()));
@@ -384,8 +392,30 @@ fn clean_filename(name: &str) -> Result<String, ApiError> {
     Ok(clean.to_owned())
 }
 
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 /// The `Content-Type` header, or a guess from the filename when it's missing or just says
-/// "bytes" (`application/octet-stream`).
+/// "bytes" (`application/octet-stream`). `application/x-www-form-urlencoded` is a guess too:
+/// it's what `curl --data-binary` sends without `-H 'Content-Type: ...'`, never a raw file.
 fn content_type(headers: &HeaderMap, filename: &str) -> Result<String, ApiError> {
     let given = match headers.get(CONTENT_TYPE) {
         Some(value) => value
@@ -397,7 +427,12 @@ fn content_type(headers: &HeaderMap, filename: &str) -> Result<String, ApiError>
     if given.len() > MAX_CONTENT_TYPE_LEN {
         return Err(ApiError::BadRequest("Content-Type is too long".into()));
     }
-    if given.is_empty() || essence(given) == "application/octet-stream" {
+    if given.is_empty()
+        || matches!(
+            essence(given).as_str(),
+            "application/octet-stream" | "application/x-www-form-urlencoded"
+        )
+    {
         return Ok(guess_content_type(filename).to_owned());
     }
     Ok(given.to_owned())
@@ -741,6 +776,7 @@ mod tests {
                 headers[CACHE_CONTROL],
                 "private, max-age=31536000, immutable"
             );
+            assert_eq!(headers[VARY], "Authorization");
             let disposition = headers[CONTENT_DISPOSITION].to_str().unwrap();
             if inline {
                 assert_eq!(disposition, "inline", "{content_type}");
@@ -765,6 +801,12 @@ mod tests {
             ("noext", None, "application/octet-stream"),
             ("x.unknown", None, "application/octet-stream"),
             ("x.png", Some("image/gif"), "image/gif"),
+            // curl --data-binary without -H 'Content-Type: ...'.
+            (
+                "shot.png",
+                Some("application/x-www-form-urlencoded"),
+                "image/png",
+            ),
         ] {
             let (status, file) = upload_as(&s.app, Some(&s.user), name, given, "x").await;
             assert_eq!(status, StatusCode::CREATED, "{name}");
@@ -809,6 +851,29 @@ mod tests {
             "attachment; filename=\"r_sum_ _1_.txt\"; filename*=UTF-8''r%C3%A9sum%C3%A9%20%221%22.txt"
         );
         assert_eq!(stored(&s.dir).len(), 2);
+
+        // Twice is a JSON error too.
+        let (status, body) =
+            upload_as(&s.app, Some(&s.user), "a.png&filename=b.png", None, "x").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_upload_is_dropped() {
+        let s = setup().await;
+        let (status, body) = upload_as(
+            &s.app,
+            Some(&s.user),
+            "slow.bin",
+            None,
+            Body::from_stream(futures_util::stream::pending::<
+                Result<bytes::Bytes, io::Error>,
+            >()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(stored(&s.dir).is_empty(), "{:?}", stored(&s.dir));
     }
 
     #[tokio::test]
@@ -878,6 +943,18 @@ mod tests {
             clean_filename("evil\u{202e}gnp.exe").unwrap(),
             "evilgnp.exe"
         );
+        assert_eq!(
+            clean_filename("a\u{200b}b\u{feff}\u{2028}\u{e0041}.png").unwrap(),
+            "ab.png"
+        );
+        for invisible in [
+            "\u{200b}",
+            "\u{200e}\u{200f}",
+            "\u{61c}\u{feff}",
+            "\u{e0041}",
+        ] {
+            assert!(clean_filename(invisible).is_err(), "{invisible:?}");
+        }
         assert_eq!(
             attachment_disposition("100% done.txt"),
             "attachment; filename=\"100_ done.txt\"; filename*=UTF-8''100%25%20done.txt"
