@@ -18,7 +18,11 @@ use serde_json::Value;
 use sqlx::{FromRow, Sqlite, SqliteConnection, Transaction};
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::{AppState, error::ApiError, user::User};
+use crate::{
+    AppState,
+    error::ApiError,
+    user::{User, Via},
+};
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Event {
@@ -95,12 +99,15 @@ pub struct NewEvent<'a> {
     pub data: Value,
 }
 
-/// A change by a user (or a package): a transaction, and the events it records.
+/// A change by a user (or a package): a transaction, and the events it records. A change a
+/// package's session made (the agent's, for its user) names that session in each event: in its
+/// summary, and as `session` and `via` in its data.
 pub struct Change {
     tx: Transaction<'static, Sqlite>,
     events: Vec<Event>,
     pub actor: String,
     actor_id: Option<i64>,
+    via: Option<Via>,
 }
 
 impl Change {
@@ -110,6 +117,7 @@ impl Change {
             events: Vec::new(),
             actor: user.name.clone(),
             actor_id: user.id,
+            via: user.via.clone(),
         })
     }
 
@@ -117,7 +125,14 @@ impl Change {
         &mut self.tx
     }
 
-    pub async fn record(&mut self, event: NewEvent<'_>) -> Result<(), ApiError> {
+    pub async fn record(&mut self, mut event: NewEvent<'_>) -> Result<(), ApiError> {
+        if let Some(via) = &self.via {
+            event.summary += &format!(" (via {} session {})", via.package, via.session);
+            if let Some(data) = event.data.as_object_mut() {
+                data.insert("session".into(), via.session.into());
+                data.insert("via".into(), via.package.clone().into());
+            }
+        }
         let row: EventRow = sqlx::query_as(
             "INSERT INTO events (board_id, task_id, kind, summary, data, actor, actor_id)
              VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *",

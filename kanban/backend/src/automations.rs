@@ -233,10 +233,7 @@ pub struct StepView {
 
 impl Run {
     fn user(&self) -> User {
-        User {
-            id: Some(self.user_id),
-            name: self.username.clone(),
-        }
+        User::new(Some(self.user_id), self.username.clone())
     }
 
     fn pipeline(&self) -> Result<Pipeline, ApiError> {
@@ -385,25 +382,13 @@ impl Automations {
         if !pipeline.edges.iter().any(|edge| edge.from == start.id) {
             return Ok(());
         }
-        // A package's move (e.g. an agent's, over HTTP) goes on as the user of the task's latest
-        // run, whose automation it most likely is.
-        let user =
-            match event.actor_id {
-                Some(id) => Some((id, event.actor.clone())),
-                None => sqlx::query_as(
-                    "SELECT user_id, username FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                )
-                .bind(task_id)
-                .fetch_optional(&state.db)
-                .await?,
-            };
-        let Some((user_id, username)) = user else {
-            return Ok(());
+        // The run goes on as the user who moved it (an automation's own move carries its run's
+        // user). A package's move without a user (e.g. `curl` from a VM with its package key)
+        // starts nothing, and never falls back to another user: it flags the task instead.
+        let Some(user_id) = event.actor_id else {
+            return self.flag_userless(state, &task, &event.actor).await;
         };
-        let user = User {
-            id: Some(user_id),
-            name: username,
-        };
+        let user = User::new(Some(user_id), event.actor.clone());
         // The automation moved it on: its run's task stays in flight. A person's move puts it
         // back in the line.
         let in_flight = match event.data["by_run"].as_i64() {
@@ -450,6 +435,41 @@ impl Automations {
         let run = load_run(&state.db, run_id).await?;
         self.go_on(state, &run, start.id, "next").await?;
         self.settle(state, run_id).await
+    }
+
+    /// A task entered a pipeline's column by a move or create without a user: no run can start,
+    /// since its steps are sessions of a user. Flags the task, so it shows, and says why.
+    async fn flag_userless(
+        &self,
+        state: &AppState,
+        task: &tasks::Task,
+        actor: &str,
+    ) -> Result<(), ApiError> {
+        tracing::warn!(
+            task = task.id,
+            actor,
+            "a move without a user entered a pipeline's column: its automation didn't start"
+        );
+        let flag = format!(
+            "Automation didn't start: the move had no user (moved by `{actor}`). Move it again to \
+             start it."
+        );
+        let mut change = Change::begin(state, &User::new(None, actor)).await?;
+        sqlx::query("UPDATE tasks SET flag = ? WHERE id = ?")
+            .bind(&flag)
+            .bind(task.id)
+            .execute(change.conn())
+            .await?;
+        change
+            .record(NewEvent {
+                board_id: Some(task.board_id),
+                task_id: Some(task.id),
+                kind: "task.flagged",
+                summary: format!("flagged #{} “{}”: {flag}", task.id, task.title),
+                data: json!({ "flag": flag, "reason": "no_user" }),
+            })
+            .await?;
+        change.commit(state).await
     }
 
     /// Stops the task's runs that are going on, e.g. as it left their column.

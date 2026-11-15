@@ -111,12 +111,25 @@ impl Kanban {
         Self { app, state, ..self }
     }
 
+    /// A call by alice, signed in.
     async fn call(&self, method: Method, path: &str, body: Value) -> Value {
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("x-brxsys-user", "1")
-            .header("x-brxsys-username", "alice")
+        let alice = [("x-brxsys-user", "1"), ("x-brxsys-username", "alice")];
+        self.call_as(&alice, method, path, body).await
+    }
+
+    /// A call with the identity headers the system's proxy sets.
+    async fn call_as(
+        &self,
+        who: &[(&str, &str)],
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in who {
+            request = request.header(*name, *value);
+        }
+        let request = request
             .header("content-type", "application/json")
             .body(if body.is_null() {
                 Body::empty()
@@ -627,4 +640,174 @@ async fn ex16_the_limit_per_board_counts_tasks() {
     k.done("Triage", "A").await;
     // A's next step comes first: it's in flight, B only waits for a slot.
     k.assert_running(&["Work A"]).await;
+}
+
+// Who a move or create starts a run as (#89 on the dev board): the user who made it, also when a
+// package (the agent's `brx_request` tool) makes it for them; a package's move without a user
+// flags the task instead.
+
+/// The agent's session 7, acting for bob.
+const BOB_VIA_AGENT: [(&str, &str); 4] = [
+    ("x-brxsys-user", "2"),
+    ("x-brxsys-username", "bob"),
+    ("x-brxsys-source-pkg", "agent"),
+    ("x-brxsys-session", "7"),
+];
+
+/// A VM's `curl`, with the sandbox's package key: no user.
+const SANDBOX: [(&str, &str); 1] = [("x-brxsys-source-pkg", "sandbox")];
+
+impl Kanban {
+    /// The users of the task's runs, oldest first.
+    async fn run_users(&self, task: i64) -> Vec<(i64, String)> {
+        sqlx::query_as("SELECT user_id, username FROM runs WHERE task_id = ? ORDER BY id")
+            .bind(task)
+            .fetch_all(&self.state.db)
+            .await
+            .unwrap()
+    }
+
+    async fn flag(&self, task: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT flag FROM tasks WHERE id = ?")
+            .bind(task)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap()
+    }
+
+    /// The task's events of that kind, oldest first, as (actor, summary, data).
+    async fn events_of(&self, task: i64, kind: &str) -> Vec<(String, String, Value)> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT actor, summary, data FROM events WHERE task_id = ? AND kind = ? ORDER BY id",
+        )
+        .bind(task)
+        .bind(kind)
+        .fetch_all(&self.state.db)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(actor, summary, data)| (actor, summary, serde_json::from_str(&data).unwrap()))
+            .collect()
+    }
+
+    async fn move_as(&self, who: &[(&str, &str)], task: i64, column: i64) {
+        self.call_as(
+            who,
+            Method::POST,
+            &format!("/tasks/{task}/move"),
+            json!({ "column_id": column, "index": 0 }),
+        )
+        .await;
+        self.automate().await;
+    }
+
+    async fn create_as(&self, who: &[(&str, &str)], board: i64, column: i64, title: &str) -> i64 {
+        let task = self
+            .call_as(
+                who,
+                Method::POST,
+                "/tasks",
+                json!({ "board_id": board, "column_id": column, "title": title }),
+            )
+            .await;
+        self.automate().await;
+        task["id"].as_i64().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_move_for_a_user_runs_as_them_and_names_the_session() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.create_as(&BOB_VIA_AGENT, b, c.parked, "A").await;
+    k.move_as(&BOB_VIA_AGENT, task, c.todo).await;
+    k.assert_running(&["Triage A"]).await;
+    assert_eq!(k.run_users(task).await, [(2, "bob".to_owned())]);
+    let moves = k.events_of(task, "task.moved").await;
+    let (actor, summary, data) = &moves[0];
+    assert_eq!(actor, "bob");
+    assert!(summary.ends_with("(via agent session 7)"), "{summary}");
+    assert_eq!(data["session"], 7);
+    assert_eq!(data["via"], "agent");
+    assert_eq!(k.flag(task).await, None);
+}
+
+#[tokio::test]
+async fn a_create_for_a_user_in_a_pipeline_column_runs_as_them() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.create_as(&BOB_VIA_AGENT, b, c.todo, "A").await;
+    k.assert_running(&["Triage A"]).await;
+    assert_eq!(k.run_users(task).await, [(2, "bob".to_owned())]);
+    let (_, summary, data) = &k.events_of(task, "task.created").await[0];
+    assert!(summary.ends_with("(via agent session 7)"), "{summary}");
+    assert_eq!(data["session"], 7);
+}
+
+#[tokio::test]
+async fn a_move_for_a_user_to_another_board_runs_there_as_them() {
+    let k = Kanban::new().await;
+    let (x, cx) = k.board("X").await;
+    let (_, cy) = k.board("Y").await;
+    let task = k.put(x, cx.parked, "A").await;
+    k.move_as(&BOB_VIA_AGENT, task, cy.todo).await;
+    k.assert_running(&["Triage A"]).await;
+    assert_eq!(k.run_users(task).await, [(2, "bob".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_package_create_without_a_user_flags_the_task() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.create_as(&SANDBOX, b, c.todo, "A").await;
+    k.assert_running(&[]).await;
+    assert!(k.run_users(task).await.is_empty());
+    assert_eq!(
+        k.flag(task).await.as_deref(),
+        Some(
+            "Automation didn't start: the move had no user (moved by `sandbox`). Move it again \
+             to start it."
+        )
+    );
+    let flagged = k.events_of(task, "task.flagged").await;
+    assert_eq!(flagged.len(), 1);
+    assert_eq!(flagged[0].0, "sandbox");
+}
+
+#[tokio::test]
+async fn a_package_move_without_a_user_flags_the_task_even_after_a_run() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    // Alice's run went through before: no falling back to her.
+    let task = k.put(b, c.review, "A").await;
+    k.done("Push", "A").await;
+    k.move_as(&SANDBOX, task, c.todo).await;
+    k.assert_running(&[]).await;
+    assert_eq!(k.run_users(task).await, [(1, "alice".to_owned())]);
+    assert!(
+        k.flag(task)
+            .await
+            .unwrap()
+            .starts_with("Automation didn't start")
+    );
+
+    // Moving it again by hand starts it, and leaving the column cleared the flag.
+    k.drag(task, c.parked, 0).await;
+    assert_eq!(k.flag(task).await, None);
+    k.drag(task, c.todo, 0).await;
+    k.assert_running(&["Triage A"]).await;
+    assert_eq!(k.flag(task).await, None);
+}
+
+#[tokio::test]
+async fn an_automations_own_move_runs_as_its_runs_user() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.create_as(&BOB_VIA_AGENT, b, c.todo, "A").await;
+    k.done("Triage", "A").await;
+    k.assert_running(&["Work A"]).await;
+    assert_eq!(
+        k.run_users(task).await,
+        [(2, "bob".to_owned()), (2, "bob".to_owned())]
+    );
 }

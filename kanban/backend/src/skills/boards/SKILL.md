@@ -1,19 +1,24 @@
 # The kanban over HTTP
 
-The kanban is a shared board of folders, boards, columns and tasks. Use its HTTP API with `curl`
-from a sandbox VM: every shell there has `BRX_URL` and `BRX_API_KEY`. Never print the key.
+The kanban is a shared board of folders, boards, columns and tasks. Use its HTTP API with the
+`brx_request` tool: `package` `{{package}}`, a `method`, a `path` under `/api` (e.g.
+`/api/tree`), and a JSON `body` for `POST`, `PUT` and `PATCH`. The call is made for the user who
+prompted you, and the board's history shows it as theirs, "via agent session <id>". Below, `$K`
+stands for `/api`.
+
+**Make every change (create, move, edit, comment) with `brx_request`.** A `curl` from a sandbox
+VM (with its `BRX_URL` and `BRX_API_KEY`) acts as the package `sandbox`, with no user: it can
+read, but a task it moves or creates into a column with a pipeline starts no run and gets
+flagged ("Automation didn't start: the move had no user"). Only an attachment's raw bytes need
+`curl` from a VM (never print the key):
 
 ```sh
-K="$BRX_URL/pkg/{{package}}/api"
-A="Authorization: Bearer $BRX_API_KEY"
-J="Content-Type: application/json"
-curl -s -H "$A" "$K/tree"
+K="$BRX_URL/pkg/{{package}}/api"; A="Authorization: Bearer $BRX_API_KEY"
 ```
 
-Calls from a VM act as the package `sandbox`, and the board's history shows "sandbox" as who
-did them. Bodies are JSON. Errors come back as `{"error": "..."}`, with 400 for bad input, 404
-for something that's missing, and 409 when the state doesn't allow it (for example, deleting a
-column that still has tasks). The error text says what to fix.
+Bodies are JSON. Errors come back as `{"error": "..."}`, with 400 for bad input, 404 for
+something that's missing, and 409 when the state doesn't allow it (for example, deleting a column
+that still has tasks). The error text says what to fix.
 
 ## Finding things
 
@@ -26,9 +31,6 @@ column that still has tasks). The error text says what to fix.
    `flag` (why an automation flagged it, or null).
 5. `GET $K/events?task_id=<id>` (or `board_id=`, `limit=` up to 500) shows who did what, newest
    first.
-
-Pipe long answers through `python3 -m json.tool`, or pick out fields, instead of reading raw
-JSON.
 
 ## Changing things
 
@@ -47,11 +49,13 @@ The full list (boards, columns, types, folders, dependencies, attachments and se
 ## Watch out
 
 - **Moving a task starts automations.** A task that enters a column with a pipeline starts a
-  run of agent sessions. A move into a done column deletes the task's automation sessions. See
+  run of agent sessions, as the user the move was made for. A move or create without a user (a
+  package's key, e.g. `curl` from a VM) starts no run and flags the task; move it again with
+  `brx_request` (out of the column and back) to start it. A move into a done column deletes the task's automation sessions. See
   the `{{package}}/pipelines` skill.
 - **Deletes are final.** Deleting a board deletes its tasks, comments and files. Deleting a task
   deletes its comments and files. Ask the user before deleting anything you didn't create.
 - **The boards are the team's.** To try something out, make a board of your own, e.g.
   `POST $K/boards` with `{"name": "test-<something>"}`, and delete it when you're done. Never test
   on boards people work on.
-- You can only edit or delete your own comments, which here means the `sandbox` package's.
+- You can only edit or delete your own comments: those made for your user.

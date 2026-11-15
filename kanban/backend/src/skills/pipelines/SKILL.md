@@ -1,12 +1,12 @@
 # Kanban pipelines and runs
 
 Each column of a board can have a **pipeline**: a graph of nodes that runs when a task enters the
-column. Each run is kept with its steps. Use the API from a VM as in the `{{package}}/boards`
-skill:
+column. Each run is kept with its steps. Use the API with the `brx_request` tool as in the
+`{{package}}/boards` skill (`$K` stands for `/api`).
 
-```sh
-K="$BRX_URL/pkg/{{package}}/api"; A="Authorization: Bearer $BRX_API_KEY"; J="Content-Type: application/json"
-```
+A run's steps are agent sessions of a user: the user the move or create that started it was made
+for, and a pipeline's own move goes on as its run's user. A move without a user (a package's key,
+e.g. `curl` from a VM) starts no run and flags the task instead, even when the task ran before.
 
 ## Reading a pipeline
 

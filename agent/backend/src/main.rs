@@ -1,5 +1,6 @@
 mod agents;
 mod automations;
+mod brx;
 mod db;
 mod error;
 mod folders;

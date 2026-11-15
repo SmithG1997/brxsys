@@ -19,12 +19,15 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 
+use sqlx::SqlitePool;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     AppState,
-    auth::{self, Caller},
+    auth::{self, AuthUser, Caller},
+    error::ApiError,
     tunnels::Tunnel,
+    users,
 };
 
 pub type HttpClient = Client<HttpConnector, Body>;
@@ -91,6 +94,10 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
             }),
         None => None,
     };
+    let (caller, session) = match for_user(&state.db, caller, req.headers_mut()).await {
+        Ok(found) => found,
+        Err(err) => return err.into_response(),
+    };
 
     let peer = req
         .extensions()
@@ -109,6 +116,9 @@ pub async fn handle(State(state): State<AppState>, mut req: Request) -> Response
     remove_identity_headers(headers);
     if let Some(caller) = &caller {
         set_identity_headers(headers, caller);
+    }
+    if let Some(session) = session {
+        headers.insert("x-brxsys-session", session);
     }
     if let Some(protocol) = &upgrade {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
@@ -258,6 +268,53 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(UPGRADE);
 }
 
+/// A package's call can name the user it's made for (an id or a username), e.g. the agent's
+/// for the user of the session that makes it. The target then sees that user together with the
+/// calling package, as for a user in a package's page.
+pub const FOR_USER: &str = "brxsys-for-user";
+/// What in the calling package the call comes from, e.g. the agent's session. The target gets it
+/// as `X-Brxsys-Session`, to record which session acted.
+pub const SESSION: &str = "brxsys-session";
+
+/// The caller as the package sees it, and the session to pass on: a package's call made for a
+/// user (see [`FOR_USER`]) is that user's in the package. Any package may do this for now, as the
+/// system has one owner; a real check can come with more users. An unknown user is refused rather
+/// than sent on without one. Other callers' requests already carry their user, so they can't name
+/// one or a session. Both headers are taken out of the request.
+async fn for_user(
+    db: &SqlitePool,
+    caller: Option<Caller>,
+    headers: &mut HeaderMap,
+) -> Result<(Option<Caller>, Option<HeaderValue>), ApiError> {
+    let named = headers.remove(FOR_USER);
+    let session = headers.remove(SESSION);
+    let Some(Caller::Package(package)) = caller else {
+        return Ok((caller, None));
+    };
+    let session = session.filter(|value| !value.is_empty());
+    let Some(named) = named else {
+        return Ok((Some(Caller::Package(package)), session));
+    };
+    let named = named
+        .to_str()
+        .map_err(|_| ApiError::BadRequest(format!("{FOR_USER} isn't text")))?
+        .trim();
+    let user = match named.parse::<i64>() {
+        Ok(id) => users::find_by_id(db, id).await?,
+        Err(_) => users::find_by_username(db, named).await?,
+    };
+    let Some(user) = user else {
+        return Err(ApiError::BadRequest(format!(
+            "{FOR_USER} names no user: {named}"
+        )));
+    };
+    let user = AuthUser {
+        id: user.id,
+        username: user.username,
+    };
+    Ok((Some(Caller::PackageUser { user, package }), session))
+}
+
 /// `X-Brxsys-*` headers are reserved for the system to tell packages who is calling; a caller
 /// can't set them.
 fn remove_identity_headers(headers: &mut HeaderMap) {
@@ -356,6 +413,63 @@ mod tests {
         assert_eq!(take("a=1&tokens=x"), (Some("a=1&tokens=x".into()), None));
         assert_eq!(take("token="), (None, None));
         assert_eq!(take_query_token(None), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_package_calls_for_a_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::connect(&dir.path().join("system.db"))
+            .await
+            .unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        users::upsert(&db, "admin", "hash").await.unwrap();
+        let admin = users::find_by_username(&db, "admin")
+            .await
+            .unwrap()
+            .unwrap();
+        let package = || Some(Caller::Package("agent".into()));
+        let request = |user: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(FOR_USER, HeaderValue::from_str(user).unwrap());
+            headers.insert(SESSION, HeaderValue::from_static("123"));
+            headers
+        };
+
+        // By id or by name, the package gets the user, the package and the session.
+        for named in [admin.id.to_string(), "admin".into()] {
+            let mut headers = request(&named);
+            let (caller, session) = for_user(&db, package(), &mut headers).await.unwrap();
+            assert!(headers.is_empty(), "the request keeps {headers:?}");
+            let mut forwarded = HeaderMap::new();
+            set_identity_headers(&mut forwarded, &caller.unwrap());
+            assert_eq!(forwarded["x-brxsys-user"], admin.id.to_string());
+            assert_eq!(forwarded["x-brxsys-username"], "admin");
+            assert_eq!(forwarded["x-brxsys-source-pkg"], "agent");
+            assert_eq!(session.unwrap(), "123");
+        }
+
+        // A user that doesn't exist is refused, not sent on as the package.
+        let unknown = for_user(&db, package(), &mut request("nobody")).await;
+        assert!(matches!(unknown, Err(ApiError::BadRequest(_))));
+
+        // Without a user named, the package acts as itself.
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION, HeaderValue::from_static("7"));
+        let (caller, session) = for_user(&db, package(), &mut headers).await.unwrap();
+        assert!(matches!(caller, Some(Caller::Package(name)) if name == "agent"));
+        assert_eq!(session.unwrap(), "7");
+
+        // Only packages can name a user: a user's call stays theirs, and so does an anonymous one.
+        let alice = Caller::User(AuthUser {
+            id: 99,
+            username: "alice".into(),
+        });
+        let mut headers = request("admin");
+        let (caller, session) = for_user(&db, Some(alice), &mut headers).await.unwrap();
+        assert!(matches!(caller, Some(Caller::User(user)) if user.username == "alice"));
+        assert!(session.is_none() && headers.is_empty());
+        let (caller, session) = for_user(&db, None, &mut request("admin")).await.unwrap();
+        assert!(caller.is_none() && session.is_none());
     }
 
     fn rewrite(location: &str) -> Option<String> {

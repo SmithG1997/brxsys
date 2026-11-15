@@ -6,14 +6,10 @@ and the earlier steps' sessions. The automation waits until you report how the s
 
 ## Reading what you need
 
-Use a sandbox VM's shell, which has `BRX_URL` and `BRX_API_KEY` (never print the key). Put the
-package name from the brief into `K`:
+Use the `brx_request` tool, with `package` set to the kanban package from the brief:
 
-```sh
-K="$BRX_URL/pkg/<kanban package>/api"; A="Authorization: Bearer $BRX_API_KEY"
-curl -s -H "$A" "$K/tasks/<task>" | python3 -m json.tool   # the task, comments, subtasks, flag
-curl -s -H "$A" "$K/runs/<run>" | python3 -m json.tool     # the run so far: steps, rounds, summaries
-```
+- `GET /api/tasks/<task>`: the task, its comments, subtasks and flag.
+- `GET /api/runs/<run>`: the run so far: steps, rounds, summaries.
 
 - Read the task first: its description and comments are what the work is about.
 - **The run** shows whether you're in a loop: the same step in round 2 or 3, with earlier
@@ -25,16 +21,18 @@ curl -s -H "$A" "$K/runs/<run>" | python3 -m json.tool     # the run so far: ste
 ## Doing the step
 
 Do what the prompt says. Don't move the task yourself unless the prompt tells you to: the
-pipeline moves it after you report. If you need a decision from a person, report failure and say
-in the summary what's needed: the task gets flagged with it, and someone answers. A step that
-stops without reporting gets a message from the kanban's watchdog asking it to go on or to
-finish and report.
+pipeline moves it after you report. When it does, make the move with `brx_request`, not `curl`
+from a VM: a move without a user starts no run and flags the task. If you need a decision from
+a person, report failure and say in the summary what's needed: the task gets flagged with it,
+and someone answers. A step that stops without reporting gets a message from the kanban's
+watchdog asking it to go on or to finish and report.
 
 ## Reporting: once, at the end
 
-```sh
-curl -s -H "$A" -H "Content-Type: application/json" -X POST "$K/steps/<step>/finish" \
-  -d '{"token": "<step token>", "outcome": "success", "summary": "..."}'
+`brx_request` with `POST /api/steps/<step>/finish` and the body:
+
+```json
+{"token": "<step token>", "outcome": "success", "summary": "..."}
 ```
 
 - **outcome:** `success` when the step's goal is met, `failure` when it isn't. For a check,
