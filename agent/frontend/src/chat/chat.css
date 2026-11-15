@@ -935,6 +935,136 @@ body,
   font-weight: 600;
 }
 
+/* Images in replies fit the column, keeping their aspect ratio. */
+.chat-markdown img {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+
+/* A file store image: a button that opens it full size. */
+.chat-image {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  cursor: zoom-in;
+  vertical-align: middle;
+}
+
+.chat-image img {
+  display: block;
+  max-height: 480px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.chat-image:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+
+/* While the image loads: a box of a typical screenshot's shape, so the reply jumps less. */
+.chat-image-loading {
+  display: inline-block;
+  width: 320px;
+  max-width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: 8px;
+  background: var(--bx-surface-3);
+  vertical-align: middle;
+  animation: chat-image-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes chat-image-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.chat-image-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px dashed var(--bx-line);
+  border-radius: 8px;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.chat-image-missing svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.chat-image-missing-alt {
+  display: block;
+  color: var(--bx-text-3);
+}
+
+/* A link to a file store file: downloads it. */
+.chat-file-link svg {
+  width: 1em;
+  height: 1em;
+  margin-right: 4px;
+  vertical-align: -0.15em;
+}
+
+.chat-file-link[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+/* An image full size over the page. Clicks on the dialog itself (around the image) close it. */
+.chat-lightbox {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  border: 0;
+  background: transparent;
+}
+
+.chat-lightbox[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chat-lightbox::backdrop {
+  background: rgb(0 0 0 / 0.82);
+}
+
+.chat-lightbox-image {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  cursor: default;
+}
+
+.chat-lightbox-close {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-image-loading {
+    animation: none;
+  }
+}
+
 /* A tool call of a reply: one line, opened for its input and output. */
 .chat-tool {
   align-self: flex-start;
