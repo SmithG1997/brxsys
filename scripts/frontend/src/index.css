@@ -1,0 +1,20 @@
+/* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
+
+.page {
+  padding-top: 32px;
+  padding-bottom: 48px;
+}
+
+/* A script's folder name can be 64 characters without a break: wrap it rather than widen the page. */
+.script-name {
+  overflow-wrap: anywhere;
+}
+
+/* Phones: the ui-kit's phone breakpoint, written out (CSS variables can't be used in @media). See
+   "Phones and touch screens" in ui-kit/README.md. Container already narrows the side padding. */
+@media (width < 640px) {
+  .page {
+    padding-top: 20px;
+    padding-bottom: 32px;
+  }
+}
