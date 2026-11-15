@@ -6,8 +6,10 @@ mod runner;
 mod runs;
 mod schedules;
 mod scripts;
+mod skills;
 mod spa;
 mod system;
+mod tools;
 mod user;
 
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -29,7 +31,11 @@ pub struct AppState {
 }
 
 fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
-    let router = Router::new().nest("/api", api::router(state));
+    // The agent's tools and skills are at the app's root, beside `/api` (see `brxsys-tool-api`).
+    let router = Router::new()
+        .nest("/api", api::router(state.clone()))
+        .merge(tools::router().with_state(state))
+        .merge(skills::router());
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {

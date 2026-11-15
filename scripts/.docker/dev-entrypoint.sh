@@ -25,6 +25,6 @@ if [[ ! -f node_modules/.scripts-lock-hash || "$(cat node_modules/.scripts-lock-
 fi
 
 (cd /app/scripts/frontend && exec pnpm dev) &
-(cd /app/scripts/backend && exec watchexec --restart --watch src --watch migrations --watch Cargo.toml --watch Cargo.lock -- cargo run) &
+(cd /app/scripts/backend && exec watchexec --restart --watch src --watch migrations --watch Cargo.toml --watch Cargo.lock --watch ../../agent/tool-api/src -- cargo run) &
 
 wait -n

@@ -54,7 +54,7 @@ pub fn router() -> Router<AppState> {
 }
 
 #[derive(Serialize)]
-struct ScriptView {
+pub struct ScriptView {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
@@ -77,6 +77,11 @@ async fn list_scripts(
     State(state): State<AppState>,
     _user: User,
 ) -> Result<Json<Vec<ScriptView>>, ApiError> {
+    Ok(Json(scripts(&state).await?))
+}
+
+/// Every script, the broken ones with their `error`.
+pub async fn scripts(state: &AppState) -> Result<Vec<ScriptView>, ApiError> {
     let listed = scripts::list(state.runner.scripts_dir()).await?;
     let views = listed
         .into_iter()
@@ -109,7 +114,7 @@ async fn list_scripts(
             },
         })
         .collect();
-    Ok(Json(views))
+    Ok(views)
 }
 
 #[derive(Default, Deserialize)]
@@ -173,18 +178,25 @@ async fn list_runs(
             "limit must be 1 to {MAX_LIMIT}"
         )));
     }
+    Ok(Json(list(&state, query.script, limit).await?))
+}
+
+/// The latest runs, of one script or of all, newest first, without their output.
+pub async fn list(
+    state: &AppState,
+    script: Option<String>,
+    limit: i64,
+) -> Result<Vec<Run>, ApiError> {
     let rows: Vec<Row> = sqlx::query_as(concat!(
         "SELECT ",
         columns!("x''"),
         " FROM runs WHERE ?1 IS NULL OR script = ?1 ORDER BY id DESC LIMIT ?2"
     ))
-    .bind(query.script)
+    .bind(script)
     .bind(limit)
     .fetch_all(state.runner.db())
     .await?;
-    Ok(Json(
-        rows.into_iter().map(|row| row.into_run(false)).collect(),
-    ))
+    Ok(rows.into_iter().map(|row| row.into_run(false)).collect())
 }
 
 async fn get_run(
@@ -212,7 +224,7 @@ async fn stop_run(
 }
 
 /// The run with its output: the live one while it's going on.
-async fn run(state: &AppState, id: i64) -> Result<Run, ApiError> {
+pub async fn run(state: &AppState, id: i64) -> Result<Run, ApiError> {
     let row = find(state.runner.db(), id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("there's no run {id}")))?;
@@ -256,26 +268,33 @@ struct Row {
 
 #[derive(Serialize)]
 pub struct Run {
-    id: i64,
-    script: String,
+    pub id: i64,
+    pub script: String,
     /// queued, running, succeeded, failed, timed_out or stopped.
-    status: String,
-    params: Value,
-    exit_code: Option<i64>,
+    pub status: String,
+    pub params: Value,
+    pub exit_code: Option<i64>,
     /// Why it ended as it did, unless it exited 0.
-    error: Option<String>,
+    pub error: Option<String>,
     /// stdout and stderr together: the last 1 MB. Only on a single run.
     #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<String>,
+    pub output: Option<String>,
     /// Whether the start of the output was cut off.
-    output_truncated: bool,
-    user_id: Option<i64>,
-    username: String,
-    source: String,
-    source_ref: Option<String>,
-    created_at: String,
-    started_at: Option<String>,
-    ended_at: Option<String>,
+    pub output_truncated: bool,
+    pub user_id: Option<i64>,
+    pub username: String,
+    pub source: String,
+    pub source_ref: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+}
+
+impl Run {
+    /// Whether it has ended: its status won't change any more.
+    pub fn ended(&self) -> bool {
+        !matches!(self.status.as_str(), "queued" | "running")
+    }
 }
 
 impl Row {

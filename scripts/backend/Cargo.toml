@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 axum = "0.8.9"
 bollard = "0.21.1"
+brxsys-tool-api = { path = "../../agent/tool-api" }
 bytes = "1.12.1"
 # Schedules: cron expressions (croner), evaluated in IANA time zones (chrono-tz).
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

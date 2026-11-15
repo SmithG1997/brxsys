@@ -37,10 +37,10 @@ const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Api,
-    // Started by the agent's tools and the kanban's script steps (later tasks).
-    #[allow(dead_code)]
+    /// The agent's tools.
     Tool,
     Schedule,
+    // The kanban's script steps (a later task).
     #[allow(dead_code)]
     Kanban,
 }
