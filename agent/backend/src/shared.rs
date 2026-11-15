@@ -1,17 +1,23 @@
 //! The agent's own tools: files in the shared folder, `/shared`, which every package has mounted and
 //! which outlives them. The model sees them as `shared_<name>`, as if they were a package's, and
 //! writes paths as they are in the agent's container. Paths must stay under `/shared`, through links
-//! too: a link may point elsewhere, but these tools don't follow it there.
+//! too: a link may point elsewhere, but these tools don't follow it there. `share_file` uploads a
+//! file to the system's file store, for showing it to the user in the chat.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use brxsys_tool_api::{ToolDefinition, ToolOutput};
 use regex::{Regex, RegexBuilder};
+use reqwest::{Url, header::CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::system_api::SystemApi;
 
 /// What the tools' names start with, as a package's name would.
 pub const NAME: &str = "shared";
@@ -31,6 +37,23 @@ const MAX_MATCHES: usize = 200;
 const MAX_MATCH_CHARS: usize = 300;
 /// A directory `list` and `search` don't go into.
 const SKIPPED_DIR: &str = ".git";
+/// The tool that uploads a file to the system's file store; it needs the system, so the tools
+/// call it apart from the others.
+pub const SHARE_FILE: &str = "share_file";
+/// What the system's file store takes at most.
+const MAX_SHARE_BYTES: u64 = 25 * 1024 * 1024;
+/// The longest file name the system's file store takes, in characters.
+const MAX_SHARE_FILENAME_CHARS: usize = 255;
+/// An upload that takes longer is given up.
+const SHARE_TIMEOUT: Duration = Duration::from_secs(120);
+/// What the chat shows as images, as the system serves them inline; other files are links.
+const IMAGE_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+];
 
 #[derive(Clone)]
 pub struct Shared {
@@ -131,6 +154,21 @@ pub fn definitions() -> Vec<ToolDefinition> {
             json!({ "path": path, "recursive": { "type": "boolean", "default": false } }),
             &["path"],
         ),
+        tool(
+            SHARE_FILE,
+            &format!(
+                "Share a file in the shared folder with the user: uploads it to the system's file \
+                 store and returns its id and the Markdown to put in your reply, which shows an \
+                 image in the chat (other files as a link). For showing the user a screenshot, a \
+                 design export or a chart; you can't see the image yourself. At most {} MB.",
+                MAX_SHARE_BYTES / 1024 / 1024
+            ),
+            json!({
+                "path": path,
+                "filename": { "type": "string", "description": "The name the user sees; the file's own by default." },
+            }),
+            &["path"],
+        ),
     ]
 }
 
@@ -198,6 +236,23 @@ pub struct DeleteInput {
     pub recursive: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareInput {
+    path: String,
+    filename: Option<String>,
+}
+
+/// What the file store answers for an upload.
+#[derive(Deserialize)]
+struct Uploaded {
+    id: String,
+    filename: String,
+    content_type: String,
+    size: u64,
+    url: String,
+}
+
 fn input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, String> {
     serde_json::from_value(input).map_err(|err| format!("invalid input: {err}"))
 }
@@ -216,6 +271,80 @@ impl Shared {
             Ok(Err(error)) => ToolOutput::error(error),
             Err(err) => ToolOutput::error(format!("the tool failed: {err}")),
         }
+    }
+
+    /// `share_file`: uploads a file to the system's file store as this package, and answers with
+    /// its id and the Markdown that shows it in the chat.
+    pub async fn share_file(&self, api: &SystemApi, input: Value) -> ToolOutput {
+        let shared = self.clone();
+        let read = match tokio::task::spawn_blocking(move || shared.read_shared(input)).await {
+            Ok(read) => read,
+            Err(err) => return ToolOutput::error(format!("the tool failed: {err}")),
+        };
+        let result = match read {
+            Ok((path, filename, bytes)) => upload(api, &path, &filename, bytes).await,
+            Err(err) => Err(err),
+        };
+        result.unwrap_or_else(ToolOutput::error)
+    }
+
+    /// The path, the name to give it and the bytes of the file `share_file` uploads.
+    fn read_shared(&self, value: Value) -> Result<(String, String, Vec<u8>), String> {
+        let input: ShareInput = input(value)?;
+        let path = input.path;
+        let local = self.resolve(&path, true)?;
+        let meta = fs::metadata(&local).map_err(|err| failed(&path, err))?;
+        if meta.is_dir() {
+            return Err(format!("{path} is a directory: share a file in it"));
+        }
+        // Devices, FIFOs and sockets: reading them may never end (`/dev/zero`) or never start.
+        let not_a_file = || format!("{path} isn't a regular file: only files can be shared");
+        if !meta.is_file() {
+            return Err(not_a_file());
+        }
+        let too_big = |len: u64| {
+            format!(
+                "{path} is too big to share ({}): the file store takes at most {} MB",
+                size(len),
+                MAX_SHARE_BYTES / 1024 / 1024
+            )
+        };
+        if meta.len() > MAX_SHARE_BYTES {
+            return Err(too_big(meta.len()));
+        }
+        let filename = input
+            .filename
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                local
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .ok_or_else(|| format!("{path} has no file name: give a filename"))?;
+        if filename.chars().count() > MAX_SHARE_FILENAME_CHARS {
+            return Err(format!(
+                "the filename is too long: the file store takes at most \
+                 {MAX_SHARE_FILENAME_CHARS} characters"
+            ));
+        }
+        let file = fs::File::open(&local).map_err(|err| failed(&path, err))?;
+        // It may have been replaced since.
+        if !file.metadata().map_err(|err| failed(&path, err))?.is_file() {
+            return Err(not_a_file());
+        }
+        // It may have grown since: read no more than one byte over the limit.
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_SHARE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| failed(&path, err))?;
+        if bytes.len() as u64 > MAX_SHARE_BYTES {
+            return Err(format!(
+                "{path} is too big to share: the file store takes at most {} MB",
+                MAX_SHARE_BYTES / 1024 / 1024
+            ));
+        }
+        Ok((path, filename, bytes))
     }
 
     fn run(&self, name: &str, value: Value) -> Result<String, String> {
@@ -501,6 +630,92 @@ impl Shared {
     }
 }
 
+/// Uploads a file's bytes to the system's `POST /api/files` as this package (from `path`, for the
+/// answer), with the content type its name says.
+async fn upload(
+    api: &SystemApi,
+    path: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Result<ToolOutput, String> {
+    let (system, token) = api.system()?;
+    let mut url = Url::parse(&format!("{system}/api/files"))
+        .map_err(|err| format!("invalid system URL: {err}"))?;
+    url.query_pairs_mut().append_pair("filename", filename);
+    let response = api
+        .http
+        .post(url)
+        .timeout(SHARE_TIMEOUT)
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, guess_content_type(filename))
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|err| format!("couldn't upload {path}: {err}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body: Value = response.json().await.unwrap_or_default();
+        let reason = body["error"]
+            .as_str()
+            .map_or_else(|| format!("the system answered {status}"), str::to_owned);
+        return Err(format!("couldn't upload {path}: {reason}"));
+    }
+    let file: Uploaded = response
+        .json()
+        .await
+        .map_err(|err| format!("the system answered something else: {err}"))?;
+    Ok(ToolOutput::text(format!(
+        "Uploaded it as file {} ({}, {}). To show it to the user, put this in your reply:\n\n{}",
+        file.id,
+        file.content_type,
+        size(file.size),
+        markdown(&file)
+    )))
+}
+
+/// An image for those the chat shows, a link for the rest, with the name as the text.
+fn markdown(file: &Uploaded) -> String {
+    let mut name = String::new();
+    for c in file.filename.chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '&') {
+            name.push('\\');
+        }
+        name.push(c);
+    }
+    let essence = file
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let image = if IMAGE_TYPES.contains(&essence.as_str()) { "!" } else { "" };
+    format!("{image}[{name}]({})", file.url)
+}
+
+/// The content type a file's name says, as the system would guess it; the system guesses the
+/// rest itself from the name when it's sent as bytes.
+fn guess_content_type(filename: &str) -> &'static str {
+    let extension = match filename.rsplit_once('.') {
+        Some((_, extension)) => extension.to_ascii_lowercase(),
+        None => return "application/octet-stream",
+    };
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
 /// What went wrong with a path, for the model.
 fn failed(path: &str, err: io::Error) -> String {
     match err.kind() {
@@ -732,6 +947,155 @@ mod tests {
         assert!(shared.run("delete", json!({"path": "/shared/p", "recursive": true})).is_ok());
         assert_eq!(shared.run("list", json!({})), Ok("q/".into()));
         assert!(shared.run("list", json!({"path": "/shared/p"})).unwrap_err().contains("doesn't exist"));
+    }
+
+    /// A file store that keeps what it got (query, content type, token, size) and answers like the
+    /// system's; `filename=full.png` gets its 413.
+    async fn file_store() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::{
+            Json, Router,
+            body::Bytes,
+            extract::RawQuery,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        let app = Router::new().route(
+            "/api/files",
+            post(move |query: RawQuery, headers: HeaderMap, body: Bytes| {
+                let log = std::sync::Arc::clone(&log);
+                async move {
+                    let header = |name: &str| headers[name].to_str().unwrap().to_owned();
+                    let query = query.0.unwrap_or_default();
+                    let filename = Url::parse(&format!("http://x/?{query}"))
+                        .unwrap()
+                        .query_pairs()
+                        .find(|(key, _)| key == "filename")
+                        .map(|(_, value)| value.into_owned())
+                        .unwrap_or_default();
+                    log.lock().unwrap().push(json!({
+                        "query": query,
+                        "filename": filename,
+                        "content_type": header("content-type"),
+                        "auth": header("authorization"),
+                        "size": body.len(),
+                    }));
+                    if filename == "full.png" {
+                        let error = json!({"error": "files can be at most 25 MB"});
+                        return (StatusCode::PAYLOAD_TOO_LARGE, Json(error)).into_response();
+                    }
+                    let id = "0123456789abcdef0123456789abcdef";
+                    let file = json!({
+                        "id": id, "filename": filename, "content_type": header("content-type"),
+                        "size": body.len(), "created_at": "2026-11-15T00:00:00Z",
+                        "url": format!("/api/files/{id}"),
+                    });
+                    (StatusCode::CREATED, Json(file)).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, seen)
+    }
+
+    fn text(output: &ToolOutput) -> &str {
+        match &output.content[..] {
+            [brxsys_tool_api::Content::Text { text }] => text,
+            _ => panic!("no text in {output:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn shares_files_through_the_file_store() {
+        let (dir, shared) = shared();
+        let (url, seen) = file_store().await;
+        let api = SystemApi::at(&url, "secret");
+        fs::create_dir(shared.root.join("shots")).unwrap();
+        fs::write(shared.root.join("shots/page.PNG"), b"\x89PNG data").unwrap();
+        fs::write(shared.root.join("report.pdf"), b"%PDF").unwrap();
+
+        let output = shared
+            .share_file(&api, json!({"path": "/shared/shots/page.PNG"}))
+            .await;
+        assert!(!output.is_error, "{output:?}");
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            text(&output),
+            format!(
+                "Uploaded it as file {id} (image/png, 9 B). To show it to the \
+                 user, put this in your reply:\n\n![page.PNG](/api/files/{id})"
+            )
+        );
+        let got = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(got["filename"], "page.PNG");
+        assert_eq!(got["content_type"], "image/png");
+        assert_eq!(got["auth"], "Bearer secret");
+        assert_eq!(got["size"], 9);
+
+        // Another name, encoded in the query and escaped in the Markdown; not an image: a link.
+        let input = json!({"path": "/shared/report.pdf", "filename": " a&lt;b [1].pdf "});
+        let output = shared.share_file(&api, input).await;
+        assert!(!output.is_error, "{output:?}");
+        assert!(
+            text(&output).ends_with(&format!("\n\n[a\\&lt;b \\[1\\].pdf](/api/files/{id})")),
+            "{}",
+            text(&output)
+        );
+        let got = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(got["query"], "filename=a%26lt%3Bb+%5B1%5D.pdf");
+        assert_eq!(got["content_type"], "application/pdf");
+
+        // The system's refusal is the tool's error.
+        let input = json!({"path": "/shared/report.pdf", "filename": "full.png"});
+        let output = shared.share_file(&api, input).await;
+        assert!(output.is_error);
+        assert_eq!(
+            text(&output),
+            "couldn't upload /shared/report.pdf: files can be at most 25 MB"
+        );
+
+        // What never reaches the system.
+        seen.lock().unwrap().clear();
+        fs::write(dir.path().join("secret.png"), "x").unwrap();
+        symlink(dir.path().join("secret.png"), shared.root.join("out.png")).unwrap();
+        let big = fs::File::create(shared.root.join("big.bin")).unwrap();
+        big.set_len(MAX_SHARE_BYTES + 1).unwrap();
+        // Reading a FIFO would wait for a writer, a device might never end.
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(shared.root.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(fifo.success());
+        let _socket = std::os::unix::net::UnixListener::bind(shared.root.join("socket")).unwrap();
+        let long = format!("{}.png", "a".repeat(MAX_SHARE_FILENAME_CHARS));
+        for (input, error) in [
+            (json!({"path": "/shared/missing.png"}), "doesn't exist"),
+            (json!({"path": "/shared/shots"}), "is a directory"),
+            (json!({"path": "/shared"}), "is a directory"),
+            (json!({"path": "/shared/out.png"}), "leads out of /shared"),
+            (json!({"path": "/etc/passwd"}), "isn't in /shared"),
+            (json!({"path": "/shared/big.bin"}), "too big to share (25.0 MB)"),
+            (json!({"path": "/shared/report.pdf", "name": "x"}), "unknown field `name`"),
+            (json!({"path": "/shared/fifo"}), "isn't a regular file"),
+            (json!({"path": "/shared/socket"}), "isn't a regular file"),
+            (json!({"path": "/shared/report.pdf", "filename": long}), "filename is too long"),
+        ] {
+            let output = shared.share_file(&api, input.clone()).await;
+            assert!(output.is_error, "{input}");
+            assert!(text(&output).contains(error), "{input}: {}", text(&output));
+        }
+        assert!(seen.lock().unwrap().is_empty());
+
+        // No system to upload to.
+        let nowhere = SystemApi::at("http://127.0.0.1:9", "secret");
+        let output = shared
+            .share_file(&nowhere, json!({"path": "/shared/report.pdf"}))
+            .await;
+        assert!(output.is_error && text(&output).starts_with("couldn't upload /shared/report.pdf: "));
     }
 
     #[test]
