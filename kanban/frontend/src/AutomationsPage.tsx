@@ -590,16 +590,32 @@ function useScripts(): ScriptsToPick | null {
 /** Params as the editor shows them: pretty JSON, `{}` when there are none. */
 const paramsText = (params: NodeConfig['params']) => JSON.stringify(params ?? {}, null, 2)
 
-/** The params, if the text is a JSON object; else why not. */
+/** What the params' strings may say, when the scripts list doesn't say. */
+const PLACEHOLDERS = ['{task.id}', '{task.title}', '{board.id}', '{column.id}', '{run.id}', '{step.id}']
+
+/** The most a script step's params may take, as JSON (`MAX_PARAMS` in the backend's pipelines.rs). */
+const MAX_PARAMS = 20_000
+
+/** JSON with the objects' keys sorted, to compare params whatever order the backend keeps them in. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_, v: unknown) =>
+    v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : v,
+  )
+
+/** The params, if the text is a JSON object that isn't too big; else why not. */
 function parseParams(text: string): Record<string, unknown> | string {
   if (!text.trim()) return {}
+  let value: unknown
   try {
-    const value: unknown = JSON.parse(text)
-    if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
-    return 'The params are a JSON object, like {"branch": "{task.id}"}.'
+    value = JSON.parse(text)
   } catch (err) {
     return `Not JSON: ${err instanceof Error ? err.message : String(err)}`
   }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'The params are a JSON object, like {"branch": "{task.id}"}.'
+  // The backend counts the compact JSON's bytes.
+  const size = new TextEncoder().encode(JSON.stringify(value)).length
+  if (size > MAX_PARAMS) return `Too long: ${size.toLocaleString('en')} characters as JSON, at most ${MAX_PARAMS.toLocaleString('en')}.`
+  return value as Record<string, unknown>
 }
 
 /** A script step: which script of the scripts package, its params, a timeout, and its look. */
@@ -608,27 +624,47 @@ function ScriptSettings({ config, onSet }: { config: NodeConfig; onSet: (changes
   const [params, setParams] = useState(() => paramsText(config.params))
   const [timeout, setTimeoutText] = useState(config.timeout_s ? String(config.timeout_s) : '')
   const parsed = parseParams(params)
+  // A change from elsewhere (another tab, the API) replaces the text, unless it already says that.
+  const paramsJson = canonical(config.params ?? {})
+  useEffect(() => {
+    setParams((text) => {
+      const current = parseParams(text)
+      return typeof current !== 'string' && canonical(current) === paramsJson ? text : paramsText(JSON.parse(paramsJson) as NodeConfig['params'])
+    })
+  }, [paramsJson])
+  useEffect(() => {
+    setTimeoutText((text) => {
+      const current = text.trim() ? parseWhole(text, 1, 3600) : null
+      return current === (config.timeout_s ?? null) ? text : config.timeout_s ? String(config.timeout_s) : ''
+    })
+  }, [config.timeout_s])
   const timeoutValid = !timeout.trim() || parseWhole(timeout, 1, 3600) !== null
   const name = config.script ?? ''
   const picked = scripts?.scripts.find((s) => s.name === name)
   // Without the scripts package (or its list), the name is typed in.
   const listed = scripts?.available && !scripts.error
+  const unlisted = scripts && !listed ? (scripts.error ? `Couldn't list the scripts (${scripts.error}); type the script's name.` : `The scripts package (${scripts.package}) isn't there; type the script's name.`) : undefined
   const scriptError = !name.trim()
-    ? 'Pick the script the step runs.'
+    ? (unlisted ?? 'Pick the script the step runs.')
     : listed && !picked
       ? `There's no script “${name}” in the scripts package.`
       : picked?.error
         ? `The script is broken: ${picked.error}`
         : undefined
-  const hint = picked?.description ?? (scripts && !listed ? (scripts.error ?? `The scripts package (${scripts.package}) isn't there; type the script's name.`) : undefined)
-  const placeholders = scripts?.placeholders ?? ['{task.id}', '{task.title}', '{board.id}', '{column.id}', '{run.id}', '{step.id}']
+  const hint = picked?.description ?? unlisted
+  const placeholders = scripts?.placeholders?.length ? scripts.placeholders : PLACEHOLDERS
 
   return (
     <div className="pipe-agent">
       <Section title="Script">
         <div className="pipe-fields pipe-fields--script">
           <Field label="Script" error={scripts ? scriptError : undefined} hint={scriptError ? undefined : hint}>
-            {listed ? (
+            {!scripts ? (
+              // Still loading: a text field here would turn into the picker under the user's typing.
+              <Select aria-label="Script" value="" disabled aria-busy>
+                <option value="">Loading the scripts…</option>
+              </Select>
+            ) : listed ? (
               <Select aria-label="Script" value={name} aria-invalid={!!scriptError || undefined} onChange={(event) => onSet({ script: event.target.value })}>
                 <option value="">Pick a script…</option>
                 {name && !picked && <option value={name}>{name} (not found)</option>}
@@ -639,7 +675,7 @@ function ScriptSettings({ config, onSet }: { config: NodeConfig; onSet: (changes
                 ))}
               </Select>
             ) : (
-              <Input aria-label="Script" maxLength={64} value={name} placeholder="e.g. deploy" invalid={!!scripts && !name.trim()} onChange={(event) => onSet({ script: event.target.value })} />
+              <Input aria-label="Script" maxLength={64} value={name} placeholder="e.g. deploy" invalid={!name.trim()} onChange={(event) => onSet({ script: event.target.value })} />
             )}
           </Field>
           <Field
