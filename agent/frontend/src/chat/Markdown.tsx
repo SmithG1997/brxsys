@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ComponentProps } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { downloadFile, fileBlob, fileId, loadedFile } from './files'
+import { downloadFile, fileBlob, fileId, loadedFile, markUndecodable, undecodable } from './files'
 
 /** What Tab can reach in the lightbox. */
 const FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
@@ -57,10 +57,10 @@ function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: ()
 function FileImage({ id, alt }: { id: string; alt: string }) {
   // Keyed by id where it's used, so a changed src starts over rather than showing the old image.
   // A file fetched already shows at once, without a frame of the loading placeholder.
-  const [state, setState] = useState<{ url: string | null; failed: boolean }>(() => ({
-    url: loadedFile(id)?.url ?? null,
-    failed: false,
-  }))
+  // A file whose bytes didn't decode before shows as unavailable at once, not as a broken image.
+  const [state, setState] = useState<{ url: string | null; failed: boolean }>(() =>
+    undecodable(id) ? { url: null, failed: true } : { url: loadedFile(id)?.url ?? null, failed: false },
+  )
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const refocus = useRef(false)
@@ -71,10 +71,12 @@ function FileImage({ id, alt }: { id: string; alt: string }) {
     button.current?.focus()
   }, [open])
   useEffect(() => {
-    if (loadedFile(id)) return
+    // Always awaited, even when the first render found nothing: another copy of the image may
+    // have finished the fetch since then (the cached promise then resolves at once). A failure
+    // already shown (bytes that aren't an image) stays.
     let live = true
     fileBlob(id).then(
-      (file) => live && setState({ url: file.url, failed: false }),
+      (file) => live && setState((prev) => (prev.failed || prev.url === file.url ? prev : { url: file.url, failed: false })),
       () => live && setState({ url: null, failed: true }),
     )
     return () => {
@@ -109,7 +111,14 @@ function FileImage({ id, alt }: { id: string; alt: string }) {
         }}
       >
         {/* Bytes that aren't an image (e.g. a PDF) fail here, after the fetch worked. */}
-        <img src={url} alt={alt} onError={() => setState({ url: null, failed: true })} />
+        <img
+          src={url}
+          alt={alt}
+          onError={() => {
+            markUndecodable(id)
+            setState({ url: null, failed: true })
+          }}
+        />
       </button>
       {open && (
         <Lightbox

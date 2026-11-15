@@ -55,6 +55,18 @@ export function fileBlob(id: string): Promise<FileBlob> {
   return file
 }
 
+/** The files whose bytes didn't decode as an image (e.g. a PDF in `![…](…)`), so a revisit shows
+ * them as unavailable at once instead of painting broken images first. */
+const notImages = new Set<string>()
+
+export function markUndecodable(id: string): void {
+  notImages.add(id)
+}
+
+export function undecodable(id: string): boolean {
+  return notImages.has(id)
+}
+
 /** The file if it's been fetched already, else `null`. */
 export function loadedFile(id: string): FileBlob | null {
   return loaded.get(id) ?? null
