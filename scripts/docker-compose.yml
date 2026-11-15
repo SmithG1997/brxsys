@@ -1,0 +1,113 @@
+# Development: sources are bind-mounted, backend and frontend hot-reload, and the dev client
+# tunnels the app to the system as dev_scripts.
+# The whole repo is mounted so the frontend can use the workspace's @brxsys/ui-kit; kit edits hot-reload too.
+# The system must be running (system/docker-compose.yml): the dev client reaches it on the shared
+# external brxsys network. Create it once with: docker network create brxsys
+# Put an API token (system settings → API tokens) in .env as BRXSYS_API_TOKEN=bxu_...
+# Open http://localhost:8080/pages/dev_scripts/ (or /pkg/dev_scripts/ on its own).
+# Scripts go in the shared volume's scripts/ folder, e.g.
+#   docker compose exec scripts sh -c 'mkdir -p /shared/scripts/hello && cd /shared/scripts/hello && printf "image: alpine\\ncommand: echo hi\\n" > script.yml'
+#
+# To also tunnel it into a remote system (e.g. a real brxsys, to try it there and pin its page),
+# put that system's address and an API token of it in .env too, and turn on the remote profile:
+#   BRXSYS_REMOTE_URL=https://brxsys.example
+#   BRXSYS_REMOTE_TOKEN=bxu_...
+#   COMPOSE_PROFILES=remote
+name: brxsys-scripts
+
+services:
+  scripts:
+    build:
+      context: .docker
+      dockerfile: Dockerfile.dev
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: brxsys/scripts:dev
+    init: true
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,brxsys_scripts=debug}
+      # What the system gives an installed package, for the app as tunnelled: its name, where it's
+      # served (the dev server needs it for its URLs), and the system's address. The dev client's
+      # API token stands in for the package token.
+      BRXSYS_PKG_NAME: dev_scripts
+      BRXSYS_PUBLIC_PATH: /pkg/dev_scripts/
+      BRXSYS_URL: http://brxsys-system:8080
+      BRXSYS_TOKEN: ${BRXSYS_API_TOKEN:-}
+      # The remote system it's also tunnelled into, if any: its pages are registered there too.
+      BRXSYS_DEV_REMOTE_URL: ${BRXSYS_REMOTE_URL:-}
+      BRXSYS_DEV_REMOTE_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5m
+      start_interval: 5s
+    volumes:
+      - ..:/app
+      # The package's data and shared dirs, as the system mounts them: the runs' database lives in
+      # /data, the scripts in /shared/scripts. Runs get the same shared mount (a volume here).
+      - data:/data
+      - shared:/shared
+      # docker_host_access: runs are containers on the host's Docker.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # pnpm workspace installs live in volumes, so they don't mix with node_modules on the host.
+      - node-modules:/app/node_modules
+      - ui-kit-node-modules:/app/ui-kit/node_modules
+      - frontend-node-modules:/app/scripts/frontend/node_modules
+      - pnpm-store:/home/dev/.local/share/pnpm
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/home/dev/target
+    networks:
+      - default
+      - brxsys
+
+  dev-client:
+    image: brxsys/dev-client:latest
+    init: true
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      BRXSYS_SERVER: http://brxsys-system:8080
+      BRXSYS_API_TOKEN: ${BRXSYS_API_TOKEN:-}
+      # Named after the project, not "app": other projects' services share the brxsys network too.
+      TARGET: http://scripts:8080
+      MANIFEST: /manifest.json
+      # Tunnels the app as dev_scripts, so it doesn't collide with the installed package.
+      NAME_PREFIX: dev_
+    volumes:
+      - ./manifest.json:/manifest.json:ro
+      - ./icon.svg:/icon.svg:ro
+    networks:
+      - default
+      - brxsys
+
+  # The same app tunnelled into the remote system, with the remote profile.
+  remote-dev-client:
+    image: brxsys/dev-client:latest
+    profiles: [remote]
+    init: true
+    restart: unless-stopped
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      BRXSYS_SERVER: ${BRXSYS_REMOTE_URL:-}
+      BRXSYS_API_TOKEN: ${BRXSYS_REMOTE_TOKEN:-}
+      TARGET: http://scripts:8080
+      MANIFEST: /manifest.json
+      NAME_PREFIX: dev_
+    volumes:
+      - ./manifest.json:/manifest.json:ro
+      - ./icon.svg:/icon.svg:ro
+
+networks:
+  brxsys:
+    external: true
+
+volumes:
+  data:
+  shared:
+  node-modules:
+  ui-kit-node-modules:
+  frontend-node-modules:
+  pnpm-store:
+  cargo-registry:
+  cargo-target:

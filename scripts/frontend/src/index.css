@@ -1,0 +1,15 @@
+/* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
+
+.page {
+  padding-top: 32px;
+  padding-bottom: 48px;
+}
+
+/* Phones: the ui-kit's phone breakpoint, written out (CSS variables can't be used in @media). See
+   "Phones and touch screens" in ui-kit/README.md. Container already narrows the side padding. */
+@media (width < 640px) {
+  .page {
+    padding-top: 20px;
+    padding-bottom: 32px;
+  }
+}
