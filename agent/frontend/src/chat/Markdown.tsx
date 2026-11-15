@@ -30,9 +30,13 @@ function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: ()
       // The browser may close it without a cancel event (e.g. a second Escape in a row): follow it.
       onClose={onClose}
       onClick={(event) => {
+        // React events bubble through the portal to the image's React parents: for an image inside
+        // a file link, a click here would also download the file.
+        event.stopPropagation()
         // Anywhere but the image itself (the backdrop, the space around it) closes it.
         if (!(event.target instanceof HTMLImageElement)) onClose()
       }}
+      onAuxClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (event.key !== 'Tab') return
         const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)]
