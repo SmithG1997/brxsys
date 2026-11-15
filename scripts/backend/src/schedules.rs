@@ -291,7 +291,7 @@ struct LastRun {
 }
 
 #[derive(Serialize)]
-struct ScheduleView {
+pub struct ScheduleView {
     id: i64,
     script: String,
     cron: String,
@@ -350,14 +350,22 @@ async fn list(
     State(state): State<AppState>,
     _user: User,
 ) -> Result<Json<Vec<ScheduleView>>, ApiError> {
+    Ok(Json(views(&state, None).await?))
+}
+
+/// The schedules, or only the script's.
+pub async fn views(state: &AppState, script: Option<&str>) -> Result<Vec<ScheduleView>, ApiError> {
     let db = state.runner.db();
-    let rows: Vec<Row> = sqlx::query_as(select!("ORDER BY id")).fetch_all(db).await?;
+    let rows: Vec<Row> = sqlx::query_as(select!("WHERE ?1 IS NULL OR script = ?1 ORDER BY id"))
+        .bind(script)
+        .fetch_all(db)
+        .await?;
     let now = Utc::now();
     let mut views = Vec::with_capacity(rows.len());
     for row in rows {
         views.push(view(db, row, now).await?);
     }
-    Ok(Json(views))
+    Ok(views)
 }
 
 async fn show(
@@ -391,17 +399,17 @@ fn bad_request(error: String) -> ApiError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewSchedule {
-    script: String,
-    cron: String,
+pub struct NewSchedule {
+    pub script: String,
+    pub cron: String,
     #[serde(default)]
-    timezone: Option<String>,
+    pub timezone: Option<String>,
     #[serde(default)]
-    params: Option<Value>,
+    pub params: Option<Value>,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub enabled: Option<bool>,
     #[serde(default)]
-    note: Option<String>,
+    pub note: Option<String>,
 }
 
 async fn create(
@@ -409,6 +417,18 @@ async fn create(
     user: User,
     Json(body): Json<NewSchedule>,
 ) -> Result<(StatusCode, Json<ScheduleView>), ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(insert(&state, &user, body).await?),
+    ))
+}
+
+/// Makes a schedule whose runs run as `user`.
+pub async fn insert(
+    state: &AppState,
+    user: &User,
+    body: NewSchedule,
+) -> Result<ScheduleView, ApiError> {
     let cron = body.cron.trim().to_owned();
     parse_cron(&cron).map_err(bad_request)?;
     let timezone =
@@ -433,24 +453,24 @@ async fn create(
     .await?;
     state.scheduler.wake();
     let row = find(db, id).await?;
-    Ok((StatusCode::CREATED, Json(view(db, row, Utc::now()).await?)))
+    view(db, row, Utc::now()).await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ScheduleChange {
+pub struct ScheduleChange {
     #[serde(default)]
-    script: Option<String>,
+    pub script: Option<String>,
     #[serde(default)]
-    cron: Option<String>,
+    pub cron: Option<String>,
     #[serde(default)]
-    timezone: Option<String>,
+    pub timezone: Option<String>,
     #[serde(default)]
-    params: Option<Value>,
+    pub params: Option<Value>,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub enabled: Option<bool>,
     #[serde(default)]
-    note: Option<String>,
+    pub note: Option<String>,
 }
 
 /// Changes the fields given. The script and params are checked again only when one of them
@@ -461,6 +481,15 @@ async fn update(
     Path(id): Path<i64>,
     Json(change): Json<ScheduleChange>,
 ) -> Result<Json<ScheduleView>, ApiError> {
+    Ok(Json(change_schedule(&state, id, change).await?))
+}
+
+/// Changes the fields given (see [`update`]).
+pub async fn change_schedule(
+    state: &AppState,
+    id: i64,
+    change: ScheduleChange,
+) -> Result<ScheduleView, ApiError> {
     let db = state.runner.db();
     let mut row = find(db, id).await?;
     if let Some(cron) = change.cron {
@@ -503,7 +532,7 @@ async fn update(
     .await?;
     state.scheduler.wake();
     let row = find(db, id).await?;
-    Ok(Json(view(db, row, Utc::now()).await?))
+    view(db, row, Utc::now()).await
 }
 
 /// Deletes the schedule; its runs stay.
@@ -512,6 +541,12 @@ async fn delete(
     _user: User,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    remove(&state, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the schedule; its runs stay.
+pub async fn remove(state: &AppState, id: i64) -> Result<(), ApiError> {
     let result = sqlx::query("DELETE FROM schedules WHERE id = ?")
         .bind(id)
         .execute(state.runner.db())
@@ -520,7 +555,7 @@ async fn delete(
         return Err(ApiError::NotFound(format!("there's no schedule {id}")));
     }
     state.scheduler.wake();
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[cfg(test)]

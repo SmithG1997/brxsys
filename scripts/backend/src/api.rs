@@ -46,6 +46,8 @@ mod tests {
 
     struct Api {
         app: axum::Router,
+        /// The agent's tools, at the app's root.
+        tools: axum::Router,
         runner: Arc<Runner>,
         scheduler: Arc<Scheduler>,
         fake: Arc<Fake>,
@@ -73,11 +75,13 @@ mod tests {
                 },
             ));
             let scheduler = Arc::new(Scheduler::new(runner.clone()));
+            let state = AppState {
+                runner: runner.clone(),
+                scheduler: scheduler.clone(),
+            };
             Self {
-                app: super::router(AppState {
-                    runner: runner.clone(),
-                    scheduler: scheduler.clone(),
-                }),
+                app: super::router(state.clone()),
+                tools: crate::tools::router().with_state(state),
                 runner,
                 scheduler,
                 fake,
@@ -1013,5 +1017,337 @@ parameters:
         assert_eq!(got["enabled"], true);
         assert_eq!(got["last_run"]["status"], "failed");
         assert_eq!(got["last_run"]["id"], runs[1]["id"]);
+    }
+
+    impl Api {
+        /// Calls a tool as the agent does: as its package, for user 1.
+        async fn tool_call(&self, name: &str, input: Value) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/ai/v1/tools/{name}"))
+                .header("x-brxsys-source-pkg", "agent")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"input": input, "session": "7", "user": 1}).to_string(),
+                ))
+                .unwrap();
+            let response = self.tools.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        /// Calls a tool that must work, and answers its text.
+        async fn tool(&self, name: &str, input: Value) -> String {
+            let (status, output) = self.tool_call(name, input).await;
+            assert_eq!(status, StatusCode::OK, "{output}");
+            assert_eq!(output["is_error"], Value::Null, "{name}: {output}");
+            output["content"][0]["text"].as_str().unwrap().to_owned()
+        }
+
+        /// Calls a tool that must fail, and answers its error.
+        async fn tool_error(&self, name: &str, input: Value) -> String {
+            let (status, output) = self.tool_call(name, input).await;
+            assert_eq!(status, StatusCode::OK, "{output}");
+            assert_eq!(output["is_error"], true, "{name}: {output}");
+            output["content"][0]["text"].as_str().unwrap().to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_listed_for_a_package_or_a_user() {
+        let api = Api::new().await;
+        let request = |headers: &[(&str, &str)]| {
+            let mut request = Request::get("/ai/v1/tools");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            request.body(Body::empty()).unwrap()
+        };
+        let response = api
+            .tools
+            .clone()
+            .oneshot(request(&[("x-brxsys-source-pkg", "agent")]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let tools: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(tools.as_array().unwrap().len(), 8);
+        assert_eq!(tools[1]["name"], "run");
+        assert_eq!(tools[1]["input_schema"]["required"], json!(["name"]));
+
+        let response = api.tools.clone().oneshot(request(&[])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let (status, _) = api.tool_call("nope", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_tools_list_and_run_scripts_as_the_user() {
+        let api = Api::new().await;
+        assert!(api.tool("list", json!({})).await.contains("no scripts yet"));
+        api.script(
+            "hello",
+            "description: Says hello\nimage: alpine\ncommand: [print:hello env:BRX_USER_ID env:BRX_USERNAME stdin]\nparameters: {type: object, properties: {who: {type: string}}}\n",
+        );
+        api.script("broken", "image: alpine\n");
+        let listed: Value = serde_json::from_str(&api.tool("list", Value::Null).await).unwrap();
+        assert_eq!(listed[0]["name"], "broken");
+        assert_eq!(listed[0]["error"], "`command` is required");
+        assert_eq!(listed[1]["description"], "Says hello");
+        assert_eq!(
+            listed[1]["parameters"]["properties"]["who"]["type"],
+            "string"
+        );
+
+        let text = api
+            .tool("run", json!({"name": "hello", "params": {"who": "you"}}))
+            .await;
+        assert!(
+            text.starts_with("Run 1 of hello: succeeded, exit code 0.\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Output:\nhello\nBRX_USER_ID=1\nBRX_USERNAME=user 1\n{\"who\":\"you\"}"),
+            "{text}"
+        );
+        let run = api.get(&json!(1)).await;
+        assert_eq!(run["source"], "tool");
+        assert_eq!(run["user_id"], 1);
+        assert_eq!(run["username"], "user 1");
+
+        // Without params, they're {}.
+        let text = api
+            .tool("run", json!({"name": "hello", "wait_s": 10}))
+            .await;
+        assert!(text.ends_with("\n{}"), "{text}");
+
+        // A signed-in user calling the tools themself is who they say.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/ai/v1/tools/run")
+            .header("x-brxsys-user", "2")
+            .header("x-brxsys-username", "bob")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"input": {"name": "hello"}, "session": "s", "user": 1}).to_string(),
+            ))
+            .unwrap();
+        let response = api.tools.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let run = api.get(&json!(3)).await;
+        assert_eq!(
+            (run["user_id"].clone(), run["username"].clone()),
+            (json!(2), json!("bob"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tools_refuse_bad_input_with_the_reason() {
+        let api = Api::new().await;
+        api.script(
+            "typed",
+            "image: alpine\ncommand: x\nparameters: {type: object, properties: {n: {type: integer}}, required: [n]}\n",
+        );
+        let error = api.tool_error("run", json!({"name": "absent"})).await;
+        assert_eq!(error, "there's no script named \"absent\"");
+        let error = api
+            .tool_error("run", json!({"name": "typed", "params": {"n": "two"}}))
+            .await;
+        assert!(error.starts_with("invalid params: /n:"), "{error}");
+        let error = api
+            .tool_error("run", json!({"name": "typed", "params": [1]}))
+            .await;
+        assert_eq!(error, "params must be an object");
+        let error = api
+            .tool_error(
+                "run",
+                json!({"name": "typed", "params": {"n": 1}, "wait_s": 301}),
+            )
+            .await;
+        assert_eq!(error, "wait_s can be at most 300");
+        let error = api.tool_error("run", json!({"params": {}})).await;
+        assert!(
+            error.starts_with("invalid input: missing field `name`"),
+            "{error}"
+        );
+        let error = api
+            .tool_error("run", json!({"name": "typed", "extra": 1}))
+            .await;
+        assert!(
+            error.starts_with("invalid input: unknown field `extra`"),
+            "{error}"
+        );
+        let error = api.tool_error("runs", json!({"id": 99})).await;
+        assert_eq!(error, "there's no run 99");
+        let error = api.tool_error("runs", json!({"limit": 0})).await;
+        assert_eq!(error, "limit must be 1 to 100");
+        let error = api.tool_error("stop", json!({"id": "one"})).await;
+        assert!(error.starts_with("invalid input:"), "{error}");
+        // None of these made a run.
+        assert_eq!(api.tool("runs", json!({})).await, "There are no runs.");
+    }
+
+    #[tokio::test]
+    async fn the_tools_leave_a_long_run_going_and_stop_it() {
+        let api = Api::new().await;
+        api.script(
+            "slow",
+            "image: alpine\ncommand: [print:started sleep:5000]\n",
+        );
+        let text = api.tool("run", json!({"name": "slow", "wait_s": 0})).await;
+        assert!(text.starts_with("Run 1 of slow is still "), "{text}");
+        assert!(text.contains("runs {\"id\": 1}"), "{text}");
+        api.until(&json!(1), |run| run["output"] == "started\n")
+            .await;
+
+        let text = api.tool("runs", json!({"id": 1})).await;
+        assert!(text.starts_with("Run 1 of slow: running."), "{text}");
+        assert!(text.ends_with("Output:\nstarted\n"), "{text}");
+
+        let text = api.tool("stop", json!({"id": 1})).await;
+        assert!(text.starts_with("Run 1 of slow: stopped"), "{text}");
+        assert!(text.contains("(stopped by user 1)"), "{text}");
+        let error = api.tool_error("stop", json!({"id": 1})).await;
+        assert_eq!(error, "run 1 has already ended: stopped");
+    }
+
+    #[tokio::test]
+    async fn the_tools_list_runs_and_cut_long_output() {
+        let api = Api::new().await;
+        api.script(
+            "big",
+            "image: alpine\ncommand: [print:first bytes:30000 print:last]\n",
+        );
+        api.script("other", "image: alpine\ncommand: [exit:2]\n");
+        let text = api.tool("run", json!({"name": "big"})).await;
+        assert!(text.contains("Output (cut: only its last "), "{text}");
+        assert!(!text.contains("first"), "{text}");
+        assert!(text.ends_with("xlast\n"), "{text}");
+        assert!(
+            text.len() < crate::tools::MAX_TOOL_OUTPUT + 500,
+            "{}",
+            text.len()
+        );
+        let text = api.tool("run", json!({"name": "other"})).await;
+        assert!(
+            text.starts_with("Run 2 of other: failed (exited with code 2).\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("No output."), "{text}");
+
+        let runs: Value = serde_json::from_str(&api.tool("runs", json!({})).await).unwrap();
+        assert_eq!(runs.as_array().unwrap().len(), 2);
+        assert_eq!(runs[0]["script"], "other");
+        assert_eq!(runs[0].get("output"), None);
+        let runs: Value =
+            serde_json::from_str(&api.tool("runs", json!({"name": "big", "limit": 5})).await)
+                .unwrap();
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        assert_eq!(runs[0]["status"], "succeeded");
+    }
+
+    #[tokio::test]
+    async fn the_tools_make_change_and_delete_schedules() {
+        let api = Api::new().await;
+        api.script(
+            "hello",
+            "image: alpine\ncommand: x\nparameters: {type: object, properties: {n: {type: integer}}}\n",
+        );
+        assert_eq!(
+            api.tool("schedules", json!({})).await,
+            "There are no schedules."
+        );
+        let error = api
+            .tool_error("schedule", json!({"name": "hello", "cron": "every hour"}))
+            .await;
+        assert!(
+            error.starts_with("invalid cron expression \"every hour\""),
+            "{error}"
+        );
+        let error = api
+            .tool_error(
+                "schedule",
+                json!({"name": "hello", "cron": "0 * * * *", "timezone": "Mars/Olympus"}),
+            )
+            .await;
+        assert_eq!(error, "unknown time zone \"Mars/Olympus\"");
+        let error = api
+            .tool_error("schedule", json!({"name": "absent", "cron": "0 * * * *"}))
+            .await;
+        assert_eq!(error, "there's no script named \"absent\"");
+        let error = api
+            .tool_error(
+                "schedule",
+                json!({"name": "hello", "cron": "0 * * * *", "params": {"n": "x"}}),
+            )
+            .await;
+        assert!(error.starts_with("invalid params"), "{error}");
+
+        let text = api
+            .tool(
+                "schedule",
+                json!({
+                    "name": "hello",
+                    "cron": "0 * * * *",
+                    "timezone": "Europe/Budapest",
+                    "params": {"n": 1},
+                    "note": "hourly",
+                }),
+            )
+            .await;
+        let schedule: Value = serde_json::from_str(&text).unwrap();
+        let id = schedule["id"].as_i64().unwrap();
+        assert_eq!(schedule["script"], "hello");
+        assert_eq!(schedule["timezone"], "Europe/Budapest");
+        assert_eq!(schedule["params"], json!({"n": 1}));
+        assert_eq!(schedule["enabled"], true);
+        assert_eq!(schedule["note"], "hourly");
+        assert_eq!(
+            (schedule["user_id"].clone(), schedule["username"].clone()),
+            (json!(1), json!("user 1"))
+        );
+        assert!(schedule["next_run_at"].is_string());
+
+        api.script("other", "image: alpine\ncommand: x\n");
+        api.schedule(json!({"script": "other", "cron": "* * * * *"}))
+            .await;
+        let listed: Value =
+            serde_json::from_str(&api.tool("schedules", json!({"name": "hello"})).await).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["id"], id);
+        let listed: Value = serde_json::from_str(&api.tool("schedules", json!({})).await).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+
+        let text = api
+            .tool(
+                "schedule_update",
+                json!({"id": id, "enabled": false, "cron": "30 9 * * 1-5"}),
+            )
+            .await;
+        let changed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(changed["enabled"], false);
+        assert_eq!(changed["cron"], "30 9 * * 1-5");
+        assert_eq!(changed["next_run_at"], Value::Null);
+        assert_eq!(changed["note"], "hourly");
+        let error = api
+            .tool_error("schedule_update", json!({"id": id, "params": {"n": "x"}}))
+            .await;
+        assert!(error.starts_with("invalid params"), "{error}");
+        let error = api.tool_error("schedule_update", json!({"id": 99})).await;
+        assert_eq!(error, "there's no schedule 99");
+
+        assert_eq!(
+            api.tool("unschedule", json!({"id": id})).await,
+            format!("Deleted schedule {id}.")
+        );
+        let error = api.tool_error("unschedule", json!({"id": id})).await;
+        assert_eq!(error, format!("there's no schedule {id}"));
+        let (_, listed) = api.call(Method::GET, "/schedules", None).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
     }
 }
