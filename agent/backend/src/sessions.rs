@@ -3,11 +3,13 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, SqliteExecutor};
@@ -26,6 +28,9 @@ use crate::{
 const MAX_TITLE_LEN: usize = 200;
 const MAX_ID_LEN: usize = 200;
 const MAX_MESSAGE_LEN: usize = 100_000;
+/// How many messages a page of them has when the call doesn't say, and at most.
+const DEFAULT_PAGE_SIZE: i64 = 50;
+const MAX_PAGE_SIZE: i64 = 500;
 /// The field that marks a text block as the note of an approvals change (see `approvals_note`).
 const APPROVALS_NOTE: &str = "approvals";
 /// The field that marks a text block as a package's message rather than the user's (see
@@ -146,6 +151,16 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     created_at: String,
+}
+
+impl Message {
+    /// Whether it holds results of the calls of the reply before it.
+    fn holds_tool_results(&self) -> bool {
+        self.role == "user"
+            && self.content.as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| block["type"] == "tool_result")
+            })
+    }
 }
 
 impl TryFrom<MessageRow> for Message {
@@ -400,13 +415,123 @@ pub async fn remove(state: &AppState, user: User, id: i64) -> Result<(), ApiErro
     Ok(())
 }
 
+/// Which messages to give: with any of these set, a page of them (see [`load_page`]). Taken as
+/// strings, so that a bad value gets the API's own error.
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: Option<String>,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// A page of a session's messages, oldest first.
+#[derive(Serialize)]
+struct Page {
+    messages: Vec<Message>,
+    /// Whether the range asked for has older messages than the page.
+    has_more: bool,
+}
+
+/// The session's messages: every one, oldest first, without parameters; a [`Page`] with `limit`,
+/// `before` or `after`.
 async fn messages(
     user: User,
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> Result<Json<Vec<Message>>, ApiError> {
+    Query(query): Query<PageQuery>,
+) -> Result<Response, ApiError> {
     ensure_owned(&state.db, user, id).await?;
-    Ok(Json(load_messages(&state.db, id).await?))
+    if query.limit.is_none() && query.before.is_none() && query.after.is_none() {
+        return Ok(Json(load_messages(&state.db, id).await?).into_response());
+    }
+    let number = |name: &str, value: Option<&str>| -> Result<Option<i64>, ApiError> {
+        value
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| ApiError::BadRequest(format!("{name} must be a whole number")))
+            })
+            .transpose()
+    };
+    let limit = number("limit", query.limit.as_deref())?.unwrap_or(DEFAULT_PAGE_SIZE);
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::BadRequest(format!(
+            "limit must be between 1 and {MAX_PAGE_SIZE}"
+        )));
+    }
+    let range = IdRange {
+        before: number("before", query.before.as_deref())?,
+        after: number("after", query.after.as_deref())?,
+    };
+    let mut conn = state.db.acquire().await?;
+    Ok(Json(load_page(&mut conn, id, range, limit).await?).into_response())
+}
+
+/// The ids a page is taken from: below `before` and above `after`, when set.
+#[derive(Clone, Copy)]
+struct IdRange {
+    before: Option<i64>,
+    after: Option<i64>,
+}
+
+/// The `limit` newest messages in the range, oldest first. A page doesn't start with a message
+/// that holds tool results: it goes back to the reply that made the calls, so it can be longer
+/// than `limit`. Only `after` stops that, as the caller has the messages up to it.
+async fn load_page(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+    range: IdRange,
+    limit: i64,
+) -> Result<Page, ApiError> {
+    let (before, after) = (range.before.unwrap_or(i64::MAX), range.after.unwrap_or(i64::MIN));
+    let rows: Vec<MessageRow> = sqlx::query_as(
+        "SELECT id, role, content, usage, created_at FROM messages
+         WHERE session_id = ? AND id < ? AND id > ? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(id)
+    .bind(before)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut page = rows
+        .into_iter()
+        .rev()
+        .map(Message::try_from)
+        .collect::<Result<VecDeque<_>, _>>()?;
+    while let Some(first) = page.front().filter(|first| first.holds_tool_results()) {
+        let row: Option<MessageRow> = sqlx::query_as(
+            "SELECT id, role, content, usage, created_at FROM messages
+             WHERE session_id = ? AND id < ? AND id > ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(id)
+        .bind(first.id)
+        .bind(after)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match row {
+            Some(row) => page.push_front(row.try_into()?),
+            None => break,
+        }
+    }
+    let has_more = match page.front() {
+        Some(first) => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ? AND id < ? AND id > ?)",
+            )
+            .bind(id)
+            .bind(first.id)
+            .bind(after)
+            .fetch_one(&mut *conn)
+            .await?
+        }
+        // Nothing in the range at all.
+        None => false,
+    };
+    Ok(Page {
+        messages: page.into(),
+        has_more,
+    })
 }
 
 /// The session's messages, oldest first.
@@ -949,5 +1074,225 @@ mod tests {
         assert_eq!(approvals_in_effect(std::slice::from_ref(&text)), "normal");
         assert_eq!(approvals_in_effect(&[relaxed.clone(), text.clone()]), "relaxed");
         assert_eq!(approvals_in_effect(&[relaxed, normal, text]), "normal");
+    }
+
+    mod paging {
+        use axum::http::StatusCode;
+        use serde_json::{Value, json};
+
+        use super::super::{ContextChange, store_message};
+        use crate::automations::tests::Agent;
+
+        /// A session of user 1's.
+        async fn session(agent: &Agent) -> i64 {
+            let body = json!({ "title": "paged" });
+            let (code, made) = agent.call("POST", "/sessions", Some(1), Some(body)).await;
+            assert_eq!(code, StatusCode::CREATED, "{made}");
+            made["id"].as_i64().unwrap()
+        }
+
+        /// Stores a message in the session; its id.
+        async fn add(agent: &Agent, session: i64, role: &str, content: Value) -> i64 {
+            store_message(&agent.db, session, role, &content, ContextChange::Keep)
+                .await
+                .unwrap()
+                .id
+        }
+
+        fn text(text: &str) -> Value {
+            json!([{ "type": "text", "text": text }])
+        }
+
+        fn call(id: &str) -> Value {
+            json!([{ "type": "tool_use", "id": id, "name": "shared_list", "input": {} }])
+        }
+
+        fn result(id: &str) -> Value {
+            json!([{ "type": "tool_result", "tool_use_id": id, "content": [] }])
+        }
+
+        /// The page at `query`, as ids, and whether it has more.
+        async fn page(agent: &Agent, session: i64, query: &str) -> (Vec<i64>, bool) {
+            let path = format!("/sessions/{session}/messages?{query}");
+            let (code, page) = agent.call("GET", &path, Some(1), None).await;
+            assert_eq!(code, StatusCode::OK, "{page}");
+            let ids = page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["id"].as_i64().unwrap())
+                .collect();
+            (ids, page["has_more"].as_bool().unwrap())
+        }
+
+        async fn status(agent: &Agent, session: i64, query: &str) -> StatusCode {
+            let path = format!("/sessions/{session}/messages?{query}");
+            agent.call("GET", &path, Some(1), None).await.0
+        }
+
+        #[tokio::test]
+        async fn pages_back_to_the_first_message() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            let mut ids = Vec::new();
+            for n in 0..120 {
+                let role = if n % 2 == 0 { "user" } else { "assistant" };
+                ids.push(add(&agent, id, role, text(&format!("message {n}"))).await);
+            }
+
+            // Without parameters: every message, as a bare array.
+            let all = agent.messages(id).await;
+            let all: Vec<i64> = all.iter().map(|m| m["id"].as_i64().unwrap()).collect();
+            assert_eq!(all, ids);
+
+            // The newest page, then older ones by the first id of the last.
+            let (newest, more) = page(&agent, id, "limit=50").await;
+            assert_eq!(newest, ids[70..]);
+            assert!(more);
+            let (middle, more) = page(&agent, id, &format!("limit=50&before={}", newest[0])).await;
+            assert_eq!(middle, ids[20..70]);
+            assert!(more);
+            let (oldest, more) = page(&agent, id, &format!("limit=50&before={}", middle[0])).await;
+            assert_eq!(oldest, ids[..20]);
+            assert!(!more);
+            let (none, more) = page(&agent, id, &format!("limit=50&before={}", oldest[0])).await;
+            assert!(none.is_empty());
+            assert!(!more);
+
+            // `before` alone takes the default page size of 50.
+            let (default, more) = page(&agent, id, &format!("before={}", ids[119])).await;
+            assert_eq!(default, ids[69..119]);
+            assert!(more);
+            // A large limit takes the whole session.
+            let (whole, more) = page(&agent, id, "limit=500").await;
+            assert_eq!(whole, ids);
+            assert!(!more);
+        }
+
+        #[tokio::test]
+        async fn never_starts_a_page_with_tool_results() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            let ask = add(&agent, id, "user", text("look")).await;
+            let call_a = add(&agent, id, "assistant", call("a")).await;
+            let result_a = add(&agent, id, "user", result("a")).await;
+            let call_b = add(&agent, id, "assistant", call("b")).await;
+            let result_b = add(&agent, id, "user", result("b")).await;
+            let answer = add(&agent, id, "assistant", text("done")).await;
+
+            // The newest two would start with b's results: the page takes b's call too.
+            let (newest, more) = page(&agent, id, "limit=2").await;
+            assert_eq!(newest, [call_b, result_b, answer]);
+            assert!(more);
+            // The same at the next boundary.
+            let (older, more) = page(&agent, id, &format!("limit=1&before={call_b}")).await;
+            assert_eq!(older, [call_a, result_a]);
+            assert!(more);
+            let (first, more) = page(&agent, id, &format!("limit=1&before={call_a}")).await;
+            assert_eq!(first, [ask]);
+            assert!(!more);
+
+            // Results with text besides them count too.
+            let call_c = add(&agent, id, "assistant", call("c")).await;
+            let mixed = json!([
+                { "type": "tool_result", "tool_use_id": "c", "content": [] },
+                { "type": "text", "text": "and this" }
+            ]);
+            let mixed = add(&agent, id, "user", mixed).await;
+            let (newest, more) = page(&agent, id, "limit=1").await;
+            assert_eq!(newest, [call_c, mixed]);
+            assert!(more);
+            // A plain reply needs nothing before it.
+            let (newest, _) = page(&agent, id, &format!("limit=1&before={call_c}")).await;
+            assert_eq!(newest, [answer]);
+
+            // The extension stays above `after`: what the caller has is never given again.
+            let query = format!("limit=1&after={call_b}&before={answer}");
+            let (newer, more) = page(&agent, id, &query).await;
+            assert_eq!(newer, [result_b]);
+            assert!(!more);
+            let (newer, more) = page(&agent, id, &format!("limit=5&after={call_b}")).await;
+            assert_eq!(newer, [result_b, answer, call_c, mixed]);
+            assert!(!more);
+        }
+
+        #[tokio::test]
+        async fn takes_messages_before_and_after() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            let mut ids = Vec::new();
+            for n in 0..10 {
+                ids.push(add(&agent, id, "user", text(&format!("message {n}"))).await);
+            }
+
+            // Only what's newer than the caller has.
+            let (newer, more) = page(&agent, id, &format!("after={}", ids[6])).await;
+            assert_eq!(newer, ids[7..]);
+            assert!(!more);
+            let (newer, more) = page(&agent, id, &format!("after={}", ids[9])).await;
+            assert!(newer.is_empty());
+            assert!(!more);
+            // With a limit, the newest of them, and more of them older than the page.
+            let (newer, more) = page(&agent, id, &format!("after={}&limit=2", ids[3])).await;
+            assert_eq!(newer, ids[8..]);
+            assert!(more);
+            // Between the two.
+            let query = format!("after={}&before={}", ids[2], ids[6]);
+            let (between, more) = page(&agent, id, &query).await;
+            assert_eq!(between, ids[3..6]);
+            assert!(!more);
+            let query = format!("after={}&before={}&limit=1", ids[2], ids[6]);
+            let (between, more) = page(&agent, id, &query).await;
+            assert_eq!(between, [ids[5]]);
+            assert!(more);
+        }
+
+        #[tokio::test]
+        async fn pages_an_empty_session() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            assert!(agent.messages(id).await.is_empty());
+            let path = format!("/sessions/{id}/messages?limit=50");
+            let (code, body) = agent.call("GET", &path, Some(1), None).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body, json!({ "messages": [], "has_more": false }));
+            assert_eq!(page(&agent, id, "before=1").await, (vec![], false));
+            assert_eq!(page(&agent, id, "after=0").await, (vec![], false));
+        }
+
+        #[tokio::test]
+        async fn hides_another_users_session() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            add(&agent, id, "user", text("mine")).await;
+            for query in ["", "?limit=10", "?before=100", "?after=0"] {
+                let path = format!("/sessions/{id}/messages{query}");
+                let (code, _) = agent.call("GET", &path, Some(2), None).await;
+                assert_eq!(code, StatusCode::NOT_FOUND, "{query}");
+            }
+            let (code, _) = agent
+                .call("GET", "/sessions/9999/messages?limit=10", Some(1), None)
+                .await;
+            assert_eq!(code, StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn refuses_bad_parameters() {
+            let agent = Agent::new().await;
+            let id = session(&agent).await;
+            let bad = [
+                "limit=0", "limit=501", "limit=-1", "limit=ten", "limit=", "before=x", "after=1.5",
+            ];
+            for query in bad {
+                assert_eq!(status(&agent, id, query).await, StatusCode::BAD_REQUEST, "{query}");
+            }
+            assert_eq!(status(&agent, id, "limit=1").await, StatusCode::OK);
+            assert_eq!(status(&agent, id, "limit=500").await, StatusCode::OK);
+            // Other parameters change nothing: still the bare array.
+            let path = format!("/sessions/{id}/messages?page=2");
+            let (code, body) = agent.call("GET", &path, Some(1), None).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body, json!([]));
+        }
     }
 }
