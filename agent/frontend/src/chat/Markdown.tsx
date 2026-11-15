@@ -4,10 +4,14 @@ import { useEffect, useRef, useState, type ComponentProps } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { downloadFile, fileBlob, fileId } from './files'
+import { downloadFile, fileBlob, fileId, loadedFile } from './files'
+
+/** What Tab can reach in the lightbox. */
+const FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
 
 /** The image full size over the page. Built on <dialog>: Escape, a backdrop click or the close
- * button closes it. In a portal, since the image sits inside a paragraph. */
+ * button closes it. In a portal, since the image sits inside a paragraph. Tab stays on its
+ * controls: in the package's iframe, the browser would otherwise move focus out to the shell. */
 function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -29,6 +33,15 @@ function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: ()
         // Anywhere but the image itself (the backdrop, the space around it) closes it.
         if (!(event.target instanceof HTMLImageElement)) onClose()
       }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Tab') return
+        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)]
+        const at = controls.indexOf(document.activeElement as HTMLElement)
+        event.preventDefault()
+        if (controls.length === 0) return
+        const next = at === -1 ? 0 : (at + (event.shiftKey ? -1 : 1) + controls.length) % controls.length
+        controls[next].focus()
+      }}
     >
       <img className="chat-lightbox-image" src={src} alt={alt} />
       <IconButton className="chat-lightbox-close" label="Close" icon={<X />} onClick={onClose} />
@@ -43,9 +56,22 @@ function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: ()
  */
 function FileImage({ id, alt }: { id: string; alt: string }) {
   // Keyed by id where it's used, so a changed src starts over rather than showing the old image.
-  const [state, setState] = useState<{ url: string | null; failed: boolean }>({ url: null, failed: false })
+  // A file fetched already shows at once, without a frame of the loading placeholder.
+  const [state, setState] = useState<{ url: string | null; failed: boolean }>(() => ({
+    url: loadedFile(id)?.url ?? null,
+    failed: false,
+  }))
   const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement>(null)
+  const refocus = useRef(false)
+  // Back to the image once the lightbox is gone (while the modal dialog is open, the page is inert).
   useEffect(() => {
+    if (open || !refocus.current) return
+    refocus.current = false
+    button.current?.focus()
+  }, [open])
+  useEffect(() => {
+    if (loadedFile(id)) return
     let live = true
     fileBlob(id).then(
       (file) => live && setState({ url: file.url, failed: false }),
@@ -71,6 +97,7 @@ function FileImage({ id, alt }: { id: string; alt: string }) {
   return (
     <>
       <button
+        ref={button}
         type="button"
         className="chat-image"
         aria-label={alt ? `Open image: ${alt}` : 'Open image'}
@@ -81,9 +108,19 @@ function FileImage({ id, alt }: { id: string; alt: string }) {
           setOpen(true)
         }}
       >
-        <img src={url} alt={alt} />
+        {/* Bytes that aren't an image (e.g. a PDF) fail here, after the fetch worked. */}
+        <img src={url} alt={alt} onError={() => setState({ url: null, failed: true })} />
       </button>
-      {open && <Lightbox src={url} alt={alt} onClose={() => setOpen(false)} />}
+      {open && (
+        <Lightbox
+          src={url}
+          alt={alt}
+          onClose={() => {
+            refocus.current = true
+            setOpen(false)
+          }}
+        />
+      )}
     </>
   )
 }
@@ -101,6 +138,18 @@ function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & {
   const toast = useToast()
   const [busy, setBusy] = useState(false)
   const id = fileId(href)
+  const download = (text: string) => {
+    if (busy || id === null) return
+    setBusy(true)
+    downloadFile(id, text)
+      .catch((err: unknown) =>
+        toast({
+          tone: 'rose',
+          message: `Couldn't download ${text.trim() || 'the file'}: ${err instanceof Error ? err.message : String(err)}`,
+        }),
+      )
+      .finally(() => setBusy(false))
+  }
   if (id === null) {
     return (
       <a href={href} {...props} target="_blank" rel="noreferrer">
@@ -116,17 +165,13 @@ function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & {
       aria-busy={busy || undefined}
       onClick={(event) => {
         event.preventDefault()
-        if (busy) return
-        const text = event.currentTarget.textContent ?? ''
-        setBusy(true)
-        downloadFile(id, text)
-          .catch((err: unknown) =>
-            toast({
-              tone: 'rose',
-              message: `Couldn't download ${text.trim() || 'the file'}: ${err instanceof Error ? err.message : String(err)}`,
-            }),
-          )
-          .finally(() => setBusy(false))
+        download(event.currentTarget.textContent ?? '')
+      }}
+      // A middle click would open the bare URL in a new tab, which the system refuses: download.
+      onAuxClick={(event) => {
+        if (event.button !== 1) return
+        event.preventDefault()
+        download(event.currentTarget.textContent ?? '')
       }}
     >
       <Download aria-hidden />
