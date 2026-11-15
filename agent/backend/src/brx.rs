@@ -76,7 +76,11 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "description": "The path in the package, with the query if any, e.g. \
                                     /api/tasks/42.",
                 },
-                "body": { "description": "A JSON body, for POST, PUT and PATCH." },
+                "body": {
+                    "type": "object",
+                    "description": "A JSON body, for POST, PUT and PATCH: an object, not a \
+                                    string of JSON.",
+                },
             },
             "required": ["package", "method", "path"],
             "additionalProperties": false,
@@ -128,6 +132,7 @@ async fn request(
 ) -> Result<ToolOutput, String> {
     let (system, token) = api.system()?;
     let url = package_url(system, &input.package, &input.path)?;
+    let body = json_body(input.body)?;
     let method = input.method.trim().to_ascii_uppercase();
     if !METHODS.contains(&method.as_str()) {
         return Err(format!("method must be one of {}", METHODS.join(", ")));
@@ -140,7 +145,7 @@ async fn request(
         .header(FOR_USER, user)
         .header(SESSION, session)
         .header(FROM_TOOL, NAME);
-    if let Some(body) = &input.body {
+    if let Some(body) = &body {
         request = request.json(body);
     }
     let mut response = request
@@ -194,6 +199,23 @@ async fn request(
         true => ToolOutput::text(text),
         false => ToolOutput::error(text),
     })
+}
+
+/// The body to send. Models (or the providers between) sometimes pass the body as a string of
+/// JSON instead of the object, which a package would get as a quoted string: such a string is
+/// sent as the JSON it holds. Any other string is refused, and a `null` body is no body.
+fn json_body(body: Option<Value>) -> Result<Option<Value>, String> {
+    match body {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Null) => Ok(None),
+            Ok(Value::String(_)) | Err(_) => {
+                Err("the body must be a JSON object, e.g. {\"title\": \"T\"}, not a string".into())
+            }
+            Ok(value) => Ok(Some(value)),
+        },
+        Some(value) => Ok(Some(value)),
+    }
 }
 
 /// The URL of a path in a package, checked to stay in it: `..` or an encoded one can't climb out
@@ -378,6 +400,55 @@ mod tests {
         assert!(output.is_error && text(&output).starts_with("404 Not Found"));
         let got = seen.lock().unwrap().pop().unwrap();
         assert_eq!(got["body"], "");
+    }
+
+    #[tokio::test]
+    async fn sends_a_string_of_json_as_the_json() {
+        let (url, seen) = echo_system().await;
+        let api = SystemApi::at(&url, "secret");
+        let call_with = |body: Value| {
+            let input = json!({
+                "package": "kanban", "method": "PATCH", "path": "/api/tasks/7", "body": body,
+            });
+            call(&api, 3, 45, "request", input)
+        };
+
+        // The body as a string of JSON, as models sometimes send it: the package gets the object.
+        let output = call_with(json!(r#"{"title": "Tâche"}"#)).await;
+        assert!(!output.is_error, "{output:?}");
+        let got = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(got["body"], r#"{"title":"Tâche"}"#);
+        let output = call_with(json!(" [1, 2] ")).await;
+        assert!(!output.is_error, "{output:?}");
+        assert_eq!(seen.lock().unwrap().pop().unwrap()["body"], "[1,2]");
+
+        // A null body, or a string holding null, is no body.
+        for body in [json!(null), json!("null")] {
+            let output = call_with(body).await;
+            assert!(!output.is_error, "{output:?}");
+            assert_eq!(seen.lock().unwrap().pop().unwrap()["body"], "");
+        }
+
+        // A string that isn't JSON (or is a JSON string) isn't sent.
+        for body in [
+            json!("title: T"),
+            json!(""),
+            json!(r#""{\"title\": \"T\"}""#),
+        ] {
+            let output = call_with(body.clone()).await;
+            assert!(output.is_error, "{body}: {output:?}");
+            assert!(
+                text(&output).contains("must be a JSON object"),
+                "{output:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_schema_asks_for_an_object_body() {
+        let schema = &definitions()[0].input_schema;
+        assert_eq!(schema["properties"]["body"]["type"], "object");
     }
 
     #[tokio::test]
