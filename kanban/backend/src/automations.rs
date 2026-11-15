@@ -376,17 +376,15 @@ impl Automations {
         if column.done {
             self.remove_sessions(state, task_id).await?;
         }
-        let Some(start) = pipeline.nodes.iter().find(|node| node.kind == "start") else {
+        let Some(start) = start_node(&pipeline) else {
             return Ok(());
         };
-        if !pipeline.edges.iter().any(|edge| edge.from == start.id) {
-            return Ok(());
-        }
         // The run goes on as the user who moved it (an automation's own move carries its run's
         // user). A package's move without a user (e.g. `curl` from a VM with its package key)
-        // starts nothing, and never falls back to another user: it flags the task instead.
+        // starts nothing, and never falls back to another user: the move flagged the task (see
+        // [`flag_userless`]).
         let Some(user_id) = event.actor_id else {
-            return self.flag_userless(state, &task, &event.actor).await;
+            return Ok(());
         };
         let user = User::new(Some(user_id), event.actor.clone());
         // The automation moved it on: its run's task stays in flight. A person's move puts it
@@ -435,41 +433,6 @@ impl Automations {
         let run = load_run(&state.db, run_id).await?;
         self.go_on(state, &run, start.id, "next").await?;
         self.settle(state, run_id).await
-    }
-
-    /// A task entered a pipeline's column by a move or create without a user: no run can start,
-    /// since its steps are sessions of a user. Flags the task, so it shows, and says why.
-    async fn flag_userless(
-        &self,
-        state: &AppState,
-        task: &tasks::Task,
-        actor: &str,
-    ) -> Result<(), ApiError> {
-        tracing::warn!(
-            task = task.id,
-            actor,
-            "a move without a user entered a pipeline's column: its automation didn't start"
-        );
-        let flag = format!(
-            "Automation didn't start: the move had no user (moved by `{actor}`). Move it again to \
-             start it."
-        );
-        let mut change = Change::begin(state, &User::new(None, actor)).await?;
-        sqlx::query("UPDATE tasks SET flag = ? WHERE id = ?")
-            .bind(&flag)
-            .bind(task.id)
-            .execute(change.conn())
-            .await?;
-        change
-            .record(NewEvent {
-                board_id: Some(task.board_id),
-                task_id: Some(task.id),
-                kind: "task.flagged",
-                summary: format!("flagged #{} “{}”: {flag}", task.id, task.title),
-                data: json!({ "flag": flag, "reason": "no_user" }),
-            })
-            .await?;
-        change.commit(state).await
     }
 
     /// Stops the task's runs that are going on, e.g. as it left their column.
@@ -1524,6 +1487,59 @@ async fn clear_flag(
         .await?;
     change.commit(&state).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The pipeline's start node, if it leads anywhere: only then does entering its column start a run.
+fn start_node(pipeline: &Pipeline) -> Option<&Node> {
+    let start = pipeline.nodes.iter().find(|node| node.kind == "start")?;
+    pipeline
+        .edges
+        .iter()
+        .any(|edge| edge.from == start.id)
+        .then_some(start)
+}
+
+/// Called as a task is created in or moved into a column, in the same change: when the change
+/// has no user (a package acting as itself, e.g. `curl` from a VM with its package key) and the
+/// column's pipeline would start a run, no run can start, since its steps are sessions of a user.
+/// So the task is flagged, saying why, in the same transaction: the caller's answer shows the
+/// flag, and a user's later move out and back (which clears it) can't be overtaken by it.
+pub async fn flag_userless(
+    change: &mut Change,
+    task: &tasks::Task,
+    column_id: i64,
+) -> Result<(), ApiError> {
+    if change.actor_id().is_some() {
+        return Ok(());
+    }
+    let pipeline = pipelines::of_column(change.conn(), column_id).await?;
+    if start_node(&pipeline).is_none() {
+        return Ok(());
+    }
+    let actor = change.actor.clone();
+    tracing::warn!(
+        task = task.id,
+        actor = %actor,
+        "a move without a user entered a pipeline's column: its automation didn't start"
+    );
+    let flag = format!(
+        "Automation didn't start: the move had no user (moved by {actor}). Move it out of the \
+         column and back in to start it."
+    );
+    sqlx::query("UPDATE tasks SET flag = ? WHERE id = ?")
+        .bind(&flag)
+        .bind(task.id)
+        .execute(change.conn())
+        .await?;
+    change
+        .record(NewEvent {
+            board_id: Some(task.board_id),
+            task_id: Some(task.id),
+            kind: "task.flagged",
+            summary: format!("flagged #{} “{}”: {flag}", task.id, task.title),
+            data: json!({ "flag": flag, "reason": "no_user" }),
+        })
+        .await
 }
 
 #[cfg(test)]

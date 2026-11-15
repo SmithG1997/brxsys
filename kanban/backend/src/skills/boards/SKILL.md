@@ -50,8 +50,8 @@ The full list (boards, columns, types, folders, dependencies, attachments and se
 
 - **Moving a task starts automations.** A task that enters a column with a pipeline starts a
   run of agent sessions, as the user the move was made for. A move or create without a user (a
-  package's key, e.g. `curl` from a VM) starts no run and flags the task; move it again with
-  `brx_request` (out of the column and back) to start it. A move into a done column deletes the task's automation sessions. See
+  package's key, e.g. `curl` from a VM) starts no run and flags the task (the answer's `flag`
+  says so); move it out of the column and back in with `brx_request` to start it. A move into a done column deletes the task's automation sessions. See
   the `{{package}}/pipelines` skill.
 - **Deletes are final.** Deleting a board deletes its tasks, comments and files. Deleting a task
   deletes its comments and files. Ask the user before deleting anything you didn't create.

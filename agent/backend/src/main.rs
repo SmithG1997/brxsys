@@ -75,7 +75,9 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         None => router,
     };
 
-    router.layer(TraceLayer::new_for_http())
+    router
+        .layer(axum::middleware::from_fn(brx::refuse_own_calls))
+        .layer(TraceLayer::new_for_http())
 }
 
 async fn shutdown_signal() {

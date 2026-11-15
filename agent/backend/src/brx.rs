@@ -2,12 +2,20 @@
 //! model sees it: `brx_request`. The call goes through the system as this package, made for the
 //! session's user and naming the session (see the system's proxy), so the package sees who it's
 //! for and which session acted. The package's token stays here, out of the chat, and no VM is
-//! needed. It reaches only `/pkg/<package>/…`, nothing else of the system or the internet.
+//! needed. It reaches only `/pkg/<package>/…`, nothing else of the system or the internet: it
+//! doesn't follow redirects, and the agent's own API refuses its calls (see [`refuse_own_calls`]),
+//! so a model can't change its own session's approvals or sessions with it.
 
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
+use axum::{
+    extract::Request,
+    http::StatusCode,
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
 use brxsys_tool_api::{ToolDefinition, ToolOutput};
-use reqwest::{Method, Url};
+use reqwest::{Method, Url, header::LOCATION, redirect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -18,10 +26,28 @@ pub const NAME: &str = "brx";
 /// The headers the system reads to make a package's call for a user, and to pass on the session.
 pub const FOR_USER: &str = "brxsys-for-user";
 pub const SESSION: &str = "brxsys-session";
+/// Marks the tool's calls, so the agent's own API can refuse them (see [`refuse_own_calls`]).
+pub const FROM_TOOL: &str = "brxsys-agent-tool";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A call that takes longer is given up.
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// What an answer's body is cut to, for the model.
 const MAX_BODY_BYTES: usize = 30_000;
+/// How much of an answer is read at most; the rest isn't waited for.
+const MAX_READ_BYTES: usize = 1_000_000;
+/// What stands for the package's token if an answer repeats it, e.g. a package that echoes the
+/// request's headers.
+const REDACTED: &str = "[the agent's token]";
+
+/// The tool's own client: it doesn't follow redirects, since only the first URL is checked to stay
+/// in the package. A redirect is shown to the model as it is.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(redirect::Policy::none())
+        .build()
+        .expect("failed to build the HTTP client")
+});
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -56,6 +82,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequestInput {
     package: String,
     method: String,
@@ -74,6 +101,11 @@ pub async fn call(
 ) -> ToolOutput {
     if name != "request" {
         return ToolOutput::error(format!("there's no tool called {name}"));
+    }
+    if !input.is_object() {
+        return ToolOutput::error(
+            "invalid input: give an object with package, method, path and an optional body",
+        );
     }
     let input: RequestInput = match serde_json::from_value(input) {
         Ok(input) => input,
@@ -97,30 +129,49 @@ async fn request(
         return Err(format!("method must be one of {}", METHODS.join(", ")));
     }
     let method = Method::from_bytes(method.as_bytes()).map_err(|err| err.to_string())?;
-    let mut request = api
-        .http
+    let mut request = CLIENT
         .request(method, url)
         .timeout(TIMEOUT)
         .bearer_auth(token)
         .header(FOR_USER, user)
-        .header(SESSION, session);
+        .header(SESSION, session)
+        .header(FROM_TOOL, NAME);
     if let Some(body) = &input.body {
         request = request.json(body);
     }
-    let response = request
+    let mut response = request
         .send()
         .await
-        .map_err(|err| format!("couldn't reach {}: {err}", input.package))?;
+        .map_err(|err| describe(&input.package, &err))?;
     let status = response.status();
-    let bytes = response
-        .bytes()
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    // Read up to the limit, so a huge answer doesn't fill the memory.
+    let mut bytes = Vec::new();
+    let mut whole = true;
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|err| format!("couldn't read the answer: {err}"))?;
+        .map_err(|err| describe(&input.package, &err))?
+    {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_READ_BYTES {
+            bytes.truncate(MAX_READ_BYTES);
+            whole = false;
+            break;
+        }
+    }
     let text = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(json) => serde_json::to_string_pretty(&json).unwrap_or_default(),
-        Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(json) if whole => serde_json::to_string_pretty(&json).unwrap_or_default(),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
     };
-    let text = format!("{status}\n\n{}", cut(text));
+    let mut head = status.to_string();
+    if let Some(location) = location {
+        head += &format!("\nLocation: {location} (not followed)");
+    }
+    let text = format!("{head}\n\n{}", cut(text, whole)).replace(token, REDACTED);
     Ok(match status.is_success() {
         true => ToolOutput::text(text),
         false => ToolOutput::error(text),
@@ -156,13 +207,45 @@ fn package_url(system: &str, package: &str, path: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn cut(mut text: String) -> String {
-    if text.len() > MAX_BODY_BYTES {
+fn cut(mut text: String, whole: bool) -> String {
+    if !whole || text.len() > MAX_BODY_BYTES {
         let cut = text.floor_char_boundary(MAX_BODY_BYTES);
         text.truncate(cut);
         text.push_str("\n\n[cut: the answer was too long]");
     }
     text
+}
+
+/// Why a call failed, with the cause: reqwest's own message ("error sending request") alone
+/// doesn't say.
+fn describe(package: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return format!(
+            "{package} didn't answer within {} s: the call was given up",
+            TIMEOUT.as_secs()
+        );
+    }
+    let mut text = format!("couldn't reach {package}: {err}");
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        text += &format!(": {cause}");
+        source = cause.source();
+    }
+    text
+}
+
+/// Refuses the tool's calls to the agent itself (by any of its names, installed or tunnelled):
+/// made for the session's user, they could raise the session's own approvals, or start and drive
+/// sessions, without anyone approving it.
+pub async fn refuse_own_calls(request: Request, next: Next) -> Response {
+    if request.headers().contains_key(FROM_TOOL) {
+        return (
+            StatusCode::FORBIDDEN,
+            "brx_request can't call the agent itself: use the agent's own tools.",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -192,15 +275,24 @@ mod tests {
                         "auth": header("authorization"),
                         "for_user": header(FOR_USER),
                         "session": header(SESSION),
+                        "from_tool": header(FROM_TOOL),
                         "body": String::from_utf8_lossy(&body),
                     });
                     log.lock().unwrap().push(got.clone());
+                    if uri.path().ends_with("/redirect") {
+                        let to = [(axum::http::header::LOCATION, "/api/tokens")];
+                        return (axum::http::StatusCode::TEMPORARY_REDIRECT, to, "")
+                            .into_response();
+                    }
+                    if uri.path().ends_with("/big") {
+                        return "é".repeat(MAX_READ_BYTES).into_response();
+                    }
                     let status = if uri.path().ends_with("/missing") {
                         axum::http::StatusCode::NOT_FOUND
                     } else {
                         axum::http::StatusCode::OK
                     };
-                    (status, Json(got))
+                    (status, Json(got)).into_response()
                 }
             },
         ));
@@ -232,6 +324,10 @@ mod tests {
         assert_eq!(got["method"], "POST");
         assert_eq!(got["path"], "/pkg/kanban/api/tasks?x=1");
         assert_eq!(got["auth"], "Bearer secret");
+        assert_eq!(got["from_tool"], NAME);
+        // The package echoed the token: the model doesn't see it.
+        assert!(!text(&output).contains("secret"), "{}", text(&output));
+        assert!(text(&output).contains("Bearer [the agent's token]"));
         assert_eq!(got["for_user"], "3");
         assert_eq!(got["session"], "45");
         assert_eq!(got["body"], r#"{"title":"T"}"#);
@@ -261,5 +357,68 @@ mod tests {
         let input = json!({"package": "kanban", "method": "TRACE", "path": "/x"});
         assert!(call(&api, 1, 2, "request", input).await.is_error);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn doesnt_follow_redirects() {
+        let (url, seen) = echo_system().await;
+        let api = SystemApi::at(&url, "secret");
+        let input = json!({"package": "kanban", "method": "PUT", "path": "/redirect"});
+        let output = call(&api, 1, 2, "request", input).await;
+        assert!(output.is_error);
+        assert!(
+            text(&output)
+                .starts_with("307 Temporary Redirect\nLocation: /api/tokens (not followed)"),
+            "{}",
+            text(&output)
+        );
+        // Only the first call was made.
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reads_a_long_answer_only_in_part() {
+        let (url, _) = echo_system().await;
+        let api = SystemApi::at(&url, "secret");
+        let input = json!({"package": "kanban", "method": "GET", "path": "/big"});
+        let output = call(&api, 1, 2, "request", input).await;
+        let text = text(&output);
+        assert!(text.starts_with("200 OK") && text.ends_with("[cut: the answer was too long]"));
+        assert!(text.len() < MAX_BODY_BYTES + 100);
+    }
+
+    #[tokio::test]
+    async fn says_what_is_wrong_with_the_input() {
+        let api = SystemApi::at("http://127.0.0.1:9", "secret");
+        let output = call(&api, 1, 2, "request", json!("GET /x")).await;
+        assert!(text(&output).contains("give an object"), "{output:?}");
+        let input = json!({"package": "k", "method": "GET", "path": "/x", "headers": {}});
+        let output = call(&api, 1, 2, "request", input).await;
+        assert!(
+            text(&output).contains("unknown field `headers`"),
+            "{output:?}"
+        );
+        // Nothing listens there: the cause is in the error.
+        let input = json!({"package": "k", "method": "GET", "path": "/x"});
+        let output = call(&api, 1, 2, "request", input).await;
+        assert!(text(&output).contains("onnect"), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn the_agent_refuses_its_own_tools_calls() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .fallback(|| async { "ok" })
+            .layer(axum::middleware::from_fn(refuse_own_calls));
+        let call = |marked: bool| {
+            let mut request = axum::http::Request::builder().uri("/api/sessions/1");
+            if marked {
+                request = request.header(FROM_TOOL, NAME);
+            }
+            app.clone()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        };
+        assert_eq!(call(true).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(call(false).await.unwrap().status(), StatusCode::OK);
     }
 }

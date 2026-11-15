@@ -9,7 +9,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version,
-        header::{CONNECTION, HOST, LOCATION, UPGRADE},
+        header::{AUTHORIZATION, CONNECTION, HOST, LOCATION, UPGRADE},
     },
     response::{IntoResponse, Redirect, Response},
 };
@@ -280,7 +280,9 @@ pub const SESSION: &str = "brxsys-session";
 /// user (see [`FOR_USER`]) is that user's in the package. Any package may do this for now, as the
 /// system has one owner; a real check can come with more users. An unknown user is refused rather
 /// than sent on without one. Other callers' requests already carry their user, so they can't name
-/// one or a session. Both headers are taken out of the request.
+/// one or a session. Both headers are taken out of the request, and so is the package's token
+/// when it names a user: the target knows the caller from the identity headers, and a target that
+/// echoes the request mustn't hand the token to that user (e.g. into the agent's chat).
 async fn for_user(
     db: &SqlitePool,
     caller: Option<Caller>,
@@ -312,6 +314,7 @@ async fn for_user(
         id: user.id,
         username: user.username,
     };
+    headers.remove(AUTHORIZATION);
     Ok((Some(Caller::PackageUser { user, package }), session))
 }
 
@@ -430,12 +433,14 @@ mod tests {
         let package = || Some(Caller::Package("agent".into()));
         let request = |user: &str| {
             let mut headers = HeaderMap::new();
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer bxp_x"));
             headers.insert(FOR_USER, HeaderValue::from_str(user).unwrap());
             headers.insert(SESSION, HeaderValue::from_static("123"));
             headers
         };
 
-        // By id or by name, the package gets the user, the package and the session.
+        // By id or by name, the package gets the user, the package and the session, but not the
+        // calling package's token.
         for named in [admin.id.to_string(), "admin".into()] {
             let mut headers = request(&named);
             let (caller, session) = for_user(&db, package(), &mut headers).await.unwrap();
@@ -467,7 +472,8 @@ mod tests {
         let mut headers = request("admin");
         let (caller, session) = for_user(&db, Some(alice), &mut headers).await.unwrap();
         assert!(matches!(caller, Some(Caller::User(user)) if user.username == "alice"));
-        assert!(session.is_none() && headers.is_empty());
+        assert!(session.is_none());
+        assert_eq!(headers.keys().collect::<Vec<_>>(), [AUTHORIZATION]);
         let (caller, session) = for_user(&db, None, &mut request("admin")).await.unwrap();
         assert!(caller.is_none() && session.is_none());
     }

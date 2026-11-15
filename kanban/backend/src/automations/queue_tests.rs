@@ -690,15 +690,17 @@ impl Kanban {
             .collect()
     }
 
-    async fn move_as(&self, who: &[(&str, &str)], task: i64, column: i64) {
-        self.call_as(
-            who,
-            Method::POST,
-            &format!("/tasks/{task}/move"),
-            json!({ "column_id": column, "index": 0 }),
-        )
-        .await;
+    async fn move_as(&self, who: &[(&str, &str)], task: i64, column: i64) -> Value {
+        let moved = self
+            .call_as(
+                who,
+                Method::POST,
+                &format!("/tasks/{task}/move"),
+                json!({ "column_id": column, "index": 0 }),
+            )
+            .await;
         self.automate().await;
+        moved
     }
 
     async fn create_as(&self, who: &[(&str, &str)], board: i64, column: i64, title: &str) -> i64 {
@@ -759,16 +761,17 @@ async fn a_move_for_a_user_to_another_board_runs_there_as_them() {
 async fn a_package_create_without_a_user_flags_the_task() {
     let k = Kanban::new().await;
     let (b, c) = k.board("X").await;
-    let task = k.create_as(&SANDBOX, b, c.todo, "A").await;
+    let body = json!({ "board_id": b, "column_id": c.todo, "title": "A" });
+    let created = k.call_as(&SANDBOX, Method::POST, "/tasks", body).await;
+    let task = created["id"].as_i64().unwrap();
+    let flag = "Automation didn't start: the move had no user (moved by sandbox). Move it out of \
+                the column and back in to start it.";
+    // The caller learns it at once, from the answer.
+    assert_eq!(created["flag"], flag);
+    k.automate().await;
     k.assert_running(&[]).await;
     assert!(k.run_users(task).await.is_empty());
-    assert_eq!(
-        k.flag(task).await.as_deref(),
-        Some(
-            "Automation didn't start: the move had no user (moved by `sandbox`). Move it again \
-             to start it."
-        )
-    );
+    assert_eq!(k.flag(task).await.as_deref(), Some(flag));
     let flagged = k.events_of(task, "task.flagged").await;
     assert_eq!(flagged.len(), 1);
     assert_eq!(flagged[0].0, "sandbox");
@@ -781,7 +784,13 @@ async fn a_package_move_without_a_user_flags_the_task_even_after_a_run() {
     // Alice's run went through before: no falling back to her.
     let task = k.put(b, c.review, "A").await;
     k.done("Push", "A").await;
-    k.move_as(&SANDBOX, task, c.todo).await;
+    let moved = k.move_as(&SANDBOX, task, c.todo).await;
+    assert!(
+        moved["flag"]
+            .as_str()
+            .unwrap()
+            .starts_with("Automation didn't start")
+    );
     k.assert_running(&[]).await;
     assert_eq!(k.run_users(task).await, [(1, "alice".to_owned())]);
     assert!(
@@ -810,4 +819,32 @@ async fn an_automations_own_move_runs_as_its_runs_user() {
         k.run_users(task).await,
         [(2, "bob".to_owned()), (2, "bob".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn a_hand_move_out_and_back_before_the_automation_reads_a_package_move_starts_it() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.put(b, c.parked, "A").await;
+    // All three moves happen before the automation reads any of them.
+    let alice = [("x-brxsys-user", "1"), ("x-brxsys-username", "alice")];
+    for (who, column) in [(&SANDBOX[..], c.todo), (&alice, c.parked), (&alice, c.todo)] {
+        let body = json!({ "column_id": column, "index": 0 });
+        k.call_as(who, Method::POST, &format!("/tasks/{task}/move"), body)
+            .await;
+    }
+    k.automate().await;
+    k.assert_running(&["Triage A"]).await;
+    assert_eq!(k.flag(task).await, None);
+}
+
+#[tokio::test]
+async fn a_package_reorder_in_a_pipelines_column_doesnt_flag() {
+    let k = Kanban::new().await;
+    let (b, c) = k.board("X").await;
+    let task = k.put(b, c.todo, "A").await;
+    k.put(b, c.todo, "B").await;
+    let moved = k.move_as(&SANDBOX, task, c.todo).await;
+    assert!(moved["flag"].is_null(), "{moved}");
+    assert!(k.events_of(task, "task.flagged").await.is_empty());
 }

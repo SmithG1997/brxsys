@@ -121,6 +121,11 @@ impl Change {
         })
     }
 
+    /// The user making the change; `None` for a package acting as itself.
+    pub fn actor_id(&self) -> Option<i64> {
+        self.actor_id
+    }
+
     pub fn conn(&mut self) -> &mut SqliteConnection {
         &mut self.tx
     }
