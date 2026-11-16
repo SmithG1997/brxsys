@@ -8,6 +8,42 @@
 export INCUS_DIR="${INCUS_DIR:-/data/incus}"
 mkdir -p "${INCUS_DIR}"
 
+# Hands the cgroup controllers on to Incus' containers (cgroup v2), before incusd starts. A cgroup
+# with processes of its own can't enable controllers for its children ("no internal processes"),
+# so this package container's processes move into a child cgroup first, as docker-in-docker does.
+# It must be called init.scope: liblxc puts containers under PID 1's cgroup and strips only a
+# trailing init.scope from it. Without this, launching a container hangs for ~10 min and Docker in
+# it has no CPU, memory or IO limits. Only in a cgroup namespace of the container's own (Docker's
+# default on cgroup v2), where /sys/fs/cgroup is the container's cgroup and not the host's; doing it
+# again (e.g. after a restart) changes nothing.
+delegate_cgroups() {
+    local root=/sys/fs/cgroup
+    [[ -f "${root}/cgroup.controllers" ]] || return 0
+    local own
+    own="$(cat /proc/self/cgroup)"
+    if [[ "${own}" != "0::/" && "${own}" != "0::/init.scope" ]]; then
+        echo "[environment-incus] not in a cgroup namespace of its own (${own}); containers may not start" >&2
+        return 0
+    fi
+    mkdir -p "${root}/init.scope" || return 0
+    # Processes may start meanwhile (e.g. a docker exec), so until none are left, a few times.
+    # (cgroupfs files have no size: they're read to see what's in them.)
+    local pid procs controllers
+    for _ in 1 2 3 4 5; do
+        procs="$(cat "${root}/cgroup.procs")"
+        [[ -n "${procs}" ]] || break
+        for pid in ${procs}; do
+            echo "${pid}" > "${root}/init.scope/cgroup.procs" 2>/dev/null || true
+        done
+    done
+    controllers="$(cat "${root}/cgroup.controllers")"
+    [[ -n "${controllers}" ]] || return 0
+    if ! echo "+${controllers// / +}" > "${root}/cgroup.subtree_control"; then
+        echo "[environment-incus] couldn't delegate the cgroup controllers; containers may not start" >&2
+    fi
+}
+delegate_cgroups
+
 # Where QEMU serves the VMs' screens as VNC (the VMs are made with it, see the backend's vms.rs).
 # Incus runs QEMU with umask 027, so the sockets are root's and only readable by the group: the app
 # reaches them as root (in dev, with CAP_DAC_OVERRIDE).

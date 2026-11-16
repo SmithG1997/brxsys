@@ -31,7 +31,7 @@ import { Screen } from './Screen'
 import { Snapshots } from './Snapshots'
 import { Terminal } from './Terminal'
 import { usePolling } from './usePolling'
-import { resourcesOf, type Vm } from './vm'
+import { kindOf, resourcesOf, type Vm } from './vm'
 
 export type VmTab = 'overview' | 'terminal' | 'screen' | 'snapshots'
 
@@ -46,9 +46,10 @@ const REFRESH_MS = 3000
 
 type Action = 'start' | 'stop' | 'restart'
 
-/** A VM's page (`/environments/<name>[/<tab>]`): the detail iframe of the environment core's page
- * for it, under the core's breadcrumbs. What it is, controlling it, its terminal, screen and
- * snapshots. What changes it is told to the core's page, which lists it. */
+/** A VM's or container's page (`/environments/<name>[/<tab>]`): the detail iframe of the environment
+ * core's page for it, under the core's breadcrumbs. What it is, controlling it, its terminal, screen
+ * (VMs only: containers have none) and snapshots. What changes it is told to the core's page, which
+ * lists it. */
 export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
   const load = useCallback(() => api<Vm>(`vms/${name}`), [name])
   const { data: vm, setData: setVm, error: loadError, missing, reload } = usePolling(load, REFRESH_MS)
@@ -92,7 +93,7 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
         <EmptyState
           className="not-found"
           icon={<MonitorOff />}
-          title={`There's no VM called ${name}`}
+          title={`There's no environment called ${name}`}
         />
       </Container>
     )
@@ -101,6 +102,9 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
   const status = vm?.status
   const made = vm !== null && status !== 'creating' && status !== 'failed'
   const changing = status === 'starting' || status === 'stopping'
+  const container = vm?.type === 'container'
+  // Until it's loaded, the screen's tab is left out rather than shown and taken away again.
+  const tabs = TABS.filter(({ id }) => id !== 'screen' || (vm !== null && !container))
 
   return (
     // The terminal and the screen want the room: on short screens (a phone in landscape, or with
@@ -109,7 +113,9 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
       <header className="bx-page-header vm-header">
         <div className="bx-page-header-text">
           {vm && made && (
-            <p className="bx-lead">{[vm.image, resourcesOf(vm)].filter(Boolean).join(' · ')}</p>
+            <p className="bx-lead">
+              {[container ? 'Container' : 'VM', vm.image, resourcesOf(vm)].filter(Boolean).join(' · ')}
+            </p>
           )}
         </div>
         {vm && (
@@ -164,11 +170,11 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
         )}
       </header>
 
-      {loadError && <Banner title="Couldn't load the VM">{loadError}</Banner>}
+      {loadError && <Banner title={`Couldn't load ${name}`}>{loadError}</Banner>}
       {actionError && <Banner title="That didn't work">{actionError}</Banner>}
 
       <Nav aria-label={`${name} sections`} className="vm-tabs">
-        {TABS.map(({ id, label, Icon }) => (
+        {tabs.map(({ id, label, Icon }) => (
           <NavItem
             key={id}
             icon={<Icon />}
@@ -194,10 +200,17 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
             <Terminal name={name} />
           </Live>
         )}
-        {vm && tab === 'screen' && (
+        {vm && tab === 'screen' && !container && (
           <Live vm={vm} what="screen" icon={<Monitor />}>
             <Screen name={name} />
           </Live>
+        )}
+        {vm && tab === 'screen' && container && (
+          <EmptyState
+            icon={<MonitorOff />}
+            title="Containers have no screen"
+            description="Use its terminal, or make a VM for a desktop."
+          />
         )}
         {vm && tab === 'snapshots' && made && <Snapshots vm={vm} onChanged={reload} />}
         {vm && tab === 'snapshots' && !made && (
@@ -222,7 +235,7 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
         icon={<Trash2 />}
         tone="rose"
         title={`Delete ${name}?`}
-        description="Its disk is deleted with it, and it can't be undone."
+        description="Its files are deleted with it, and it can't be undone."
         actions={
           <>
             <Button variant="ghost" disabled={busy !== null} onClick={() => setDeleting(false)}>
@@ -249,6 +262,7 @@ function Overview({ vm }: { vm: Vm }) {
           ...(vm.status === 'creating'
             ? [{ label: 'Progress', value: vm.progress ?? 'Starting…' }]
             : []),
+          { label: 'Type', value: vm.type === 'container' ? 'Container' : 'Virtual machine' },
           { label: 'Image', value: vm.image ?? '–' },
           { label: 'Resources', value: resourcesOf(vm) || '–' },
           {
@@ -263,7 +277,7 @@ function Overview({ vm }: { vm: Vm }) {
   )
 }
 
-/** The terminal or the screen, once the VM is far enough for it. */
+/** The terminal or the screen, once the VM or container is far enough for it. */
 function Live({
   vm,
   what,
@@ -278,14 +292,14 @@ function Live({
   children: ReactNode
 }) {
   if (vm.status !== 'running') {
-    return <EmptyState icon={icon} title={`Start the VM to see its ${what}`} />
+    return <EmptyState icon={icon} title={`Start the ${kindOf(vm)} to see its ${what}`} />
   }
   if (needsAgent && !vm.agent) {
     return (
       <EmptyState
         icon={<span className="bx-spinner" aria-hidden />}
         title="Waiting for it to boot"
-        description="The terminal opens once the VM is up."
+        description={`The terminal opens once the ${kindOf(vm)} is up.`}
       />
     )
   }

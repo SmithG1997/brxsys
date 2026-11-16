@@ -47,10 +47,13 @@ fn file(content: &[u8], uid: u32, mode: u32) -> Node {
     }
 }
 
-/// What the fake Incus has: its instances, and the files of `dev`.
+/// What the fake Incus has: its instances, and the files of `dev`; and what it was asked to make
+/// and change.
 struct Fake {
     instances: Vec<Value>,
     files: Mutex<BTreeMap<String, Node>>,
+    made: Mutex<Vec<Value>>,
+    patched: Mutex<Vec<(String, Value)>>,
 }
 
 fn vm(name: &str, status: &str, processes: i64) -> Value {
@@ -82,6 +85,7 @@ impl Fake {
     fn new() -> Self {
         let mut container = vm("box", "Running", 3);
         container["type"] = json!("container");
+        container["expanded_devices"] = json!({ "root": {} });
         let files = BTreeMap::from([
             ("/".to_owned(), Node::Dir),
             ("/etc".to_owned(), Node::Dir),
@@ -97,6 +101,8 @@ impl Fake {
                 container,
             ],
             files: Mutex::new(files),
+            made: Mutex::default(),
+            patched: Mutex::default(),
         }
     }
 
@@ -150,10 +156,28 @@ async fn incus_api(
             None => error(404, "Instance not found"),
         },
         // Making a VM goes on until the test ends.
-        (Method::POST, ["1.0", "instances"]) => axum::Json(json!({
-            "type": "async", "operation": "/1.0/operations/make", "metadata": {},
-        }))
-        .into_response(),
+        (Method::POST, ["1.0", "instances"]) => {
+            fake.made
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            axum::Json(json!({
+                "type": "async", "operation": "/1.0/operations/make", "metadata": {},
+            }))
+            .into_response()
+        }
+        (Method::PATCH, ["1.0", "instances", name]) if instance(name).is_some() => {
+            let body = serde_json::from_slice(&body).unwrap();
+            fake.patched
+                .lock()
+                .unwrap()
+                .push(((*name).to_owned(), body));
+            sync(json!({}))
+        }
+        // As this package sets it up.
+        (Method::GET, ["1.0", "storage-pools", "default"]) => {
+            sync(json!({ "name": "default", "driver": "dir" }))
+        }
         (Method::GET, ["1.0", "operations", "make"]) => sync(json!({ "status": "Running" })),
         (Method::PUT, ["1.0", "instances", _, "state"]) => error(500, "should not be called"),
         (Method::GET, ["1.0", "instances", "dev", "snapshots"]) => sync(json!([
@@ -399,17 +423,17 @@ async fn lists_the_vms_for_the_core() {
     let list: EnvironmentList = serde_json::from_value(body).unwrap();
     assert_eq!(list.name, "Incus");
     assert_eq!(list.create_url.as_deref(), Some("/create"));
-    // Containers aren't this provider's yet.
     let names: Vec<&str> = list.environments.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["boot", "dev", "off"]);
+    assert_eq!(names, ["boot", "box", "dev", "off"]);
 
-    let dev = &list.environments[1];
+    let dev = &list.environments[2];
     assert_eq!(dev.status, Status::Running);
     assert!(dev.ready);
     assert_eq!(dev.reason, None);
     assert_eq!(
         dev.details,
         [
+            "Virtual machine",
             "Debian 13",
             "2 CPUs",
             "4 GiB memory",
@@ -434,9 +458,31 @@ async fn lists_the_vms_for_the_core() {
     assert_eq!(boot.status, Status::Running);
     assert!(!boot.ready);
     assert!(boot.reason.as_deref().unwrap().contains("booting"));
-    let off = &list.environments[2];
+    let off = &list.environments[3];
     assert_eq!(off.status, Status::Stopped);
     assert!(!off.ready);
+
+    // A container: no desktop, and a disk it isn't kept to isn't shown.
+    let container = &list.environments[1];
+    assert_eq!(container.status, Status::Running);
+    assert!(container.ready);
+    assert_eq!(
+        container.details,
+        [
+            "Container",
+            "Debian 13",
+            "2 CPUs",
+            "4 GiB memory",
+            "10.0.0.5"
+        ]
+    );
+    assert_eq!(
+        container.capabilities,
+        Capabilities {
+            desktop: false,
+            ..dev.capabilities
+        }
+    );
 }
 
 #[tokio::test]
@@ -508,7 +554,7 @@ async fn files_need_a_vm_that_is_here_and_ready() {
             json!({ "environment": environment, "path": "/etc/motd", "max_bytes": 100 }),
         )
     };
-    for missing in ["ghost", "box", "Not-A-Name"] {
+    for missing in ["ghost", "Not-A-Name"] {
         let (status, body) = read(missing).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{missing}: {body}");
         assert!(error_of(&body).contains(missing));
@@ -631,11 +677,36 @@ async fn create_checks_before_making_anything() {
             })),
         )
     };
-    // Only VMs for now.
+    let make = |body: Value| call(&test.app, Who::User, Method::POST, "/api/vms", Some(body));
     assert_eq!(
-        create("new", "container").await.0,
+        create("new", "lxc").await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    // The desktop image has no container build.
+    let (status, body) = make(json!({
+        "name": "new", "type": "container", "image": "ubuntu-26.04-desktop",
+        "cpus": 2, "memory_gib": 4,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        error_of(&body).contains("only for virtual machines"),
+        "{body}"
+    );
+    // The dir pool wouldn't keep a container to a disk size: it isn't taken.
+    let (status, body) = create("new", "container").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        error_of(&body).contains("can't limit a container's disk"),
+        "{body}"
+    );
+    // A VM needs one.
+    let (status, body) = make(json!({
+        "name": "new", "image": "debian-13", "cpus": 2, "memory_gib": 4,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(test.fake.made.lock().unwrap().is_empty());
     let (status, body) = create("Bad", "virtual-machine").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     // Taken by any instance, containers included.
@@ -647,6 +718,118 @@ async fn create_checks_before_making_anything() {
             format!("there's already an environment called {taken}")
         );
     }
+}
+
+#[tokio::test]
+async fn makes_vms_and_containers_that_run_docker() {
+    let test = test().await;
+    let make = |body: Value| call(&test.app, Who::User, Method::POST, "/api/vms", Some(body));
+    let (status, body) = make(json!({
+        "name": "vm1", "image": "debian-13", "cpus": 2, "memory_gib": 4, "disk_gib": 20,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = make(json!({
+        "name": "box1", "type": "container", "image": "ubuntu-26.04", "cpus": 1, "memory_gib": 2,
+    }))
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let made = test.fake.made.lock().unwrap().clone();
+    let [vm, container] = made.as_slice() else {
+        panic!("{made:?}");
+    };
+    assert_eq!(vm["type"], "virtual-machine");
+    assert!(
+        vm["config"]["raw.qemu"]
+            .as_str()
+            .unwrap()
+            .starts_with("-vnc unix:")
+    );
+    assert_eq!(vm["devices"]["root"]["size"], "20GiB");
+    assert_eq!(vm["config"].get("security.nesting"), None);
+
+    assert_eq!(container["type"], "container");
+    assert_eq!(container["source"]["alias"], "ubuntu/26.04");
+    assert_eq!(
+        container["config"],
+        json!({
+            "limits.cpu": "1",
+            "limits.memory": "2GiB",
+            "user.environment.image": "ubuntu-26.04",
+            "security.nesting": "true",
+            "security.syscalls.intercept.mknod": "true",
+            "security.syscalls.intercept.setxattr": "true",
+        })
+    );
+    assert_eq!(container.get("devices"), None);
+
+    // Both show as being made, with their type.
+    let (_, list) = call(&test.app, Who::User, Method::GET, "/api/vms", None).await;
+    let kind = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["name"] == name)
+            .map(|vm| (vm["type"].clone(), vm["status"].clone(), vm["disk"].clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        kind("vm1"),
+        (
+            json!("virtual-machine"),
+            json!("creating"),
+            json!(20u64 << 30)
+        )
+    );
+    assert_eq!(
+        kind("box1"),
+        (json!("container"), json!("creating"), Value::Null)
+    );
+    assert_eq!(kind("box").0, "container");
+}
+
+#[tokio::test]
+async fn offers_the_types_the_pool_can_make() {
+    let test = test().await;
+    let (status, body) = call(&test.app, Who::User, Method::GET, "/api/types", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!([
+            { "id": "virtual-machine", "name": "Virtual machine", "desktop": true, "disk_size": true },
+            { "id": "container", "name": "Container", "desktop": false, "disk_size": false },
+        ])
+    );
+    let (_, images) = call(&test.app, Who::User, Method::GET, "/api/images", None).await;
+    assert_eq!(images[0]["types"], json!(["virtual-machine", "container"]));
+    assert_eq!(images[2]["types"], json!(["virtual-machine"]));
+}
+
+#[tokio::test]
+async fn a_running_container_changes_its_limits_but_not_its_disk() {
+    let test = test().await;
+    let resources = |body: Value| {
+        call(
+            &test.app,
+            Who::User,
+            Method::PUT,
+            "/api/vms/box/resources",
+            Some(body),
+        )
+    };
+    let (status, body) = resources(json!({ "disk_gib": 50 })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = resources(json!({ "cpus": 4, "memory_gib": 8 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], "container");
+    assert_eq!(
+        *test.fake.patched.lock().unwrap(),
+        [(
+            "box".to_owned(),
+            json!({ "config": { "limits.cpu": "4", "limits.memory": "8GiB" } })
+        )]
+    );
 }
 
 #[tokio::test]
