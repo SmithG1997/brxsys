@@ -10,3 +10,4 @@ packages:
   - vault/frontend
   - scripts/frontend
   - environment/frontend
+  - environment-incus/frontend

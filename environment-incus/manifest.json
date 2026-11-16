@@ -1,0 +1,12 @@
+{
+  "name": "environment-incus",
+  "version": "0.1.0",
+  "icon": "icon.svg",
+  "port": 8080,
+  "permissions": [
+    "privileged"
+  ],
+  "labels": {
+    "brxsys.environment-provider": "1"
+  }
+}
