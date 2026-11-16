@@ -9,3 +9,4 @@ packages:
   - sandbox/frontend
   - vault/frontend
   - scripts/frontend
+  - environment/frontend
