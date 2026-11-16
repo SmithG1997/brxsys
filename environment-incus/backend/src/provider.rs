@@ -1,5 +1,6 @@
 //! The environment provider API (`brxsys-environment-provider-api`, version 1): how the
-//! environment core lists this package's VMs, and runs the agent's shells and file tools in them.
+//! environment core lists this package's VMs and containers, and runs the agent's shells and file
+//! tools in them.
 //! Only packages call it (the core, with its package token); users use the pages' API under
 //! `/api`. See the API crate's README for the contract.
 
@@ -26,7 +27,7 @@ use crate::{
     incus::{self, Owner},
     shells::Key,
     user::Package,
-    vms::{self, VmView},
+    vms::{self, InstanceType, VmView},
 };
 
 /// The provider's name on the core's pages.
@@ -46,6 +47,12 @@ const VM_CAPABILITIES: Capabilities = Capabilities {
     start_stop: true,
     snapshots: true,
     resources: true,
+};
+
+/// What every container can do here: all a VM can but show a desktop.
+const CONTAINER_CAPABILITIES: Capabilities = Capabilities {
+    desktop: false,
+    ..VM_CAPABILITIES
 };
 
 pub fn router() -> Router<AppState> {
@@ -72,7 +79,9 @@ async fn list(
 ) -> Result<Json<EnvironmentList>, ApiError> {
     let vms = tokio::time::timeout(LIST_TIMEOUT, vms::all(&state))
         .await
-        .map_err(|_| ApiError::Unavailable("Incus took too long to list the VMs".into()))??;
+        .map_err(|_| {
+            ApiError::Unavailable("Incus took too long to list the environments".into())
+        })??;
     Ok(Json(EnvironmentList {
         name: NAME.into(),
         create_url: Some(CREATE_URL.into()),
@@ -80,7 +89,7 @@ async fn list(
     }))
 }
 
-/// A VM as the core lists it.
+/// A VM or container as the core lists it.
 pub fn environment(vm: &VmView) -> Environment {
     let (status, reason) = match vm.status.as_str() {
         "creating" => (Status::Creating, vm.progress.clone()),
@@ -106,7 +115,7 @@ pub fn environment(vm: &VmView) -> Environment {
         "error" => (Status::Error, Some("Incus says it's broken".into())),
         other => (Status::Unknown, Some(format!("Incus says it's {other}"))),
     };
-    let mut details: Vec<String> = Vec::new();
+    let mut details: Vec<String> = vec![vm.kind.label().to_owned()];
     details.extend(vm.image.clone());
     details.extend(vm.cpus.map(|cpus| match cpus {
         1 => "1 CPU".to_owned(),
@@ -121,13 +130,23 @@ pub fn environment(vm: &VmView) -> Environment {
         reason,
         ready: vm.agent,
         details,
-        capabilities: VM_CAPABILITIES,
+        capabilities: match vm.kind {
+            InstanceType::VirtualMachine => VM_CAPABILITIES,
+            InstanceType::Container => CONTAINER_CAPABILITIES,
+        },
         detail_url: detail_url(&vm.name),
     }
 }
 
+/// A size as the frontends show one (ui-kit's `formatBytes`): GB of 1024³ bytes, sizes being set
+/// in whole GB.
 fn gib(bytes: u64) -> String {
-    format!("{} GiB", bytes / (1 << 30))
+    const GIB: u64 = 1 << 30;
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GB", bytes / GIB)
+    } else {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    }
 }
 
 /// The VM is here and can run commands now; why not, if it can't.

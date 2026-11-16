@@ -2,12 +2,14 @@ import { Banner, Button, Field, Input, Modal } from '@brxsys/ui-kit'
 import { Gauge } from '@brxsys/ui-kit/icons'
 import { useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
-import type { Vm } from './vm'
+import { numberValue, type Vm } from './vm'
 
 const GIB = 1024 ** 3
 
 /** The form for a stopped VM's CPUs, memory and disk. A disk only grows; the VM grows its partition
- * and filesystem to fit when it next boots. Mounted while it's open, so it starts afresh each time. */
+ * and filesystem to fit when it next boots. A container's limits change while it runs, and its disk
+ * only where it has a size (the storage can't limit it otherwise). Mounted while it's open, so it
+ * starts afresh each time. */
 export function ResourcesModal({
   vm,
   onClose,
@@ -24,7 +26,10 @@ export function ResourcesModal({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const stopped = vm.status === 'stopped'
+  const container = vm.type === 'container'
+  // A container's limits apply at once, so it needn't be off.
+  const stopped = vm.status === 'stopped' || container
+  const withDisk = !container || vm.disk !== null
 
   const close = () => {
     if (busy) return
@@ -44,7 +49,7 @@ export function ResourcesModal({
             cpus,
             memory_gib: memory,
             // Only when it grows: a disk that isn't a whole number of GB isn't touched.
-            disk_gib: currentDisk === null || disk > currentDisk ? disk : undefined,
+            disk_gib: withDisk && (currentDisk === null || disk > currentDisk) ? disk : undefined,
           },
         }),
       )
@@ -62,7 +67,11 @@ export function ResourcesModal({
       onClose={close}
       icon={<Gauge />}
       title={`${vm.name}'s resources`}
-      description="The VM uses them once it's started again. A disk can't be made smaller."
+      description={
+        container
+          ? "The container uses them at once. A disk can't be made smaller."
+          : "The VM uses them once it's started again. A disk can't be made smaller."
+      }
       actions={
         <>
           <Button variant="ghost" onClick={close} disabled={busy}>
@@ -77,13 +86,13 @@ export function ResourcesModal({
       <form id="resources" className="create-form" onSubmit={(event) => void submit(event)}>
         {!stopped && <Banner title="Stop it first">Its resources can only change while the VM is off.</Banner>}
         {error && <Banner title="Couldn't change them">{error}</Banner>}
-        <div className="create-form-resources">
+        <div className={withDisk ? 'create-form-resources' : 'create-form-resources create-form-resources--two'}>
           <Field label="CPUs">
             <Input
               type="number"
               min={1}
               max={64}
-              value={cpus}
+              value={numberValue(cpus)}
               onChange={(event) => setCpus(event.target.valueAsNumber)}
               disabled={!stopped}
               required
@@ -94,24 +103,31 @@ export function ResourcesModal({
               type="number"
               min={1}
               max={256}
-              value={memory}
+              value={numberValue(memory)}
               onChange={(event) => setMemory(event.target.valueAsNumber)}
               disabled={!stopped}
               required
             />
           </Field>
-          <Field label="Disk (GB)" hint={currentDisk === null ? undefined : `${currentDisk} GB now.`}>
-            <Input
-              type="number"
-              min={currentDisk ?? 5}
-              max={2048}
-              value={disk}
-              onChange={(event) => setDisk(event.target.valueAsNumber)}
-              disabled={!stopped}
-              required
-            />
-          </Field>
+          {withDisk && (
+            <Field label="Disk (GB)" hint={currentDisk === null ? undefined : `${currentDisk} GB now.`}>
+              <Input
+                type="number"
+                min={currentDisk ?? 5}
+                max={2048}
+                value={numberValue(disk)}
+                onChange={(event) => setDisk(event.target.valueAsNumber)}
+                disabled={!stopped}
+                required
+              />
+            </Field>
+          )}
         </div>
+        {!withDisk && (
+          <p className="bx-field-hint create-form-note">
+            Its disk can't be limited on this storage: it uses what it needs of the package's disk.
+          </p>
+        )}
       </form>
     </Modal>
   )

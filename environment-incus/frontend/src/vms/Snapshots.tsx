@@ -16,7 +16,7 @@ import { useCallback, useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
 import { tellCore } from '../messages'
 import { usePolling } from './usePolling'
-import type { Vm } from './vm'
+import { kindOf, type Vm } from './vm'
 
 type Snapshot = { name: string; created_at: string | null }
 
@@ -25,8 +25,8 @@ const REFRESH_MS = 10000
 /** What's asked to be confirmed: restoring or deleting a snapshot. */
 type Confirm = { action: 'restore' | 'delete'; snapshot: string }
 
-/** A VM's snapshots of its disk: taking one, restoring one (Incus stops the VM for it and starts
- * it again) and deleting one. */
+/** A VM's or container's snapshots of its disk: taking one, restoring one (Incus stops it for it
+ * and starts it again) and deleting one. */
 export function Snapshots({ vm, onChanged }: { vm: Vm; onChanged: () => void }) {
   const load = useCallback(() => api<Snapshot[]>(`vms/${vm.name}/snapshots`), [vm.name])
   const { data: snapshots, error: loadError, reload } = usePolling(load, REFRESH_MS)
@@ -78,7 +78,7 @@ export function Snapshots({ vm, onChanged }: { vm: Vm; onChanged: () => void }) 
     <Card>
       <CardHeader
         title="Snapshots"
-        description="Its disk as it was. Restoring one restarts a running VM."
+        description={`Its disk as it was. Restoring one restarts a running ${kindOf(vm)}.`}
         actions={
           <Button size="sm" icon={<Camera />} disabled={busy} onClick={() => setTaking(true)}>
             Take snapshot
@@ -156,32 +156,35 @@ export function Snapshots({ vm, onChanged }: { vm: Vm; onChanged: () => void }) 
         </form>
       </Modal>
 
-      <Modal
-        open={confirm !== null}
-        onClose={() => !busy && setConfirm(null)}
-        icon={confirm?.action === 'delete' ? <Trash2 /> : <History />}
-        tone={confirm?.action === 'delete' ? 'rose' : undefined}
-        title={confirm?.action === 'delete' ? `Delete ${confirm.snapshot}?` : `Restore ${confirm?.snapshot}?`}
-        description={
-          confirm?.action === 'delete'
-            ? "It can't be undone."
-            : 'The disk goes back to how it was then, and what changed since is lost. A running VM is stopped for it and started again.'
-        }
-        actions={
-          <>
-            <Button variant="ghost" disabled={busy} onClick={() => setConfirm(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant={confirm?.action === 'delete' ? 'danger' : 'primary'}
-              loading={busy}
-              onClick={() => confirm && void confirmed(confirm)}
-            >
-              {confirm?.action === 'delete' ? 'Delete' : 'Restore'}
-            </Button>
-          </>
-        }
-      />
+      {/* Mounted only with something to confirm, so it never reads "Restore undefined?". */}
+      {confirm && (
+        <Modal
+          open
+          onClose={() => !busy && setConfirm(null)}
+          icon={confirm.action === 'delete' ? <Trash2 /> : <History />}
+          tone={confirm.action === 'delete' ? 'rose' : undefined}
+          title={confirm.action === 'delete' ? `Delete ${confirm.snapshot}?` : `Restore ${confirm.snapshot}?`}
+          description={
+            confirm.action === 'delete'
+              ? "It can't be undone."
+              : `The disk goes back to how it was then, and what changed since is lost. A running ${kindOf(vm)} is stopped for it and started again.`
+          }
+          actions={
+            <>
+              <Button variant="ghost" disabled={busy} onClick={() => setConfirm(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant={confirm.action === 'delete' ? 'danger' : 'primary'}
+                loading={busy}
+                onClick={() => void confirmed(confirm)}
+              >
+                {confirm.action === 'delete' ? 'Delete' : 'Restore'}
+              </Button>
+            </>
+          }
+        />
+      )}
     </Card>
   )
 }

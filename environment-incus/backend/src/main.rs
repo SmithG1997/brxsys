@@ -62,6 +62,8 @@ enum Status {
         instances: usize,
         /// Whether it can run VMs: QEMU is there, and the kernel has what it needs.
         vms: bool,
+        /// Whether it can run containers (LXC).
+        containers: bool,
     },
     /// Incus isn't there or doesn't answer, with why.
     Unavailable { error: String },
@@ -79,6 +81,7 @@ async fn status(_user: user::User, State(state): State<AppState>) -> Json<Status
             instances: instances.as_array().map_or(0, Vec::len),
             // The drivers that work, e.g. "lxc | qemu".
             vms: field(&server["environment"]["driver"]).contains("qemu"),
+            containers: field(&server["environment"]["driver"]).contains("lxc"),
         })
     };
     Json(status.await.unwrap_or_else(|error| Status::Unavailable {

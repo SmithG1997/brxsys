@@ -1,9 +1,8 @@
-//! Virtual machines: Incus VMs from a short list of images. A VM's terminal is a shell that Incus
-//! runs through its agent inside the VM, so it needs no SSH or network path; its screen is QEMU's
-//! display, served as VNC on a unix socket of its own (set up when the VM is made, see `create`).
-//!
-//! Only VMs for now: the instances of other types (containers) aren't this module's, though
-//! their names are taken all the same.
+//! The environments: Incus VMs and (LXC) containers from a short list of images, both called VMs
+//! here where it makes no difference. A terminal is a shell that Incus runs in it (through its
+//! agent inside a VM), so it needs no SSH or network path. A VM's screen is QEMU's display, served
+//! as VNC on a unix socket of its own (set up when the VM is made, see `create`); containers have
+//! none. Containers are made so that Docker runs in them (see `CONTAINER_CONFIG`).
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 
@@ -39,29 +38,79 @@ use crate::{
 /// Where the images come from: the public Incus image server.
 const IMAGE_SERVER: &str = "https://images.linuxcontainers.org";
 
+/// The kinds of environment Incus makes here, as Incus calls them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstanceType {
+    #[default]
+    VirtualMachine,
+    Container,
+}
+
+impl InstanceType {
+    /// An instance's type, if it's one of these.
+    fn of(instance: &Value) -> Option<Self> {
+        match instance["type"].as_str()? {
+            "virtual-machine" => Some(Self::VirtualMachine),
+            "container" => Some(Self::Container),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::VirtualMachine => "virtual-machine",
+            Self::Container => "container",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VirtualMachine => "Virtual machine",
+            Self::Container => "Container",
+        }
+    }
+}
+
+/// What a container is made with, so Docker (and `docker compose`) runs in it: nested containers,
+/// and the device nodes and extended attributes its storage driver makes, done by Incus for it.
+const CONTAINER_CONFIG: [(&str, &str); 3] = [
+    ("security.nesting", "true"),
+    ("security.syscalls.intercept.mknod", "true"),
+    ("security.syscalls.intercept.setxattr", "true"),
+];
+
 #[derive(Serialize)]
 struct Image {
     id: &'static str,
     name: &'static str,
+    /// What it can be made into: the image server has a VM and a container build of most.
+    types: &'static [InstanceType],
     #[serde(skip)]
     alias: &'static str,
 }
 
-/// The images a VM can be made from.
+const BOTH: &[InstanceType] = &[InstanceType::VirtualMachine, InstanceType::Container];
+
+/// The images a VM or container can be made from.
 const IMAGES: &[Image] = &[
     Image {
         id: "debian-13",
         name: "Debian 13",
+        types: BOTH,
         alias: "debian/13",
     },
     Image {
         id: "ubuntu-26.04",
         name: "Ubuntu 26.04 LTS",
+        types: BOTH,
         alias: "ubuntu/26.04",
     },
+    // A desktop is only for VMs (containers have no screen); the server has no container build.
     Image {
         id: "ubuntu-26.04-desktop",
         name: "Ubuntu 26.04 LTS desktop",
+        types: &[InstanceType::VirtualMachine],
         alias: "ubuntu/26.04/desktop",
     },
 ];
@@ -97,10 +146,12 @@ impl Vms {
 
 #[derive(Clone)]
 struct Creation {
+    kind: InstanceType,
     image: &'static str,
     cpus: u32,
     memory_gib: u32,
-    disk_gib: u32,
+    /// None for a container whose disk isn't limited.
+    disk_gib: Option<u32>,
     /// How far it got, as Incus says, e.g. "rootfs: 45% (12.30MB/s)".
     progress: Option<String>,
     error: Option<String>,
@@ -109,6 +160,8 @@ struct Creation {
 #[derive(Serialize)]
 pub struct VmView {
     pub name: String,
+    #[serde(rename = "type")]
+    pub kind: InstanceType,
     /// Incus' status in lowercase (running, stopped, starting, stopping, frozen, error), or
     /// `creating` and `failed` while it's being made.
     pub status: String,
@@ -116,11 +169,12 @@ pub struct VmView {
     pub cpus: Option<u32>,
     /// Bytes.
     pub memory: Option<u64>,
-    /// Bytes.
+    /// Bytes; none for a container whose disk isn't limited.
     pub disk: Option<u64>,
     /// Its IPv4 addresses on the package's network.
     pub addresses: Vec<String>,
-    /// Whether Incus' agent in it answers, which the terminal needs: once it has booted.
+    /// Whether it can run commands, which the terminal needs: once a VM has booted (Incus' agent in
+    /// it answers), as soon as a container runs.
     pub agent: bool,
     /// How far it got being made, as Incus says, e.g. "rootfs: 45% (12.30MB/s)".
     pub progress: Option<String>,
@@ -133,6 +187,7 @@ impl VmView {
     fn creating(name: &str, creation: &Creation) -> Self {
         Self {
             name: name.to_owned(),
+            kind: creation.kind,
             status: if creation.error.is_some() {
                 "failed"
             } else {
@@ -142,7 +197,7 @@ impl VmView {
             image: image_name(creation.image),
             cpus: Some(creation.cpus),
             memory: Some(u64::from(creation.memory_gib) * GIB),
-            disk: Some(u64::from(creation.disk_gib) * GIB),
+            disk: creation.disk_gib.map(|disk| u64::from(disk) * GIB),
             addresses: Vec::new(),
             agent: false,
             progress: creation.progress.clone(),
@@ -151,8 +206,9 @@ impl VmView {
         }
     }
 
-    /// From an instance with its state (`recursion=1` for one, `recursion=2` for a list).
-    fn from_instance(instance: &Value) -> Self {
+    /// From an instance of one of the types, with its state (`recursion=1` for one, `recursion=2`
+    /// for a list).
+    fn from_instance(instance: &Value, kind: InstanceType) -> Self {
         let config = &instance["config"];
         let text = |value: &Value| value.as_str().map(str::to_owned);
         let state = &instance["state"];
@@ -171,6 +227,7 @@ impl VmView {
             .collect();
         Self {
             name: text(&instance["name"]).unwrap_or_default(),
+            kind,
             agent: status == "running" && state["processes"].as_i64().is_some_and(|n| n > 0),
             status,
             image: config[IMAGE_KEY]
@@ -231,6 +288,7 @@ fn checked(name: String) -> Result<String, ApiError> {
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/types", get(types))
         .route("/images", get(images))
         .route("/vms", get(list).post(create))
         .route("/vms/{name}", get(show).delete(remove))
@@ -244,6 +302,49 @@ async fn images(_user: User) -> Json<&'static [Image]> {
     Json(IMAGES)
 }
 
+/// A kind of environment, as the create form offers it.
+#[derive(Serialize)]
+struct TypeView {
+    id: InstanceType,
+    name: &'static str,
+    desktop: bool,
+    /// Whether its disk size can be set (and is then kept to).
+    disk_size: bool,
+}
+
+async fn types(
+    _user: User,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TypeView>>, ApiError> {
+    let container_disk = container_disk_size(&state).await?;
+    Ok(Json(vec![
+        TypeView {
+            id: InstanceType::VirtualMachine,
+            name: InstanceType::VirtualMachine.label(),
+            desktop: true,
+            disk_size: true,
+        },
+        TypeView {
+            id: InstanceType::Container,
+            name: InstanceType::Container.label(),
+            desktop: false,
+            disk_size: container_disk,
+        },
+    ]))
+}
+
+/// Whether the storage pool keeps containers to a disk size. A VM's disk is a file (or volume) of
+/// that size on any pool; a container's is a directory tree, which the `dir` driver (what this
+/// package sets up) only limits with project quotas, and when the filesystem has none, Incus
+/// takes the size and doesn't keep to it. So with `dir`, containers get no size at all.
+async fn container_disk_size(state: &AppState) -> Result<bool, ApiError> {
+    let pool = state.incus.get("/1.0/storage-pools/default").await?;
+    Ok(pool["driver"] != "dir")
+}
+
+const NO_CONTAINER_DISK: &str =
+    "the storage pool can't limit a container's disk: it uses what it needs of the package's";
+
 async fn list(_user: User, State(state): State<AppState>) -> Result<Json<Vec<VmView>>, ApiError> {
     Ok(Json(all(&state).await?))
 }
@@ -255,8 +356,7 @@ pub async fn all(state: &AppState) -> Result<Vec<VmView>, ApiError> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|instance| instance["type"] == "virtual-machine")
-        .map(VmView::from_instance)
+        .filter_map(|instance| Some(VmView::from_instance(instance, InstanceType::of(instance)?)))
         .map(|vm| (vm.name.clone(), vm))
         .collect();
     // In place of what Incus has of them so far.
@@ -274,10 +374,8 @@ pub async fn find(state: &AppState, name: &str) -> Result<VmView, ApiError> {
         .incus
         .get(&format!("/1.0/instances/{name}?recursion=1"))
         .await?;
-    if instance["type"] != "virtual-machine" {
-        return Err(ApiError::NotFound);
-    }
-    Ok(VmView::from_instance(&instance))
+    let kind = InstanceType::of(&instance).ok_or(ApiError::NotFound)?;
+    Ok(VmView::from_instance(&instance, kind))
 }
 
 async fn show(
@@ -288,34 +386,27 @@ async fn show(
     Ok(Json(find(&state, &checked(name)?).await?))
 }
 
-/// The type of environment the create form asks for: only VMs for now, containers come next.
-#[derive(Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-enum InstanceType {
-    #[default]
-    VirtualMachine,
-}
-
 #[derive(Deserialize)]
 struct CreateRequest {
     name: String,
+    /// A VM unless it says otherwise.
     #[serde(default, rename = "type")]
     kind: InstanceType,
     image: String,
     cpus: u32,
     memory_gib: u32,
-    disk_gib: u32,
+    /// A VM needs one; a container has one only where the storage pool keeps to it.
+    disk_gib: Option<u32>,
 }
 
-/// Starts making the VM, and starts it once it's made. It shows up as `creating` until then: the
-/// image may have to be downloaded first. Its name must be free in this Incus (any instance type)
-/// and with the environment core (across all providers).
+/// Starts making the VM or container, and starts it once it's made. It shows up as `creating`
+/// until then: the image may have to be downloaded first. Its name must be free in this Incus (any
+/// instance type) and with the environment core (across all providers).
 async fn create(
     _user: User,
     State(state): State<AppState>,
     Json(req): Json<CreateRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let InstanceType::VirtualMachine = req.kind;
     if !valid_name(&req.name) {
         return Err(ApiError::BadRequest(
             "the name must be at most 63 lowercase letters, digits and dashes, starting with a \
@@ -327,16 +418,35 @@ async fn create(
         .iter()
         .find(|image| image.id == req.image)
         .ok_or_else(|| ApiError::BadRequest(format!("unknown image {:?}", req.image)))?;
+    if !image.types.contains(&req.kind) {
+        return Err(ApiError::BadRequest(format!(
+            "{} is only for virtual machines",
+            image.name
+        )));
+    }
     for (value, (min, max), what) in [
-        (req.cpus, CPUS, "CPUs"),
-        (req.memory_gib, MEMORY_GIB, "GiB of memory"),
+        (Some(req.cpus), CPUS, "CPUs"),
+        (Some(req.memory_gib), MEMORY_GIB, "GiB of memory"),
         (req.disk_gib, DISK_GIB, "GiB of disk"),
     ] {
-        if !(min..=max).contains(&value) {
+        if let Some(value) = value
+            && !(min..=max).contains(&value)
+        {
             return Err(ApiError::BadRequest(format!(
                 "it can have {min}-{max} {what}"
             )));
         }
+    }
+    match req.kind {
+        InstanceType::VirtualMachine if req.disk_gib.is_none() => {
+            return Err(ApiError::BadRequest("a VM needs a disk size".into()));
+        }
+        InstanceType::Container
+            if req.disk_gib.is_some() && !container_disk_size(&state).await? =>
+        {
+            return Err(ApiError::BadRequest(NO_CONTAINER_DISK.into()));
+        }
+        _ => {}
     }
     let taken = || {
         ApiError::Conflict(format!(
@@ -370,6 +480,7 @@ async fn create(
         creating.insert(
             req.name.clone(),
             Creation {
+                kind: req.kind,
                 image: image.id,
                 cpus: req.cpus,
                 memory_gib: req.memory_gib,
@@ -379,10 +490,26 @@ async fn create(
             },
         );
     }
-    let vnc = state.vms.vnc_socket(&req.name);
-    let body = json!({
+    let mut config = json!({
+        "limits.cpu": req.cpus.to_string(),
+        "limits.memory": format!("{}GiB", req.memory_gib),
+        IMAGE_KEY: image.id,
+    });
+    match req.kind {
+        InstanceType::VirtualMachine => {
+            // QEMU serves the VM's display as VNC too, next to Incus' own SPICE.
+            let vnc = state.vms.vnc_socket(&req.name);
+            config["raw.qemu"] = json!(format!("-vnc unix:{}", vnc.display()));
+        }
+        InstanceType::Container => {
+            for (key, value) in CONTAINER_CONFIG {
+                config[key] = json!(value);
+            }
+        }
+    }
+    let mut body = json!({
         "name": req.name,
-        "type": "virtual-machine",
+        "type": req.kind.as_str(),
         "start": true,
         "source": {
             "type": "image",
@@ -391,29 +518,30 @@ async fn create(
             "protocol": "simplestreams",
             "mode": "pull",
         },
-        "config": {
-            "limits.cpu": req.cpus.to_string(),
-            "limits.memory": format!("{}GiB", req.memory_gib),
-            // QEMU serves the VM's display as VNC too, next to Incus' own SPICE.
-            "raw.qemu": format!("-vnc unix:{}", vnc.display()),
-            IMAGE_KEY: image.id,
-        },
-        "devices": {
+        "config": config,
+    });
+    if let Some(disk_gib) = req.disk_gib {
+        body["devices"] = json!({
             "root": {
                 "type": "disk",
                 "path": "/",
                 "pool": "default",
-                "size": format!("{}GiB", req.disk_gib),
+                "size": format!("{disk_gib}GiB"),
             },
-        },
-    });
+        });
+    }
     match state
         .incus
         .request(Method::POST, "/1.0/instances", Some(&body))
         .await
     {
         Ok(Answer::Async { operation, .. }) => {
-            tracing::info!(name = req.name, image = image.id, "creating VM");
+            tracing::info!(
+                name = req.name,
+                kind = req.kind.as_str(),
+                image = image.id,
+                "creating"
+            );
             tokio::spawn(follow_creation(state.clone(), req.name, operation));
         }
         Ok(Answer::Sync(_)) => {
@@ -545,7 +673,8 @@ struct ResourcesRequest {
 /// Changes the VM's CPUs and memory, and grows its disk. Only while it's stopped: the `dir` pool
 /// can't grow the disk of a running VM, and a running VM keeps the CPUs and memory it booted with.
 /// The images grow their root partition and filesystem to fit when they boot (`incus-growpart`),
-/// so the space is there once it's started again. Disks don't shrink.
+/// so the space is there once it's started again. Disks don't shrink. A container's limits apply
+/// at once, so it may run; its disk only changes where the pool keeps to a size.
 async fn change_resources(
     _user: User,
     State(state): State<AppState>,
@@ -568,8 +697,13 @@ async fn change_resources(
     }
     let vm = find(&state, &name).await?;
     match vm.status.as_str() {
-        "stopped" => {}
         "creating" | "failed" => return Err(ApiError::Conflict("it isn't made yet".into())),
+        _ if vm.kind == InstanceType::Container => {
+            if req.disk_gib.is_some() && !container_disk_size(&state).await? {
+                return Err(ApiError::BadRequest(NO_CONTAINER_DISK.into()));
+            }
+        }
+        "stopped" => {}
         _ => {
             return Err(ApiError::Conflict(
                 "stop it first: its resources can only change while it's off".into(),
@@ -594,7 +728,7 @@ async fn change_resources(
             )));
         }
         if size > current {
-            // The root device as the VM has it (also when it comes from a profile), with the new
+            // The root device as it has it (also when it comes from a profile), with the new
             // size: set on the VM itself, that's what Incus resizes.
             let instance = state
                 .incus
@@ -616,12 +750,12 @@ async fn change_resources(
             Some(&body),
         )
         .await?;
-    tracing::info!(name, ?req.cpus, ?req.memory_gib, ?req.disk_gib, "changed VM resources");
+    tracing::info!(name, ?req.cpus, ?req.memory_gib, ?req.disk_gib, "changed resources");
     Ok(Json(find(&state, &name).await?))
 }
 
-/// Deletes the VM with its disk, turning it off first. A VM that failed to be made is forgotten,
-/// with whatever Incus has of it.
+/// Deletes the VM or container with its disk, turning it off first. One that failed to be made is
+/// forgotten, with whatever Incus has of it.
 async fn remove(
     _user: User,
     State(state): State<AppState>,
@@ -643,7 +777,7 @@ async fn remove(
         Err(err) if err.status == 404 && failed => return Ok(StatusCode::NO_CONTENT),
         Err(err) => return Err(err.into()),
     };
-    if instance["type"] != "virtual-machine" {
+    if InstanceType::of(&instance).is_none() {
         return Err(ApiError::NotFound);
     }
     if instance["status"] != "Stopped" {
@@ -657,7 +791,7 @@ async fn remove(
         .await?;
     // QEMU leaves its screen's socket behind.
     let _ = tokio::fs::remove_file(state.vms.vnc_socket(&name)).await;
-    tracing::info!(name, "deleted VM");
+    tracing::info!(name, "deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -674,7 +808,7 @@ enum TerminalControl {
     Resize { cols: u16, rows: u16 },
 }
 
-/// A root shell in the VM, as a websocket: binary messages are the terminal's input and output,
+/// A root shell in the VM or container, as a websocket: binary messages are the terminal's input and output,
 /// text messages control it (`{"type": "resize", "cols", "rows"}`). When the shell can't start,
 /// e.g. while the VM boots, it gets `{"type": "error", "message"}` before closing.
 async fn terminal(

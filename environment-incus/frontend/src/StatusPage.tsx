@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { api } from './api'
 
 export type Status =
-  | { state: 'running'; version: string; storage: string; instances: number; vms: boolean }
+  | { state: 'running'; version: string; storage: string; instances: number; vms: boolean; containers: boolean }
   | { state: 'unavailable'; error: string }
 
 /** How often the status is asked again, so starting or stopping Incus shows up. */
@@ -63,6 +63,7 @@ export function StatusPage() {
               { label: 'Storage', value: status.storage },
               { label: 'Environments', value: status.instances },
               { label: 'VMs', value: status.vms ? 'Supported' : 'Not supported on this host' },
+              { label: 'Containers', value: status.containers ? 'Supported' : 'Not supported on this host' },
             ]}
           />
         )}
