@@ -1,0 +1,18 @@
+# The build context is the repo root: send only what the release image needs.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!ui-kit
+!client
+!environment/provider-api
+!environment-incus/backend
+!environment-incus/frontend
+!environment-incus/.docker/entrypoint.sh
+!environment-incus/.docker/incus-start.sh
+!environment-incus/.docker/incus-preseed.yaml
+
+**/node_modules
+**/dist
+**/target
+**/.env
