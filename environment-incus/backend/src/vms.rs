@@ -353,7 +353,16 @@ async fn create(
         Err(err) if err.status == 404 => {}
         Err(err) => return Err(err.into()),
     }
+    if state.vms.creating.lock().unwrap().contains_key(&req.name) {
+        return Err(taken());
+    }
+    // Asked before the name is held in `creating`: the core's check lists this provider's
+    // environments too, and would find the VM's own reservation there.
+    if let Some(error) = state.core.name_taken(&req.name).await {
+        return Err(ApiError::Conflict(error));
+    }
     {
+        // Checked again: another request for the same name may have got here meanwhile.
         let mut creating = state.vms.creating.lock().unwrap();
         if creating.contains_key(&req.name) {
             return Err(taken());
@@ -370,12 +379,6 @@ async fn create(
             },
         );
     }
-    // Held in `creating` meanwhile, so the same name can't be made twice at once.
-    if let Some(error) = state.core.name_taken(&req.name).await {
-        state.vms.creating.lock().unwrap().remove(&req.name);
-        return Err(ApiError::Conflict(error));
-    }
-
     let vnc = state.vms.vnc_socket(&req.name);
     let body = json!({
         "name": req.name,
@@ -493,6 +496,16 @@ async fn change_state(
     if matches!(vm.status.as_str(), "creating" | "failed") {
         return Err(ApiError::Conflict("it isn't made yet".into()));
     }
+    // Starting a running VM or stopping a stopped one is already done; restarting needs it on.
+    match (&req.action, vm.status.as_str()) {
+        (Action::Start, "running") | (Action::Stop, "stopped") => return Ok(Json(vm)),
+        (Action::Restart, "stopped") => {
+            return Err(ApiError::Conflict(
+                "it isn't running: start it instead".into(),
+            ));
+        }
+        _ => {}
+    }
     let path = format!("/1.0/instances/{name}/state");
     let action = match req.action {
         Action::Start => "start",
@@ -540,16 +553,6 @@ async fn change_resources(
     Json(req): Json<ResourcesRequest>,
 ) -> Result<Json<VmView>, ApiError> {
     let name = checked(name)?;
-    let vm = find(&state, &name).await?;
-    match vm.status.as_str() {
-        "stopped" => {}
-        "creating" | "failed" => return Err(ApiError::Conflict("it isn't made yet".into())),
-        _ => {
-            return Err(ApiError::Conflict(
-                "stop it first: its resources can only change while it's off".into(),
-            ));
-        }
-    }
     for (value, (min, max), what) in [
         (req.cpus, CPUS, "CPUs"),
         (req.memory_gib, MEMORY_GIB, "GiB of memory"),
@@ -561,6 +564,16 @@ async fn change_resources(
             return Err(ApiError::BadRequest(format!(
                 "it can have {min}-{max} {what}"
             )));
+        }
+    }
+    let vm = find(&state, &name).await?;
+    match vm.status.as_str() {
+        "stopped" => {}
+        "creating" | "failed" => return Err(ApiError::Conflict("it isn't made yet".into())),
+        _ => {
+            return Err(ApiError::Conflict(
+                "stop it first: its resources can only change while it's off".into(),
+            ));
         }
     }
     let mut config = serde_json::Map::new();

@@ -1,4 +1,4 @@
-import { formatBytes, type Tone } from '@brxsys/ui-kit'
+import { formatBytes } from '@brxsys/ui-kit'
 
 export type Vm = {
   name: string
@@ -17,26 +17,6 @@ export type Vm = {
 }
 
 export type Image = { id: string; name: string }
-
-const STATUSES: Record<string, { label: string; tone: Tone }> = {
-  running: { label: 'Running', tone: 'green' },
-  stopped: { label: 'Stopped', tone: 'neutral' },
-  creating: { label: 'Creating', tone: 'blue' },
-  starting: { label: 'Starting', tone: 'blue' },
-  stopping: { label: 'Stopping', tone: 'blue' },
-  frozen: { label: 'Paused', tone: 'peach' },
-  failed: { label: 'Failed', tone: 'rose' },
-  error: { label: 'Error', tone: 'rose' },
-}
-
-export function statusOf(vm: Vm): { label: string; tone: Tone } {
-  return (
-    STATUSES[vm.status] ?? {
-      label: vm.status.charAt(0).toUpperCase() + vm.status.slice(1),
-      tone: 'neutral',
-    }
-  )
-}
 
 const GIB = 1024 ** 3
 

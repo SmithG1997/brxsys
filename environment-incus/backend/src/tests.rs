@@ -4,20 +4,22 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, Method, Request, StatusCode, Uri},
     response::{IntoResponse, Response},
+    routing::get,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use brxsys_environment_provider_api::{
     Capabilities, ENVIRONMENTS_PATH, EnvironmentList, FILE_READ_PATH, FILE_WRITE_PATH,
-    MAX_FILE_BYTES, SHELL_LIST_PATH, SHELL_RUN_PATH, SHELL_SEND_PATH, SHELL_WAIT_PATH, Status,
+    MAX_FILE_BYTES, NAMES_PATH, SHELL_LIST_PATH, SHELL_RUN_PATH, SHELL_SEND_PATH, SHELL_WAIT_PATH,
+    Status,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -147,6 +149,13 @@ async fn incus_api(
             Some(instance) => sync(instance),
             None => error(404, "Instance not found"),
         },
+        // Making a VM goes on until the test ends.
+        (Method::POST, ["1.0", "instances"]) => axum::Json(json!({
+            "type": "async", "operation": "/1.0/operations/make", "metadata": {},
+        }))
+        .into_response(),
+        (Method::GET, ["1.0", "operations", "make"]) => sync(json!({ "status": "Running" })),
+        (Method::PUT, ["1.0", "instances", _, "state"]) => error(500, "should not be called"),
         (Method::GET, ["1.0", "instances", "dev", "snapshots"]) => sync(json!([
             { "name": "dev/old", "created_at": "2026-11-01T00:00:00Z" },
             { "name": "dev/new", "created_at": "2026-11-15T00:00:00Z" },
@@ -253,16 +262,60 @@ fn socket_path() -> PathBuf {
     ))
 }
 
-fn app_with(socket: PathBuf) -> Router {
+fn app_with(socket: PathBuf, core: names::Core) -> Router {
     crate::app(
         AppState {
             incus: incus::Incus::new(socket),
             vms: Arc::new(vms::Vms::new(std::env::temp_dir())),
             shells: Arc::default(),
-            core: names::Core::none(),
+            core,
         },
         None,
     )
+}
+
+/// The environment core's name check, done as the core does it: by listing the providers, this
+/// one included. `other` is taken by another provider.
+async fn fake_core(provider: Arc<OnceLock<Router>>) -> names::Core {
+    async fn check(
+        State(provider): State<Arc<OnceLock<Router>>>,
+        Path(name): Path<String>,
+    ) -> axum::Json<Value> {
+        let (_, list) = call(
+            provider.get().unwrap(),
+            Who::Core,
+            Method::GET,
+            ENVIRONMENTS_PATH,
+            None,
+        )
+        .await;
+        let here = list["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == name);
+        axum::Json(match (here, name.as_str()) {
+            (true, _) => json!({ "name": name, "available": false, "owner": "environment-incus",
+                "error": format!("{name} is taken: Incus has an environment with that name") }),
+            (false, "other") => json!({ "name": name, "available": false, "owner": "elsewhere",
+                "error": "other is taken: Elsewhere has an environment with that name" }),
+            (false, _) => json!({ "name": name, "available": true }),
+        })
+    }
+    let core = Router::new()
+        .route(
+            "/api/packages",
+            get(|| async { axum::Json(json!([{ "name": "environment" }])) }),
+        )
+        .route(
+            &format!("/pkg/environment{NAMES_PATH}/{{name}}"),
+            get(check),
+        )
+        .with_state(provider);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, core).await.unwrap() });
+    names::Core::at(url)
 }
 
 async fn test() -> Test {
@@ -274,7 +327,7 @@ async fn test() -> Test {
         .with_state(Arc::clone(&fake));
     tokio::spawn(async move { axum::serve(listener, incus).await.unwrap() });
     Test {
-        app: app_with(socket.clone()),
+        app: app_with(socket.clone(), names::Core::none()),
         fake,
         socket,
     }
@@ -388,7 +441,7 @@ async fn lists_the_vms_for_the_core() {
 
 #[tokio::test]
 async fn without_incus_the_list_says_why() {
-    let app = app_with(socket_path());
+    let app = app_with(socket_path(), names::Core::none());
     let (status, body) = call(&app, Who::Core, Method::GET, ENVIRONMENTS_PATH, None).await;
     assert!(status.is_server_error(), "{status}");
     assert!(error_of(&body).contains("Incus isn't running"), "{body}");
@@ -594,6 +647,94 @@ async fn create_checks_before_making_anything() {
             format!("there's already an environment called {taken}")
         );
     }
+}
+
+#[tokio::test]
+async fn create_asks_the_core_before_holding_the_name() {
+    let test = test().await;
+    let provider = Arc::new(OnceLock::new());
+    let app = app_with(test.socket.clone(), fake_core(Arc::clone(&provider)).await);
+    provider.set(app.clone()).unwrap();
+    let create = |name: &'static str| {
+        call(
+            &app,
+            Who::User,
+            Method::POST,
+            "/api/vms",
+            Some(json!({
+                "name": name, "image": "debian-13", "cpus": 1, "memory_gib": 1, "disk_gib": 5,
+            })),
+        )
+    };
+    // The core finds this provider's own pending VM in its listing: it mustn't be there yet.
+    let (status, body) = create("fresh").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (_, list) = call(&app, Who::User, Method::GET, "/api/vms", None).await;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|vm| vm["name"] == "fresh" && vm["status"] == "creating"),
+        "{list}"
+    );
+    // Now it's there, so the same name again is refused.
+    let (status, body) = create("fresh").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    // Another provider's name.
+    let (status, body) = create("other").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        error_of(&body),
+        "other is taken: Elsewhere has an environment with that name"
+    );
+}
+
+#[tokio::test]
+async fn start_and_stop_are_done_when_it_is_so_already() {
+    let test = test().await;
+    let act = async |name: &str, action: &str| {
+        let path = format!("/api/vms/{name}/state");
+        call(
+            &test.app,
+            Who::User,
+            Method::PUT,
+            &path,
+            Some(json!({ "action": action })),
+        )
+        .await
+    };
+    // Without asking Incus, which answers these with an error.
+    let (status, body) = act("dev", "start").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "running");
+    let (status, body) = act("off", "stop").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "stopped");
+    let (status, body) = act("off", "restart").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn resources_are_checked_before_whether_it_is_off() {
+    let test = test().await;
+    let (status, body) = call(
+        &test.app,
+        Who::User,
+        Method::PUT,
+        "/api/vms/dev/resources",
+        Some(json!({ "cpus": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = call(
+        &test.app,
+        Who::User,
+        Method::PUT,
+        "/api/vms/dev/resources",
+        Some(json!({ "cpus": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 #[tokio::test]

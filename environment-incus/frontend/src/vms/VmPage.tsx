@@ -8,7 +8,6 @@ import {
   Modal,
   Nav,
   NavItem,
-  PageHeader,
   formatTimeAgo,
 } from '@brxsys/ui-kit'
 import {
@@ -33,7 +32,6 @@ import { Snapshots } from './Snapshots'
 import { Terminal } from './Terminal'
 import { usePolling } from './usePolling'
 import { resourcesOf, type Vm } from './vm'
-import { VmStatus } from './VmStatus'
 
 export type VmTab = 'overview' | 'terminal' | 'screen' | 'snapshots'
 
@@ -106,71 +104,65 @@ export function VmPage({ name, tab }: { name: string; tab: VmTab }) {
 
   return (
     // The terminal and the screen want the room: on short screens (a phone in landscape, or with
-    // the keyboard open) the header keeps just the breadcrumbs there.
+    // the keyboard open) the header goes there. The core's page above shows the name and status.
     <Container className={tab === 'overview' ? 'vm-page' : 'vm-page vm-page--live'}>
-      <PageHeader
-        title={
-          <span className="vm-title">
-            <span className="vm-title-name" title={name}>
-              {name}
-            </span>
-            {vm && <VmStatus vm={vm} />}
-          </span>
-        }
-        description={vm && made ? [vm.image, resourcesOf(vm)].filter(Boolean).join(' · ') : null}
-        actions={
-          vm && (
-            <>
-              {made && status !== 'running' && (
+      <header className="bx-page-header vm-header">
+        <div className="bx-page-header-text">
+          {vm && made && (
+            <p className="bx-lead">{[vm.image, resourcesOf(vm)].filter(Boolean).join(' · ')}</p>
+          )}
+        </div>
+        {vm && (
+          <div className="bx-page-header-actions">
+            {made && status !== 'running' && (
+              <Button
+                variant="primary"
+                icon={<Play />}
+                loading={busy === 'start'}
+                disabled={busy !== null || changing}
+                onClick={() => void act('start')}
+              >
+                Start
+              </Button>
+            )}
+            {status === 'running' && (
+              <>
                 <Button
-                  variant="primary"
-                  icon={<Play />}
-                  loading={busy === 'start'}
-                  disabled={busy !== null || changing}
-                  onClick={() => void act('start')}
-                >
-                  Start
-                </Button>
-              )}
-              {status === 'running' && (
-                <>
-                  <Button
-                    icon={<Square />}
-                    loading={busy === 'stop'}
-                    disabled={busy !== null}
-                    onClick={() => void act('stop')}
-                  >
-                    Stop
-                  </Button>
-                  <Button
-                    icon={<RotateCcw />}
-                    loading={busy === 'restart'}
-                    disabled={busy !== null}
-                    onClick={() => void act('restart')}
-                  >
-                    Restart
-                  </Button>
-                </>
-              )}
-              {made && (
-                <Button icon={<Gauge />} disabled={busy !== null} onClick={() => setResizing(true)}>
-                  Resources
-                </Button>
-              )}
-              {status !== 'creating' && (
-                <Button
-                  variant="soft-danger"
-                  icon={<Trash2 />}
+                  icon={<Square />}
+                  loading={busy === 'stop'}
                   disabled={busy !== null}
-                  onClick={() => setDeleting(true)}
+                  onClick={() => void act('stop')}
                 >
-                  Delete
+                  Stop
                 </Button>
-              )}
-            </>
-          )
-        }
-      />
+                <Button
+                  icon={<RotateCcw />}
+                  loading={busy === 'restart'}
+                  disabled={busy !== null}
+                  onClick={() => void act('restart')}
+                >
+                  Restart
+                </Button>
+              </>
+            )}
+            {made && (
+              <Button icon={<Gauge />} disabled={busy !== null} onClick={() => setResizing(true)}>
+                Resources
+              </Button>
+            )}
+            {status !== 'creating' && (
+              <Button
+                variant="soft-danger"
+                icon={<Trash2 />}
+                disabled={busy !== null}
+                onClick={() => setDeleting(true)}
+              >
+                Delete
+              </Button>
+            )}
+          </div>
+        )}
+      </header>
 
       {loadError && <Banner title="Couldn't load the VM">{loadError}</Banner>}
       {actionError && <Banner title="That didn't work">{actionError}</Banner>}

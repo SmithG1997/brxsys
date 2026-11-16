@@ -47,6 +47,15 @@ impl Core {
         }
     }
 
+    /// A system at `url` (tests' fake core).
+    #[cfg(test)]
+    pub fn at(url: String) -> Self {
+        Self {
+            system: Some((url, "token".into())),
+            http: reqwest::Client::new(),
+        }
+    }
+
     /// Why `name` can't be used, if a core says so. Every core the system has is asked (a dev
     /// tunnel's and the installed one may both be there). A core that can't be asked doesn't
     /// stop the environment from being made: it shows the clash, if there is one, once it's back.

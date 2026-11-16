@@ -47,17 +47,8 @@
   padding-bottom: 24px;
 }
 
-.vm-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  max-width: 100%;
-}
-
-/* A name can be 63 characters without a break: the title (and the not-found page) wrap it
-   anywhere instead of widening the page, and the breadcrumbs cut it short. Names that fit look
-   the same. */
-.vm-title-name,
+/* A name can be 63 characters without a break: the not-found page wraps it anywhere instead of
+   widening the page, and the breadcrumbs cut it short. Names that fit look the same. */
 .vm-page .not-found .bx-empty-title {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -235,29 +226,8 @@
     padding-bottom: max(16px, env(safe-area-inset-bottom));
   }
 
-  .vm-title {
-    flex-wrap: wrap;
-  }
-
-  /* On the terminal and the screen a long name would take lines of their room: it stays on one
-     line there, cut short (the overview and the name's tooltip show it in full). */
-  .vm-page--live .vm-title {
-    flex-wrap: nowrap;
-  }
-
-  .vm-page--live .vm-title > * {
-    flex-shrink: 0;
-  }
-
-  .vm-page--live .vm-title > .vm-title-name {
-    flex-shrink: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
   /* The header stacks here: as a wrapping flex container its line would be as wide as its widest
-     item (a long name), not the page. */
+     item, not the page. */
   .vm-page .bx-page-header {
     flex-wrap: nowrap;
   }
@@ -297,7 +267,6 @@
     padding-bottom: 8px;
   }
 
-  .vm-page--live .bx-page-header .bx-h1,
   .vm-page--live .bx-page-header .bx-lead,
   .vm-page--live .bx-page-header-actions {
     display: none;
