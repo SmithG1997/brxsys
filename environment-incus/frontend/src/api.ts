@@ -29,8 +29,9 @@ export async function api<T = void>(
     }
     throw new ApiError(response.status, message)
   }
-  if (response.status === 202 || response.status === 204) return undefined as T
-  return (await response.json()) as T
+  // Some answers have no body (204, or 201 for a snapshot): read the text, not the JSON.
+  const text = await response.text()
+  return (text ? JSON.parse(text) : undefined) as T
 }
 
 /** A websocket URL of the backend at `api/<path>`. Browsers can't set its headers, so the token

@@ -2,7 +2,7 @@ import { Banner, Button, Field, Input, Modal } from '@brxsys/ui-kit'
 import { Gauge } from '@brxsys/ui-kit/icons'
 import { useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
-import type { Vm } from './vm'
+import { numberValue, type Vm } from './vm'
 
 const GIB = 1024 ** 3
 
@@ -92,7 +92,7 @@ export function ResourcesModal({
               type="number"
               min={1}
               max={64}
-              value={cpus}
+              value={numberValue(cpus)}
               onChange={(event) => setCpus(event.target.valueAsNumber)}
               disabled={!stopped}
               required
@@ -103,7 +103,7 @@ export function ResourcesModal({
               type="number"
               min={1}
               max={256}
-              value={memory}
+              value={numberValue(memory)}
               onChange={(event) => setMemory(event.target.valueAsNumber)}
               disabled={!stopped}
               required
@@ -115,7 +115,7 @@ export function ResourcesModal({
                 type="number"
                 min={currentDisk ?? 5}
                 max={2048}
-                value={disk}
+                value={numberValue(disk)}
                 onChange={(event) => setDisk(event.target.valueAsNumber)}
                 disabled={!stopped}
                 required

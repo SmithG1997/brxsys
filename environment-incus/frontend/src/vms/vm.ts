@@ -38,6 +38,11 @@ export function kindOf(vm: Vm) {
 
 const GIB = 1024 ** 3
 
+/** A number input's value: an emptied one holds NaN (its `valueAsNumber`), which React won't take. */
+export function numberValue(value: number) {
+  return Number.isNaN(value) ? '' : value
+}
+
 /** Sizes are set in whole GB, so they're shown that way. */
 function size(bytes: number) {
   return bytes % GIB === 0 ? `${bytes / GIB} GB` : formatBytes(bytes)

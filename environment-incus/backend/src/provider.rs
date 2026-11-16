@@ -138,8 +138,15 @@ pub fn environment(vm: &VmView) -> Environment {
     }
 }
 
+/// A size as the frontends show one (ui-kit's `formatBytes`): GB of 1024³ bytes, sizes being set
+/// in whole GB.
 fn gib(bytes: u64) -> String {
-    format!("{} GiB", bytes / (1 << 30))
+    const GIB: u64 = 1 << 30;
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GB", bytes / GIB)
+    } else {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    }
 }
 
 /// The VM is here and can run commands now; why not, if it can't.

@@ -2,7 +2,7 @@ import { Banner, Button, Field, Input, Select } from '@brxsys/ui-kit'
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
 import { reportHeight, tellCore } from '../messages'
-import type { Image, InstanceType, TypeInfo } from './vm'
+import { numberValue, type Image, type InstanceType, type TypeInfo } from './vm'
 
 const DEFAULTS = { cpus: 2, memory: 4, disk: 20 }
 
@@ -45,8 +45,9 @@ export function CreateForm() {
   const withDisk = typeInfo?.disk_size ?? true
 
   const trimmed = name.trim()
+  // Only spaces pass the input's `required`, so they get the message too.
   const nameError =
-    trimmed !== '' && !NAME.test(trimmed)
+    name !== '' && !NAME.test(trimmed)
       ? 'Up to 63 lowercase letters, digits and dashes, starting with a letter and not ending with a dash.'
       : undefined
 
@@ -121,7 +122,7 @@ export function CreateForm() {
             type="number"
             min={1}
             max={64}
-            value={cpus}
+            value={numberValue(cpus)}
             onChange={(event) => setCpus(event.target.valueAsNumber)}
             required
           />
@@ -131,7 +132,7 @@ export function CreateForm() {
             type="number"
             min={1}
             max={256}
-            value={memory}
+            value={numberValue(memory)}
             onChange={(event) => setMemory(event.target.valueAsNumber)}
             required
           />
@@ -142,7 +143,7 @@ export function CreateForm() {
               type="number"
               min={5}
               max={2048}
-              value={disk}
+              value={numberValue(disk)}
               onChange={(event) => setDisk(event.target.valueAsNumber)}
               required
             />

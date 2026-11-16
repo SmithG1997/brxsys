@@ -436,8 +436,8 @@ async fn lists_the_vms_for_the_core() {
             "Virtual machine",
             "Debian 13",
             "2 CPUs",
-            "4 GiB memory",
-            "10 GiB disk",
+            "4 GB memory",
+            "10 GB disk",
             "10.0.0.5"
         ]
     );
@@ -472,7 +472,7 @@ async fn lists_the_vms_for_the_core() {
             "Container",
             "Debian 13",
             "2 CPUs",
-            "4 GiB memory",
+            "4 GB memory",
             "10.0.0.5"
         ]
     );

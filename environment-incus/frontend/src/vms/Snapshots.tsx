@@ -156,32 +156,35 @@ export function Snapshots({ vm, onChanged }: { vm: Vm; onChanged: () => void }) 
         </form>
       </Modal>
 
-      <Modal
-        open={confirm !== null}
-        onClose={() => !busy && setConfirm(null)}
-        icon={confirm?.action === 'delete' ? <Trash2 /> : <History />}
-        tone={confirm?.action === 'delete' ? 'rose' : undefined}
-        title={confirm?.action === 'delete' ? `Delete ${confirm.snapshot}?` : `Restore ${confirm?.snapshot}?`}
-        description={
-          confirm?.action === 'delete'
-            ? "It can't be undone."
-            : `The disk goes back to how it was then, and what changed since is lost. A running ${kindOf(vm)} is stopped for it and started again.`
-        }
-        actions={
-          <>
-            <Button variant="ghost" disabled={busy} onClick={() => setConfirm(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant={confirm?.action === 'delete' ? 'danger' : 'primary'}
-              loading={busy}
-              onClick={() => confirm && void confirmed(confirm)}
-            >
-              {confirm?.action === 'delete' ? 'Delete' : 'Restore'}
-            </Button>
-          </>
-        }
-      />
+      {/* Mounted only with something to confirm, so it never reads "Restore undefined?". */}
+      {confirm && (
+        <Modal
+          open
+          onClose={() => !busy && setConfirm(null)}
+          icon={confirm.action === 'delete' ? <Trash2 /> : <History />}
+          tone={confirm.action === 'delete' ? 'rose' : undefined}
+          title={confirm.action === 'delete' ? `Delete ${confirm.snapshot}?` : `Restore ${confirm.snapshot}?`}
+          description={
+            confirm.action === 'delete'
+              ? "It can't be undone."
+              : `The disk goes back to how it was then, and what changed since is lost. A running ${kindOf(vm)} is stopped for it and started again.`
+          }
+          actions={
+            <>
+              <Button variant="ghost" disabled={busy} onClick={() => setConfirm(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant={confirm.action === 'delete' ? 'danger' : 'primary'}
+                loading={busy}
+                onClick={() => void confirmed(confirm)}
+              >
+                {confirm.action === 'delete' ? 'Delete' : 'Restore'}
+              </Button>
+            </>
+          }
+        />
+      )}
     </Card>
   )
 }
