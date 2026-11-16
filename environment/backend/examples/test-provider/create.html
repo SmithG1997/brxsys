@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>New test environment</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 0; padding: 16px; }
+      label { display: block; margin-bottom: 8px; }
+      input { font: inherit; padding: 4px 8px; width: 100%; box-sizing: border-box; }
+      .error { color: #b91c1c; min-height: 1.4em; margin: 8px 0; }
+      .buttons { display: flex; gap: 8px; justify-content: flex-end; }
+    </style>
+  </head>
+  <body>
+    <form id="form">
+      <label for="name">Name</label>
+      <input id="name" name="name" required autofocus placeholder="e.g. dev" />
+      <p class="error" id="error"></p>
+      <div class="buttons">
+        <button type="button" id="cancel">Cancel</button>
+        <button type="submit">Create</button>
+      </div>
+    </form>
+    <script src="tokens.js"></script>
+    <script>
+      const { post, call } = window.brxsysTestProvider
+      const error = document.getElementById('error')
+      document.getElementById('cancel').onclick = () => post({ type: 'brxsys-environment:cancel' })
+      document.getElementById('form').onsubmit = async (event) => {
+        event.preventDefault()
+        const name = document.getElementById('name').value.trim()
+        error.textContent = ''
+        try {
+          await call('POST', '/api/environments', { name })
+          post({ type: 'brxsys-environment:created', name })
+        } catch (err) {
+          error.textContent = err.message
+        }
+      }
+      post({ type: 'brxsys-environment:resize', height: document.body.scrollHeight })
+    </script>
+  </body>
+</html>

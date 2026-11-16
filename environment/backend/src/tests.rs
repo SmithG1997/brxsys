@@ -1,0 +1,486 @@
+//! The core end to end: its tools and API against test providers (see
+//! `examples/test-provider`), served in-process behind a fake system that lists them by label and
+//! proxies `/pkg/<provider>/` to them, as the real one does.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Request, State},
+    http::{HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use brxsys_tool_api::{Content, ToolCall, ToolOutput};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{AppState, app, registry::Registry, system_api::SystemApi};
+
+#[allow(dead_code)]
+#[path = "../examples/test-provider/provider.rs"]
+mod test_provider;
+
+use test_provider::TestProvider;
+
+/// The fake system's packages: a provider's router, or none when it's down.
+type Packages = Arc<Mutex<BTreeMap<String, Option<Router>>>>;
+
+async fn proxy(
+    State(packages): State<Packages>,
+    Path((package, rest)): Path<(String, String)>,
+    mut request: Request,
+) -> Response {
+    let router = packages.lock().unwrap().get(&package).cloned().flatten();
+    let Some(router) = router else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("{package} isn't running") })),
+        )
+            .into_response();
+    };
+    *request.uri_mut() = format!("/{rest}").parse().unwrap();
+    // The system says which package calls; the core calls as `environment`.
+    request.headers_mut().insert(
+        "x-brxsys-source-pkg",
+        HeaderValue::from_static("environment"),
+    );
+    router.oneshot(request).await.unwrap()
+}
+
+/// A fake system with these providers, and the core's app using it.
+async fn setup(providers: &[(&str, &TestProvider)]) -> (Router, Arc<Registry>, Packages) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let packages: Packages = Arc::new(Mutex::new(
+        providers
+            .iter()
+            .map(|(name, provider)| ((*name).to_owned(), Some((*provider).clone().router())))
+            .collect(),
+    ));
+    let listed = Arc::clone(&packages);
+    let fake = Router::new()
+        .route(
+            "/api/packages",
+            get(move || async move {
+                let names: Vec<Value> = listed
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|name| json!({ "name": name, "kind": "package" }))
+                    .collect();
+                Json(names)
+            }),
+        )
+        .route("/pkg/{package}/{*rest}", any(proxy))
+        .with_state(Arc::clone(&packages));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let registry = Arc::new(Registry::new(SystemApi::at(&url, "token")));
+    let state = AppState {
+        registry: Arc::clone(&registry),
+    };
+    (app(state, None), registry, packages)
+}
+
+async fn request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    };
+    let response = app.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Calls a tool as the agent, in session `s1`; the text, and whether it's an error.
+async fn tool(app: &Router, name: &str, input: Value) -> (String, bool) {
+    let call = ToolCall {
+        input,
+        session: "s1".into(),
+        user: Some(1),
+    };
+    let (status, body) = request(
+        app,
+        "POST",
+        &format!("/ai/v1/tools/{name}"),
+        &[("x-brxsys-source-pkg", "agent")],
+        Some(serde_json::to_value(call).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let output: ToolOutput = serde_json::from_value(body).unwrap();
+    let Content::Text { text } = &output.content[0] else {
+        panic!("not text");
+    };
+    (text.clone(), output.is_error)
+}
+
+async fn ok(app: &Router, name: &str, input: Value) -> String {
+    let (text, error) = tool(app, name, input).await;
+    assert!(!error, "{name} failed: {text}");
+    text
+}
+
+async fn fails(app: &Router, name: &str, input: Value) -> String {
+    let (text, error) = tool(app, name, input).await;
+    assert!(error, "{name} didn't fail: {text}");
+    text
+}
+
+#[tokio::test]
+async fn lists_tools_for_packages_and_users() {
+    let (app, _, _) = setup(&[]).await;
+    let (status, body) = request(
+        &app,
+        "GET",
+        "/ai/v1/tools",
+        &[("x-brxsys-source-pkg", "agent")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "list",
+            "shell",
+            "shell_wait",
+            "shell_send",
+            "shell_close",
+            "read_file",
+            "write_file",
+            "edit_file"
+        ]
+    );
+    let (status, _) = request(&app, "GET", "/ai/v1/tools", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/ai/v1/tools/nope",
+        &[("x-brxsys-source-pkg", "agent")],
+        Some(json!({"input": {}, "session": "s"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        ok(&app, "list", json!({}))
+            .await
+            .contains("There are no environments")
+    );
+}
+
+#[tokio::test]
+async fn runs_shells_in_the_providers_environments() {
+    let incus = TestProvider::new("Incus", &["dev"]);
+    let (app, _, _) = setup(&[("environment-incus", &incus)]).await;
+    let run = |command: &str| json!({ "environment": "dev", "command": command });
+
+    assert_eq!(ok(&app, "shell", run("echo hi")).await, "hi\n[exit code 0]");
+    // The shell keeps its state.
+    ok(&app, "shell", run("cd /tmp")).await;
+    assert_eq!(ok(&app, "shell", run("pwd")).await, "/tmp\n[exit code 0]");
+    // Another shell is another terminal.
+    let other = json!({ "environment": "dev", "command": "pwd", "shell": "server" });
+    assert_eq!(ok(&app, "shell", other).await, "/root\n[exit code 0]");
+    assert_eq!(
+        ok(&app, "shell", run("nope")).await,
+        "bash: nope: command not found\n[exit code 127]"
+    );
+    assert!(ok(&app, "shell", run("env")).await.contains("BRX_URL="));
+
+    // A command that keeps running.
+    let text = ok(
+        &app,
+        "shell",
+        json!({ "environment": "dev", "command": "read", "timeout": 3 }),
+    )
+    .await;
+    assert_eq!(
+        text,
+        "[still running after 3 s: environment_shell_wait waits for more, environment_shell_send \
+         gives it input or interrupts it]"
+    );
+    let busy = fails(&app, "shell", run("echo again")).await;
+    assert!(busy.contains("still running"), "{busy}");
+    let list = ok(&app, "list", json!({})).await;
+    assert!(
+        list.contains("- dev: running, provider Incus, test"),
+        "{list}"
+    );
+    assert!(list.contains("commands can run"), "{list}");
+    assert!(
+        list.contains("shells: main (running), server (idle)"),
+        "{list}"
+    );
+    let text = ok(
+        &app,
+        "shell_send",
+        json!({ "environment": "dev", "text": "yes\n" }),
+    )
+    .await;
+    assert_eq!(text, "yes\n[exit code 0]");
+    assert_eq!(
+        ok(&app, "shell_wait", json!({ "environment": "dev" })).await,
+        "[nothing is running in this shell]"
+    );
+    ok(&app, "shell", run("sleep 100")).await;
+    let text = ok(
+        &app,
+        "shell_send",
+        json!({ "environment": "dev", "interrupt": true }),
+    )
+    .await;
+    assert_eq!(text, "^C\n[exit code 130]");
+    assert!(
+        fails(&app, "shell_send", json!({ "environment": "dev" }))
+            .await
+            .contains("give text")
+    );
+
+    assert_eq!(
+        ok(
+            &app,
+            "shell_close",
+            json!({ "environment": "dev", "shell": "server" })
+        )
+        .await,
+        "closed the shell \"server\""
+    );
+    let closed = fails(
+        &app,
+        "shell_close",
+        json!({ "environment": "dev", "shell": "server" }),
+    )
+    .await;
+    assert!(closed.contains("no shell"), "{closed}");
+
+    // What the model gets wrong.
+    let missing = fails(
+        &app,
+        "shell",
+        json!({ "environment": "prod", "command": "ls" }),
+    )
+    .await;
+    assert_eq!(
+        missing,
+        "there's no environment called \"prod\"; environment_list has them"
+    );
+    let bad = fails(
+        &app,
+        "shell",
+        json!({ "environment": "dev", "command": "ls", "shell": "a b" }),
+    )
+    .await;
+    assert!(bad.contains("a shell's name"), "{bad}");
+    let bad = fails(&app, "shell", json!({ "vm": "dev", "command": "ls" })).await;
+    assert!(bad.starts_with("invalid input"), "{bad}");
+
+    // A stopped environment can't run commands.
+    incus.set_running("dev", false);
+    let stopped = fails(&app, "shell", run("echo hi")).await;
+    assert_eq!(stopped, "dev isn't running (stopped)");
+}
+
+#[tokio::test]
+async fn reads_writes_and_edits_files() {
+    let incus = TestProvider::new("Incus", &["dev"]);
+    let (app, _, _) = setup(&[("environment-incus", &incus)]).await;
+    let at = |path: &str| json!({ "environment": "dev", "path": path });
+
+    let write = json!({ "environment": "dev", "path": "/root/app/notes.txt", "content": "one\ntwo\ntwo\n" });
+    assert_eq!(
+        ok(&app, "write_file", write).await,
+        "wrote /root/app/notes.txt"
+    );
+    assert_eq!(
+        incus.file("dev", "/root/app/notes.txt").unwrap(),
+        b"one\ntwo\ntwo\n"
+    );
+    assert_eq!(
+        ok(&app, "read_file", at("/root/app/notes.txt")).await,
+        "     1\tone\n     2\ttwo\n     3\ttwo\n"
+    );
+    let part =
+        json!({ "environment": "dev", "path": "/root/app/notes.txt", "offset": 2, "limit": 1 });
+    assert_eq!(
+        ok(&app, "read_file", part).await,
+        "     2\ttwo\n[lines 2-2 of 3: read on with offset 3]"
+    );
+    assert_eq!(
+        ok(&app, "read_file", at("/root")).await,
+        "/root is a directory: app"
+    );
+
+    let edit = |old: &str, all: bool| json!({ "environment": "dev", "path": "/root/app/notes.txt", "old_text": old, "new_text": "2", "replace_all": all });
+    assert!(
+        fails(&app, "edit_file", edit("two", false))
+            .await
+            .contains("2 times")
+    );
+    assert!(
+        fails(&app, "edit_file", edit("three", false))
+            .await
+            .contains("isn't in")
+    );
+    assert_eq!(
+        ok(&app, "edit_file", edit("two", true)).await,
+        "edited /root/app/notes.txt: 2 replacements"
+    );
+    assert_eq!(
+        incus.file("dev", "/root/app/notes.txt").unwrap(),
+        b"one\n2\n2\n"
+    );
+
+    assert_eq!(
+        fails(&app, "read_file", at("/nope")).await,
+        "/nope doesn't exist"
+    );
+    assert_eq!(
+        fails(&app, "read_file", at("nope")).await,
+        "\"nope\" isn't an absolute path"
+    );
+    let over_dir = json!({ "environment": "dev", "path": "/root", "content": "x" });
+    let error = fails(&app, "write_file", over_dir).await;
+    assert_eq!(error, "couldn't write /root: /root is a directory");
+}
+
+#[tokio::test]
+async fn routes_names_to_their_provider_and_shows_whats_unavailable() {
+    let a = TestProvider::new("A", &["shared", "alpha"]);
+    let b = TestProvider::new("B", &["shared", "beta"]);
+    let c = TestProvider::new("C", &["gamma"]);
+    let (app, registry, packages) = setup(&[("a", &a), ("b", &b), ("c", &c)]).await;
+
+    // The page's list: for the signed-in user in person.
+    let user = [("x-brxsys-user", "1")];
+    let (status, snapshot) = request(&app, "GET", "/api/environments", &user, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<(&str, &str)> = snapshot["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|view| {
+            (
+                view["name"].as_str().unwrap(),
+                view["provider"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("alpha", "a"),
+            ("beta", "b"),
+            ("gamma", "c"),
+            ("shared", "a"),
+            ("shared", "b")
+        ]
+    );
+    let clash = &snapshot["environments"][4];
+    assert_eq!(clash["status"], "error");
+    assert!(
+        clash["conflict"]
+            .as_str()
+            .unwrap()
+            .contains("A has an environment called shared")
+    );
+    assert_eq!(snapshot["providers"][0]["create_url"], "/create");
+    let for_user = [("x-brxsys-user", "1"), ("x-brxsys-for-user", "1")];
+    let (status, _) = request(&app, "GET", "/api/environments", &for_user, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The name's owner gets the calls.
+    let write = json!({ "environment": "shared", "path": "/x", "content": "a" });
+    ok(&app, "write_file", write).await;
+    assert!(a.file("shared", "/x").is_some() && b.file("shared", "/x").is_none());
+    let write = json!({ "environment": "beta", "path": "/x", "content": "b" });
+    ok(&app, "write_file", write).await;
+    assert_eq!(b.file("beta", "/x").unwrap(), b"b");
+
+    // A new environment is found without waiting for the next refresh.
+    b.add("delta");
+    let run = json!({ "environment": "delta", "command": "echo new" });
+    assert_eq!(ok(&app, "shell", run).await, "new\n[exit code 0]");
+
+    // Names, for the providers' create forms.
+    let check = |name: &str| {
+        let app = app.clone();
+        let path = format!("/env/v1/names/{name}");
+        async move {
+            request(&app, "GET", &path, &[("x-brxsys-source-pkg", "b")], None)
+                .await
+                .1
+        }
+    };
+    assert_eq!(
+        check("free").await,
+        json!({ "name": "free", "available": true })
+    );
+    let taken = check("gamma").await;
+    assert_eq!(taken["available"], false);
+    assert_eq!(taken["owner"], "c");
+    assert_eq!(
+        taken["error"],
+        "gamma is taken: C has an environment with that name"
+    );
+    let invalid = check("Bad").await;
+    assert_eq!(invalid["available"], false);
+    assert!(invalid["error"].as_str().unwrap().starts_with("a name is"));
+
+    // C goes down: its environment stays, unavailable, with why.
+    packages.lock().unwrap().insert("c".into(), None);
+    registry.refresh().await;
+    let list = ok(&app, "list", json!({})).await;
+    assert!(
+        list.contains("- gamma: unavailable, provider C, test, 1 files, commands can't run, C can't be reached: c isn't running"),
+        "{list}"
+    );
+    assert!(
+        list.contains("[the provider C can't be reached: c isn't running]"),
+        "{list}"
+    );
+    let run = json!({ "environment": "gamma", "command": "echo hi" });
+    assert_eq!(
+        fails(&app, "shell", run).await,
+        "gamma is unavailable: C can't be reached: c isn't running"
+    );
+    assert_eq!(check("gamma").await["owner"], "c");
+
+    // When A is uninstalled, B's `shared` is the one.
+    packages.lock().unwrap().remove("a");
+    registry.refresh().await;
+    let write = json!({ "environment": "shared", "path": "/y", "content": "b" });
+    ok(&app, "write_file", write).await;
+    assert!(b.file("shared", "/y").is_some());
+}

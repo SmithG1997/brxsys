@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Test environment</title>
+    <style>
+      body { font: 14px system-ui, sans-serif; margin: 0; padding: 16px; }
+      .error { color: #b91c1c; min-height: 1.4em; }
+      .buttons { display: flex; gap: 8px; }
+    </style>
+  </head>
+  <body>
+    <h2 id="title"></h2>
+    <p>A pretend environment of the test provider: it lives in memory.</p>
+    <div class="buttons">
+      <button id="start">Start</button>
+      <button id="stop">Stop</button>
+      <button id="delete">Delete</button>
+    </div>
+    <p class="error" id="error"></p>
+    <script src="../tokens.js"></script>
+    <script>
+      const { post, call } = window.brxsysTestProvider
+      const name = decodeURIComponent(location.pathname.split('/').pop())
+      const error = document.getElementById('error')
+      document.getElementById('title').textContent = name
+      const act = (action) => async () => {
+        error.textContent = ''
+        try {
+          await action()
+        } catch (err) {
+          error.textContent = err.message
+        }
+      }
+      const path = `/api/environments/${encodeURIComponent(name)}`
+      const setRunning = (running) => async () => {
+        await call('POST', `${path}/state`, { running })
+        post({ type: 'brxsys-environment:changed', name })
+      }
+      document.getElementById('start').onclick = act(setRunning(true))
+      document.getElementById('stop').onclick = act(setRunning(false))
+      document.getElementById('delete').onclick = act(async () => {
+        await call('DELETE', path)
+        post({ type: 'brxsys-environment:deleted', name })
+      })
+    </script>
+  </body>
+</html>
