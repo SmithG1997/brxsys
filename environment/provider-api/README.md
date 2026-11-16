@@ -79,7 +79,7 @@ So check a name before making anything: `GET /env/v1/names/<name>` on the core (
 the label `brxsys.environment-core`) answers a `NameCheck`:
 
 ```json
-{ "name": "dev", "available": false, "owner": "incus", "error": "There's already an environment named dev (in incus)." }
+{ "name": "dev", "available": false, "owner": "environment-incus", "error": "dev is taken: Incus (environment-incus) has an environment with that name" }
 ```
 
 `error` is a sentence for the create form. The core answers any package or user.
@@ -109,6 +109,10 @@ environment and shell name, and the provider keeps them: `ShellTarget` is
   nothing) or `{"type": "missing"}`.
 - `files/write` replaces the file keeping its owner and mode, or makes it (root's, 0644) with its
   missing directories (root's, 0755). Content is base64, at most 10 MB (`MAX_FILE_BYTES`).
+- Take request bodies up to 16 MB (`MAX_BODY_BYTES`): a 10 MB file is about 13.4 MB in base64.
+  Web frameworks limit bodies by default (axum to 2 MB: add
+  `.layer(DefaultBodyLimit::max(MAX_BODY_BYTES))`), and a provider that doesn't raise it fails
+  every write over that with `413`.
 - The core does the rest: line numbers, cutting, edits (read, replace, write) and the text the
   model sees, so every provider answers the same.
 
@@ -153,7 +157,7 @@ window.parent.postMessage({ type: 'brxsys-environment:created', name: 'dev' }, l
 ```
 
 The core only takes messages from the iframe it shows, on its own origin, with one of these types
-(others are ignored):
+(others are ignored). A `name` must be a valid environment name (above), or the message is ignored.
 
 | `type` | Fields | From | What the core does |
 | --- | --- | --- | --- |
@@ -164,7 +168,26 @@ The core only takes messages from the iframe it shows, on its own origin, with o
 | `brxsys-environment:deleted` | `name` | detail | Goes back to the list. |
 
 List the new environment before posting `created`: the core asks for the list again and opens the
-environment's page, which says there's no such environment when it isn't listed yet.
+environment's page, which waits a few seconds for it to be listed before saying there's no such
+environment.
+
+Post `resize` whenever the form's height changes (an error message wrapping on a phone, a step
+that adds fields), not only on load, or the modal's iframe scrolls. Measure the body, not the
+document, which is never shorter than the iframe:
+
+```js
+new ResizeObserver(() =>
+  window.parent.postMessage(
+    { type: 'brxsys-environment:resize', height: document.body.scrollHeight },
+    location.origin,
+  ),
+).observe(document.body)
+```
+
+The core's modal has its own Cancel (and Esc), so the form doesn't need one, though it may have
+one. While the iframe loads the modal shows a spinner; when it answers an HTTP error, or something
+that isn't a page, the modal shows the error instead, with a retry: the iframe's own error pages
+aren't shown.
 
 ## Later versions
 

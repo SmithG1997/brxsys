@@ -1,7 +1,7 @@
 import { Banner, Button, Card, CardHeader, EmptyState, Pill, Table } from '@brxsys/ui-kit'
 import { Plus, Server } from '@brxsys/ui-kit/icons'
 import { useState } from 'react'
-import { environmentRoute, loadSnapshot, statusOf, type Environment } from './environments'
+import { environmentRoute, loadSnapshot, providerLabel, statusOf, type Environment } from './environments'
 import { PHONE_MEDIA, useMedia } from './media'
 import { NewEnvironmentModal } from './NewEnvironmentModal'
 import { navigate } from './router'
@@ -15,6 +15,20 @@ export function EnvironmentStatus({ environment }: { environment: Environment })
     <Pill tone={tone} dot>
       {label}
     </Pill>
+  )
+}
+
+/** Why it's not usable: its reason, and the name clash when that's not the reason (an unreachable
+ * provider's environment says that first). */
+function EnvironmentReasons({ environment }: { environment: Environment }) {
+  const reasons = [environment.reason, environment.conflict !== environment.reason ? environment.conflict : undefined]
+  return reasons.map(
+    (reason) =>
+      reason && (
+        <span key={reason} className="environment-reason">
+          {reason}
+        </span>
+      ),
   )
 }
 
@@ -102,9 +116,14 @@ export function EnvironmentsPage() {
                   </td>
                   <td>
                     <EnvironmentStatus environment={environment} />
-                    {environment.reason && <span className="environment-reason">{environment.reason}</span>}
+                    <EnvironmentReasons environment={environment} />
                   </td>
-                  <td>{environment.provider_name}</td>
+                  <td>
+                    {environment.provider_name}
+                    {environment.provider_name !== environment.provider && (
+                      <span className="environment-package">{environment.provider}</span>
+                    )}
+                  </td>
                   <td>{environment.details?.join(' · ') || '–'}</td>
                 </tr>
               ))}
@@ -119,7 +138,8 @@ export function EnvironmentsPage() {
         onCreated={(name) => {
           setCreating(false)
           reload()
-          navigate(`/environments/${name}`)
+          // The page waits a moment for it to be listed, rather than saying it isn't there.
+          navigate(`/environments/${encodeURIComponent(name)}`, { created: true })
         }}
       />
     </div>
@@ -137,7 +157,9 @@ function EnvironmentCards({
   return (
     <ul className="environment-cards" aria-label="Environments">
       {environments.map((environment) => {
-        const about = [environment.provider_name, ...(environment.details ?? [])].join(' · ')
+        const about = [providerLabel(environment.provider_name, environment.provider), ...(environment.details ?? [])].join(
+          ' · ',
+        )
         return (
           <li key={`${environment.provider}/${environment.name}`}>
             <button type="button" className="environment-card" onClick={() => onOpen(environment)}>
@@ -146,7 +168,7 @@ function EnvironmentCards({
                 <EnvironmentStatus environment={environment} />
               </span>
               <span className="environment-card-about">{about}</span>
-              {environment.reason && <span className="environment-reason">{environment.reason}</span>}
+              <EnvironmentReasons environment={environment} />
             </button>
           </li>
         )

@@ -85,9 +85,12 @@
   font-size: var(--bx-text-small);
 }
 
-/* New environment: the providers, then the provider's form. */
-.new-environment {
-  width: min(560px, calc(100vw - 32px));
+/* New environment: the providers, then the provider's form. Wider than the kit's modal, but on
+   phones its full-width sheet. */
+@media (width >= 640px) {
+  .new-environment {
+    width: min(560px, calc(100vw - 32px));
+  }
 }
 
 .provider-choices {
@@ -128,10 +131,43 @@
   font-size: var(--bx-text-small);
 }
 
-.create-frame {
+/* A provider's page in an iframe, with a spinner over it while it loads, or its error instead. */
+.provider-frame {
+  position: relative;
+}
+
+.provider-frame-page {
   display: block;
   width: 100%;
+  height: 100%;
   border: 0;
+}
+
+.provider-frame-page[hidden] {
+  display: none;
+}
+
+.provider-frame-cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 16px;
+  background: var(--bx-surface);
+  color: var(--bx-ink-muted);
+  text-align: center;
+}
+
+.provider-frame-error {
+  padding: 24px 16px;
+  overflow-wrap: anywhere;
+}
+
+.create-frame {
+  width: 100%;
 }
 
 /* An environment's page fills the system's frame: the provider's page takes what's left. */
@@ -162,11 +198,19 @@
   color: var(--bx-ink-muted);
 }
 
+.environment-package {
+  display: block;
+  color: var(--bx-ink-muted);
+  font-size: var(--bx-text-small);
+}
+
 .detail-frame {
   flex: 1;
   min-height: 0;
   width: 100%;
+  overflow: hidden;
   border: 1px solid var(--bx-line);
   border-radius: var(--bx-radius-card);
   background: var(--bx-surface);
+  box-sizing: border-box;
 }

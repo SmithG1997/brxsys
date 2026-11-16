@@ -1,5 +1,5 @@
 import { Button, Modal } from '@brxsys/ui-kit'
-import { ChevronRight, Plus } from '@brxsys/ui-kit/icons'
+import { ArrowLeft, ChevronRight, Plus } from '@brxsys/ui-kit/icons'
 import { useState } from 'react'
 import type { Provider } from './environments'
 import { ProviderFrame } from './ProviderFrame'
@@ -46,18 +46,31 @@ export function NewEnvironmentModal({ open, providers, onClose, onCreated }: New
       description={provider ? undefined : 'Where should it run?'}
       className="new-environment"
       actions={
-        provider ? undefined : (
+        // Its own way out, also in step 2: the provider's form may have none, or not load.
+        <>
+          {provider && providers.length > 1 && (
+            <Button variant="ghost" icon={<ArrowLeft />} onClick={() => setChosen(null)}>
+              Back
+            </Button>
+          )}
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-        )
+        </>
       }
     >
       {open && !provider && (
         <ul className="provider-choices" aria-label="Providers">
           {providers.map((option) => (
             <li key={option.package}>
-              <button type="button" className="provider-choice" onClick={() => setChosen(option)}>
+              <button
+                type="button"
+                className="provider-choice"
+                onClick={() => {
+                  setHeight(DEFAULT_HEIGHT)
+                  setChosen(option)
+                }}
+              >
                 <span>
                   <span className="provider-choice-name">{option.name}</span>
                   <span className="provider-choice-package">{option.package}</span>
@@ -81,11 +94,12 @@ export function NewEnvironmentModal({ open, providers, onClose, onCreated }: New
           title={`New ${provider.name} environment`}
           className="create-frame"
           style={{ height }}
+          onEscape={onClose}
           onMessage={(message) => {
             if (message.type === 'brxsys-environment:created') onCreated(message.name)
             else if (message.type === 'brxsys-environment:cancel') onClose()
             else if (message.type === 'brxsys-environment:resize') {
-              setHeight(Math.min(Math.max(message.height, 80), MAX_HEIGHT))
+              setHeight(Math.min(Math.max(Math.ceil(message.height), 80), MAX_HEIGHT))
             }
           }}
         />

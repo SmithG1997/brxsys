@@ -15,17 +15,17 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use brxsys_environment_provider_api::{
     Capabilities, ENVIRONMENTS_PATH, Entry, Environment, EnvironmentList, FILE_READ_PATH,
-    FILE_WRITE_PATH, FileRead, FileWrite, MAX_SHELLS_PER_SESSION, NameCheck, SHELL_CLOSE_PATH,
-    SHELL_LIST_PATH, SHELL_RUN_PATH, SHELL_SEND_PATH, SHELL_WAIT_PATH, ShellClose, ShellInfo,
-    ShellList, ShellReport, ShellRun, ShellSend, ShellStatus, ShellTarget, ShellWait, Status,
-    valid_name, valid_shell_name,
+    FILE_WRITE_PATH, FileRead, FileWrite, MAX_BODY_BYTES, MAX_SHELLS_PER_SESSION, NameCheck,
+    SHELL_CLOSE_PATH, SHELL_LIST_PATH, SHELL_RUN_PATH, SHELL_SEND_PATH, SHELL_WAIT_PATH,
+    ShellClose, ShellInfo, ShellList, ShellReport, ShellRun, ShellSend, ShellStatus, ShellTarget,
+    ShellWait, Status, valid_name, valid_shell_name,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -185,6 +185,8 @@ impl TestProvider {
             .route("/api/environments", post(create))
             .route("/api/environments/{name}", delete(remove))
             .route("/api/environments/{name}/state", post(set_state))
+            // A whole file's write is bigger than axum's default 2 MB.
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(self)
     }
 }

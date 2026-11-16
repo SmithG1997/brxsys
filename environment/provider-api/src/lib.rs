@@ -63,6 +63,10 @@ pub const LIST_TIMEOUT_SECS: u64 = 5;
 pub const MAX_SHELL_TIMEOUT_SECS: u64 = 600;
 /// The most a file read or write carries; the core never asks for more.
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// The biggest request body a provider must take: a [`FileWrite`] of [`MAX_FILE_BYTES`] is about
+/// 13.4 MB in base64, and JSON around it. Raise the web framework's default to this (axum's is
+/// 2 MB: `DefaultBodyLimit::max(MAX_BODY_BYTES)`).
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// A session's shells close after this long without a call in that session.
 pub const SHELL_IDLE_SECS: u64 = 30 * 60;
 /// How many shells a session may have open in one provider.

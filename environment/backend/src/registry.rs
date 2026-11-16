@@ -235,7 +235,7 @@ impl Registry {
             return refuse(
                 format!(
                     "{name} is taken: {} has an environment with that name",
-                    view.provider_name
+                    label(&view.provider_name, &view.provider)
                 ),
                 Some(view.provider.clone()),
             );
@@ -338,18 +338,22 @@ fn merge(
     for view in &mut environments {
         let owner = &owners[&view.environment.name];
         if *owner != view.provider {
-            let owner_name = providers
+            // By package too: two providers may have the same name for people.
+            let owner_label = providers
                 .iter()
                 .find(|p| p.package == *owner)
-                .map_or(owner.as_str(), |p| p.name.as_str());
+                .map_or_else(|| owner.clone(), |p| label(&p.name, &p.package));
             let why = format!(
-                "{owner_name} has an environment called {} too, and it's that one's name: rename \
+                "{owner_label} has an environment called {} too, and it's that one's name: rename \
                  or delete one of them",
                 view.environment.name
             );
-            view.environment.status = Status::Error;
             view.environment.ready = false;
-            view.environment.reason = Some(why.clone());
+            // An unreachable provider's stays unavailable, with why: that's what to fix first.
+            if view.environment.status != Status::Unavailable {
+                view.environment.status = Status::Error;
+                view.environment.reason = Some(why.clone());
+            }
             view.conflict = Some(why);
         }
     }
@@ -364,6 +368,16 @@ fn merge(
         providers,
         environments,
         error,
+    }
+}
+
+/// A provider as people tell it apart: its name and its package, or the package when they're the
+/// same.
+pub fn label(name: &str, package: &str) -> String {
+    if name == package {
+        package.to_owned()
+    } else {
+        format!("{name} ({package})")
     }
 }
 
@@ -459,7 +473,7 @@ mod tests {
                 .conflict
                 .as_ref()
                 .unwrap()
-                .contains("B has an environment called dev")
+                .contains("B (b) has an environment called dev")
         );
         // Invalid names are left out, a provider that's gone takes its environments along.
         assert!(
@@ -497,5 +511,44 @@ mod tests {
         let provider = second.providers.iter().find(|p| p.package == "b").unwrap();
         assert_eq!(provider.error.as_deref(), Some("connection refused"));
         assert_eq!(provider.create_url, None);
+    }
+
+    #[test]
+    fn keeps_an_unreachable_clash_losers_environment_unavailable() {
+        let first = merge(
+            &Snapshot::default(),
+            vec![
+                ("a".into(), list("Test", &["dev"])),
+                ("b".into(), list("Test", &["dev"])),
+            ],
+            None,
+        );
+        let second = merge(
+            &first,
+            vec![
+                ("a".into(), list("Test", &["dev"])),
+                ("b".into(), Err("connection refused".into())),
+            ],
+            None,
+        );
+        let loser = second
+            .environments
+            .iter()
+            .find(|view| view.provider == "b")
+            .unwrap();
+        assert_eq!(loser.environment.status, Status::Unavailable);
+        assert_eq!(
+            loser.environment.reason.as_deref(),
+            Some("Test can't be reached: connection refused")
+        );
+        // The clash names the owner by its package: both are called Test.
+        assert!(
+            loser
+                .conflict
+                .as_deref()
+                .unwrap()
+                .starts_with("Test (a) has an environment called dev")
+        );
+        assert_eq!(second.owned("dev").unwrap().provider, "a");
     }
 }

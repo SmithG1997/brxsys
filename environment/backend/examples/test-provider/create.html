@@ -37,7 +37,10 @@
           error.textContent = err.message
         }
       }
-      post({ type: 'brxsys-environment:resize', height: document.body.scrollHeight })
+      // Whenever the form's height changes, e.g. an error wraps on a phone.
+      new ResizeObserver(() =>
+        post({ type: 'brxsys-environment:resize', height: document.body.scrollHeight }),
+      ).observe(document.body)
     </script>
   </body>
 </html>

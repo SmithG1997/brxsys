@@ -18,6 +18,12 @@ function subscribe(onChange: () => void) {
   }
 }
 
+/** What `navigate` gave the current history entry. */
+export function routeState(): Record<string, unknown> | null {
+  const state: unknown = window.history.state
+  return typeof state === 'object' && state !== null ? (state as Record<string, unknown>) : null
+}
+
 function currentRoute() {
   const { pathname, search } = window.location
   return (pathname.startsWith(ROOT) ? `/${pathname.slice(ROOT.length)}` : pathname) + search
@@ -28,8 +34,9 @@ export function useRoute(): string {
   return useSyncExternalStore(subscribe, currentRoute)
 }
 
-export function navigate(route: string) {
+/** Goes to `route`; `state` goes along in the history entry (see `routeState`). */
+export function navigate(route: string, state: Record<string, unknown> | null = null) {
   if (route === currentRoute()) return
-  window.history.pushState(null, '', ROOT + route.replace(/^\//, ''))
+  window.history.pushState(state, '', ROOT + route.replace(/^\//, ''))
   window.dispatchEvent(new Event(NAVIGATE_EVENT))
 }

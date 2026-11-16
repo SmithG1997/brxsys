@@ -1,8 +1,8 @@
-import { EmptyState } from '@brxsys/ui-kit'
+import { Breadcrumbs, EmptyState } from '@brxsys/ui-kit'
 import { MapPinOff } from '@brxsys/ui-kit/icons'
-import { EnvironmentPage } from './EnvironmentPage'
+import { BackToList, EnvironmentPage } from './EnvironmentPage'
 import { EnvironmentsPage } from './EnvironmentsPage'
-import { useRoute } from './router'
+import { navigate, useRoute } from './router'
 
 /**
  * - `/`: the environments, of every provider;
@@ -18,5 +18,16 @@ export default function App() {
     // Keyed, so another environment starts fresh.
     return <EnvironmentPage key={route} name={environment[1]} provider={provider} />
   }
-  return <EmptyState className="not-found" icon={<MapPinOff />} title="Nothing here" />
+  return (
+    <div className="page">
+      <Breadcrumbs items={[{ label: 'Environments', onClick: () => navigate('/') }, { label: 'Not found' }]} />
+      <EmptyState
+        className="not-found"
+        icon={<MapPinOff />}
+        title="Nothing here"
+        description="Environment names are lowercase letters, digits and dashes."
+        action={<BackToList />}
+      />
+    </div>
+  )
 }

@@ -58,9 +58,14 @@ export type Snapshot = {
 
 export const loadSnapshot = () => api<Snapshot>('environments')
 
+/** A provider as people tell it apart: two may have the same name, never the same package. */
+export function providerLabel(name: string, pkg: string) {
+  return name === pkg ? pkg : `${name} (${pkg})`
+}
+
 /** An environment's page: by name, and by provider for one whose name another provider has. */
 export function environmentRoute(environment: Environment) {
-  const name = `/environments/${environment.name}`
+  const name = `/environments/${encodeURIComponent(environment.name)}`
   return environment.conflict ? `${name}?provider=${encodeURIComponent(environment.provider)}` : name
 }
 

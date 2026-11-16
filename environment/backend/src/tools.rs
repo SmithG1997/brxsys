@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     routing::{get, post},
 };
 use brxsys_environment_provider_api::{
@@ -22,7 +22,12 @@ use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{AppState, error::ApiError, registry::EnvironmentView, user::Caller};
+use crate::{
+    AppState,
+    error::ApiError,
+    registry::{EnvironmentView, label},
+    user::Caller,
+};
 
 const DEFAULT_TIMEOUT: u64 = 120;
 const DEFAULT_WAIT: u64 = 60;
@@ -41,11 +46,15 @@ const SHELL_SLACK: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long listing a session's shells may take, per environment.
 const SHELL_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The biggest tool call the core takes: a file of `MAX_FILE_BYTES` as a JSON string, whose escapes
+/// can make it several times longer, and `edit_file` carries two texts (axum's default is 2 MB).
+const MAX_CALL_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route(TOOLS_PATH, get(list))
-        .route(&format!("{TOOLS_PATH}/{{name}}"), post(call))
+    Router::new().route(TOOLS_PATH, get(list)).route(
+        &format!("{TOOLS_PATH}/{{name}}"),
+        post(call).layer(DefaultBodyLimit::max(MAX_CALL_BYTES)),
+    )
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDefinition {
@@ -183,6 +192,10 @@ fn definitions() -> Vec<ToolDefinition> {
 async fn list(_caller: Caller) -> Json<Vec<ToolDefinition>> {
     Json(definitions())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -328,7 +341,13 @@ impl Shells<'_> {
 async fn run(state: &AppState, session: &str, name: &str, value: Value) -> Result<String, String> {
     let shells = Shells { state, session };
     match name {
-        "list" => environment_list(state, session).await,
+        "list" => {
+            // No input is as good as an empty one; unknown fields are refused, as elsewhere.
+            if !value.is_null() {
+                input::<ListInput>(value)?;
+            }
+            environment_list(state, session).await
+        }
         "shell" => {
             let input: ShellInput = input(value)?;
             let timeout = seconds(input.timeout, DEFAULT_TIMEOUT);
@@ -488,12 +507,19 @@ async fn environment_list(state: &AppState, session: &str) -> Result<String, Str
         let env = &view.environment;
         let mut parts = vec![
             env.status.as_str().to_owned(),
-            format!("provider {}", view.provider_name),
+            format!("provider {}", label(&view.provider_name, &view.provider)),
         ];
         parts.extend(env.details.iter().cloned());
         parts.push(readiness(view).into());
         if let Some(reason) = &env.reason {
             parts.push(reason.clone());
+        }
+        if let Some(conflict) = view
+            .conflict
+            .as_ref()
+            .filter(|c| env.reason.as_ref() != Some(*c))
+        {
+            parts.push(conflict.clone());
         }
         if !shells.is_empty() {
             let shells: Vec<_> = shells
@@ -514,7 +540,7 @@ async fn environment_list(state: &AppState, session: &str) -> Result<String, Str
         if let Some(error) = &provider.error {
             lines.push(format!(
                 "[the provider {} can't be reached: {error}]",
-                provider.name
+                label(&provider.name, &provider.package)
             ));
         }
     }

@@ -18,7 +18,11 @@ export type ProviderMessage =
    * sizes to it. */
   | { type: 'brxsys-environment:resize'; height: number }
 
-const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+/** An environment name, as the provider API has it (`valid_name`): anything else, e.g. `../x`, would
+ * make the page's URLs go elsewhere. */
+const NAME = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+
+export const isName = (value: unknown): value is string => typeof value === 'string' && NAME.test(value)
 
 /** The message, if `data` is one of the known ones with what it needs. */
 export function parseMessage(data: unknown): ProviderMessage | null {

@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get},
 };
+use brxsys_environment_provider_api::MAX_FILE_BYTES;
 use brxsys_tool_api::{Content, ToolCall, ToolOutput};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -235,7 +236,7 @@ async fn runs_shells_in_the_providers_environments() {
     assert!(busy.contains("still running"), "{busy}");
     let list = ok(&app, "list", json!({})).await;
     assert!(
-        list.contains("- dev: running, provider Incus, test"),
+        list.contains("- dev: running, provider Incus (environment-incus), test"),
         "{list}"
     );
     assert!(list.contains("commands can run"), "{list}");
@@ -305,6 +306,9 @@ async fn runs_shells_in_the_providers_environments() {
     assert!(bad.contains("a shell's name"), "{bad}");
     let bad = fails(&app, "shell", json!({ "vm": "dev", "command": "ls" })).await;
     assert!(bad.starts_with("invalid input"), "{bad}");
+    let bad = fails(&app, "list", json!({ "vm": "dev" })).await;
+    assert!(bad.starts_with("invalid input"), "{bad}");
+    ok(&app, "list", Value::Null).await;
 
     // A stopped environment can't run commands.
     incus.set_running("dev", false);
@@ -370,6 +374,19 @@ async fn reads_writes_and_edits_files() {
         fails(&app, "read_file", at("nope")).await,
         "\"nope\" isn't an absolute path"
     );
+    // Files up to the limit get through the core and the provider (axum's default is 2 MB).
+    let big = "a".repeat(MAX_FILE_BYTES as usize);
+    let write = json!({ "environment": "dev", "path": "/big", "content": big });
+    assert_eq!(ok(&app, "write_file", write).await, "wrote /big");
+    assert_eq!(
+        incus.file("dev", "/big").unwrap().len(),
+        MAX_FILE_BYTES as usize
+    );
+    let edit = json!({ "environment": "dev", "path": "/big", "old_text": "aaaa", "new_text": "b", "replace_all": true });
+    ok(&app, "edit_file", edit).await;
+    let over = json!({ "environment": "dev", "path": "/big", "content": "a".repeat(MAX_FILE_BYTES as usize + 1) });
+    assert!(fails(&app, "write_file", over).await.contains("more than"));
+
     let over_dir = json!({ "environment": "dev", "path": "/root", "content": "x" });
     let error = fails(&app, "write_file", over_dir).await;
     assert_eq!(error, "couldn't write /root: /root is a directory");
@@ -413,7 +430,7 @@ async fn routes_names_to_their_provider_and_shows_whats_unavailable() {
         clash["conflict"]
             .as_str()
             .unwrap()
-            .contains("A has an environment called shared")
+            .contains("A (a) has an environment called shared")
     );
     assert_eq!(snapshot["providers"][0]["create_url"], "/create");
     let for_user = [("x-brxsys-user", "1"), ("x-brxsys-for-user", "1")];
@@ -452,7 +469,7 @@ async fn routes_names_to_their_provider_and_shows_whats_unavailable() {
     assert_eq!(taken["owner"], "c");
     assert_eq!(
         taken["error"],
-        "gamma is taken: C has an environment with that name"
+        "gamma is taken: C (c) has an environment with that name"
     );
     let invalid = check("Bad").await;
     assert_eq!(invalid["available"], false);
@@ -463,11 +480,11 @@ async fn routes_names_to_their_provider_and_shows_whats_unavailable() {
     registry.refresh().await;
     let list = ok(&app, "list", json!({})).await;
     assert!(
-        list.contains("- gamma: unavailable, provider C, test, 1 files, commands can't run, C can't be reached: c isn't running"),
+        list.contains("- gamma: unavailable, provider C (c), test, 1 files, commands can't run, C can't be reached: c isn't running"),
         "{list}"
     );
     assert!(
-        list.contains("[the provider C can't be reached: c isn't running]"),
+        list.contains("[the provider C (c) can't be reached: c isn't running]"),
         "{list}"
     );
     let run = json!({ "environment": "gamma", "command": "echo hi" });
