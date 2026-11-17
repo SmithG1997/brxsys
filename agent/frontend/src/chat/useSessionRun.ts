@@ -136,6 +136,8 @@ export type RunCallbacks = {
   onUsage?: (session: number, context: ContextSize) => void
   /** A run followed here is over. */
   onEnd?: (session: number) => void
+  /** The session's next queued message started a run, which is followed next. */
+  onNext?: (session: number) => void
 }
 
 /**
@@ -160,6 +162,8 @@ export function useSessionRun(
   const following = useRef(new Map<number, Link>())
   /** When the last run followed here of each session stopped being followed, as `Date.now()`. */
   const ended = useRef(new Map<number, number>())
+  /** Sessions whose next run (a queued message's) is followed once the one followed now ends. */
+  const attachAfter = useRef(new Set<number>())
   /** The page around the hook is gone: streams that break off aren't followed again. */
   const gone = useRef(false)
   useEffect(() => {
@@ -290,7 +294,8 @@ export function useSessionRun(
    * rather than starting one (sending a message), so it may be tried again from the start; `again`
    * when following it here stopped before (e.g. it gave up) while the run went on. */
   const follow = useCallback(
-    async (session: number, start: StartRun, attached = false, again = false) => {
+    // Named, as the end of a run follows the next one with it.
+    async function followRun(session: number, start: StartRun, attached = false, again = false) {
       if (following.current.has(session)) return
       const link: Link = {
         abort: () => {},
@@ -308,6 +313,8 @@ export function useSessionRun(
       let reconnected = again
       /** Events other than `done` heard since the run was last followed again. */
       let heardSince = 0
+      /** The run's end started the session's next queued message. */
+      let next = false
       updateRun(session, () => ({ ...IDLE, running: true }))
 
       /** The run's events, across the streams it's followed with. */
@@ -425,6 +432,8 @@ export function useSessionRun(
             heard.current.onUsage?.(session, { used: event.used, window: event.window })
           } else if (event.type === 'error') {
             updateRun(session, (run) => ({ ...run, error: event.message }))
+          } else if (event.type === 'next') {
+            next = true
           }
         }
       } catch (err) {
@@ -456,9 +465,31 @@ export function useSessionRun(
           newest,
         }))
         heard.current.onEnd?.(session)
+        // Always asked, so a run attached to meanwhile isn't followed after a later one.
+        const attachedMeanwhile = attachAfter.current.delete(session)
+        if ((next || attachedMeanwhile) && !gone.current) {
+          if (next) heard.current.onNext?.(session)
+          // The queued message is stored with its run's start: it shows, and its run is followed.
+          reload(session)
+          void followRun(session, (stream) => api.follow(session, stream), true, true)
+        }
       }
     },
     [append, updateRun, reload],
+  )
+
+  /** Follows the session's run that a queued message started, from where it is, with what it
+   * stored before (the message). One still followed is followed to its end first. */
+  const attach = useCallback(
+    (session: number) => {
+      if (following.current.has(session)) {
+        attachAfter.current.add(session)
+        return
+      }
+      reload(session)
+      void follow(session, (stream) => api.follow(session, stream), true, true)
+    },
+    [follow, reload],
   )
 
   // A session opened while its run goes on (started elsewhere, or before the page was reloaded)
@@ -575,6 +606,7 @@ export function useSessionRun(
     runs,
     outdated,
     follow,
+    attach,
     markLoaded,
   }
 }

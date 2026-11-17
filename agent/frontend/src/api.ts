@@ -181,7 +181,20 @@ export type RunEvent =
    * approval or got one, or ended. A page attaching mid-run gets each one's latest. */
   | ({ type: 'subagent' } & SubagentState)
   | { type: 'error'; message: string }
+  /** The session's next queued message started a run of its own, right before `done`: a page
+   * follows that one next. */
+  | { type: 'next' }
   | { type: 'done' }
+
+/** A message (or a compaction) the user sent while the session's run went on: it waits for the
+ * run to end, and is sent in its turn (see `queue.rs`). */
+export type Queued = {
+  id: number
+  /** A compaction's text is what its summary should focus on, and may be empty. */
+  kind: 'message' | 'compact'
+  text: string
+  created_at: string
+}
 
 /** The agent's own settings, the same for every user. Each limit is a whole number of at least 1. */
 export type Settings = {
@@ -365,6 +378,30 @@ export const api = {
     request<void>(`sessions/${sessionId}/approval`, {
       method: 'POST',
       json: { call, approve, message },
+    }),
+
+  /** The messages the session's queue holds, in the order they're sent. */
+  queue: (sessionId: number) => request<Queued[]>(`sessions/${sessionId}/queue`),
+  /** Queues a message (or a compaction) to send with the model once the run ends; `sent` says
+   * the session had no run, so the queue was sent on at once: the page follows its run. */
+  enqueue: (sessionId: number, kind: Queued['kind'], text: string, model: ModelChoice) =>
+    request<{ item: Queued; sent: boolean }>(`sessions/${sessionId}/queue`, {
+      method: 'POST',
+      json: { kind, text, ...model },
+    }),
+  dequeue: (sessionId: number, item: number) =>
+    request<void>(`sessions/${sessionId}/queue/${item}`, { method: 'DELETE' }),
+  /** Sends a queued message at once, stopping the run that goes on; the page follows its run. */
+  sendQueuedNow: (sessionId: number, item: number) =>
+    request<void>(`sessions/${sessionId}/queue/${item}/send`, { method: 'POST' }),
+
+  /** What the user was writing in the session (or, with null, for a new one), kept for any device. */
+  draft: (sessionId: number | null) =>
+    request<{ text: string }>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`),
+  saveDraft: (sessionId: number | null, text: string) =>
+    request<void>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`, {
+      method: 'PUT',
+      json: { text },
     }),
 
   settings: () => request<Settings>('settings'),

@@ -27,7 +27,7 @@ use crate::{
 
 const MAX_TITLE_LEN: usize = 200;
 const MAX_ID_LEN: usize = 200;
-const MAX_MESSAGE_LEN: usize = 100_000;
+pub const MAX_MESSAGE_LEN: usize = 100_000;
 /// How many messages a page of them has when the call doesn't say, and at most.
 const DEFAULT_PAGE_SIZE: i64 = 50;
 const MAX_PAGE_SIZE: i64 = 500;
@@ -757,17 +757,27 @@ async fn compact(
     Path(id): Path<i64>,
     Json(body): Json<Compact>,
 ) -> Result<Response, ApiError> {
-    let instructions = body
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
+    let events = start_compact(&state, user, id, body.instructions.as_deref(), body.model).await?;
+    Ok(runs::sse(events).into_response())
+}
+
+/// Starts a run that compacts the user's session (see [`compact`]), with the model given (which
+/// the session keeps) and what the summary should focus on. The run's events, as [`compact`]
+/// describes them.
+pub async fn start_compact(
+    state: &AppState,
+    user: User,
+    id: i64,
+    instructions: Option<&str>,
+    model: ModelChoice,
+) -> Result<impl futures_util::Stream<Item = runs::SseItem> + Send + use<>, ApiError> {
+    let instructions = instructions.map(str::trim).filter(|text| !text.is_empty());
     if instructions.is_some_and(|text| text.len() > MAX_MESSAGE_LEN) {
         return Err(ApiError::BadRequest(format!(
             "instructions must be at most {MAX_MESSAGE_LEN} bytes"
         )));
     }
-    let model = validate_model(body.model)?;
+    let model = validate_model(model)?;
     let (Some(provider), Some(model_id)) = (model.provider.clone(), model.model.clone()) else {
         return Err(ApiError::BadRequest("choose a model to compact with".into()));
     };
@@ -815,11 +825,10 @@ async fn compact(
             instructions: instructions.map(str::to_owned),
         },
     };
-    let events = state
+    state
         .runs
         .start(state.run_context(), request, RunEvent::Compacting)
-        .ok_or_else(already_running)?;
-    Ok(runs::sse(events).into_response())
+        .ok_or_else(already_running)
 }
 
 /// The session's run from where it is, for a page opened while it goes on; just `done` when
@@ -881,7 +890,7 @@ async fn approval(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn already_running() -> ApiError {
+pub fn already_running() -> ApiError {
     ApiError::Conflict("a reply is still on the way".into())
 }
 
@@ -966,7 +975,7 @@ async fn fetch<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<Session, ApiE
 }
 
 /// Not found unless the session exists and is the user's.
-async fn ensure_owned<'e>(
+pub async fn ensure_owned<'e>(
     db: impl SqliteExecutor<'e>,
     user: User,
     id: i64,
@@ -983,7 +992,7 @@ async fn ensure_owned<'e>(
 /// A provider and a model come together; an effort only with them. They aren't checked against
 /// what the providers offer now: a provider may be away for a while, and the page falls back to
 /// what's there.
-fn validate_model(choice: ModelChoice) -> Result<ModelChoice, ApiError> {
+pub fn validate_model(choice: ModelChoice) -> Result<ModelChoice, ApiError> {
     let id = |value: &Option<String>| {
         value.as_deref().is_none_or(|id| {
             !id.is_empty() && id.len() <= MAX_ID_LEN && !id.chars().any(char::is_control)

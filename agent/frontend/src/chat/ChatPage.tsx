@@ -10,10 +10,11 @@ import {
   type Folder,
   type ModelChoice,
   type Provider,
+  type Queued,
   type Session,
 } from '../api'
 import { parseCommand } from './commands'
-import { Conversation } from './Conversation'
+import { Conversation, type DraftStore } from './Conversation'
 import { Dropdown } from './Dropdown'
 import { ModelPicker } from './ModelPicker'
 import { APPROVALS_LABELS, rememberChoice, resolveChoice, sessionChoice } from './models'
@@ -42,6 +43,8 @@ export function ChatPage() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selected, setSelected] = useState<number | null>(readSelected)
   const [pending, setPending] = useState<{ session: number | null; text: string } | null>(null)
+  /** What each session's queue holds, as last asked (see `queue.rs`). */
+  const [queues, setQueues] = useState<Record<number, Queued[]>>({})
   const [collapsed, setCollapsed] = useState<Set<number>>(readCollapsed)
   const [deleting, setDeleting] = useState<Session | null>(null)
   /** The providers that can answer, or null while they're asked. Kept when asking again fails. */
@@ -207,6 +210,15 @@ export function ChatPage() {
     )
   }, [])
 
+  const refreshQueue = useCallback(
+    (session: number) =>
+      api.queue(session).then(
+        (items) => setQueues((current) => ({ ...current, [session]: items })),
+        () => {},
+      ),
+    [],
+  )
+
   const refreshSessions = useCallback(() => {
     const asked = Date.now()
     return api.sessions().then(
@@ -278,6 +290,7 @@ export function ChatPage() {
     runs,
     outdated,
     follow,
+    attach,
     markLoaded,
   } = useSessionRun(
     active,
@@ -291,9 +304,73 @@ export function ChatPage() {
         setPending((current) => (current?.session === session ? null : current))
         // Its activity time and running mark changed, and so may its subagents'.
         void refreshSessions()
+        // Its end sent the next queued message on, or left the queue to the user.
+        void refreshQueue(session)
       },
     },
   )
+
+  // The queue of the session shown loads when it's opened, and again with each look at the
+  // sessions, so what another page or device queued (or sent) shows.
+  useEffect(() => {
+    if (active !== null) void refreshQueue(active)
+  }, [active, listedAt, refreshQueue])
+  const queued = active === null ? NO_QUEUE : (queues[active] ?? NO_QUEUE)
+
+  /** What the user writes is kept for the session (or for the next new one), for any device. */
+  const draftStore: DraftStore = {
+    load: () => api.draft(active).then((draft) => draft.text),
+    save: (text) => api.saveDraft(active, text),
+  }
+
+  /** Whether the session shown has a run: what's sent then waits in its queue. */
+  const activeBusy =
+    active !== null && (activeRun ? activeRun.running : (activeSession?.running ?? false))
+
+  /** Queues a message (or a compaction) for when the run ends. */
+  const enqueue = (kind: Queued['kind'], text: string): boolean => {
+    if (!choice || active === null) return false
+    const id = active
+    api.enqueue(id, kind, text, choice).then(({ item, sent }) => {
+      setQueues((current) => ({
+        ...current,
+        [id]: [...(current[id] ?? []).filter((queued) => queued.id !== item.id), item],
+      }))
+      // The run ended before it was queued: the queue went on at once.
+      if (sent) {
+        attach(id)
+        void refreshQueue(id)
+      }
+    }, fail)
+    return true
+  }
+
+  const sendQueuedNow = (item: number) => {
+    if (active === null) return
+    const id = active
+    setQueues((current) => ({ ...current, [id]: (current[id] ?? []).filter((queued) => queued.id !== item) }))
+    api.sendQueuedNow(id, item).then(
+      () => attach(id),
+      (err: unknown) => {
+        fail(err)
+        void refreshQueue(id)
+      },
+    )
+  }
+
+  const removeQueued = (item: number) => {
+    if (active === null) return
+    const id = active
+    setQueues((current) => ({ ...current, [id]: (current[id] ?? []).filter((queued) => queued.id !== item) }))
+    api.dequeue(id, item).then(
+      () => {},
+      (err: unknown) => {
+        // Sent on meanwhile: it's gone either way.
+        if (!(err instanceof ApiError && err.status === 404)) fail(err)
+        void refreshQueue(id)
+      },
+    )
+  }
 
   // The session's model, or what it falls back to among the providers there are now.
   const choice =
@@ -325,7 +402,10 @@ export function ChatPage() {
   /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
   const submit = (text: string): boolean => {
     const parsed = parseCommand(text)
+    // While a call waits for approval, a message answers it rather than waiting its turn.
+    const answering = active !== null && !!runs[active]?.running && !!runs[active]?.approval
     if (!parsed) {
+      if (activeBusy && !answering) return enqueue('message', text)
       void send(text)
       return true
     }
@@ -338,13 +418,11 @@ export function ChatPage() {
   /** Starts compacting the session, with what the summary should focus on. */
   const compact = (instructions: string): boolean => {
     if (!choice) return false
+    // After the reply on the way, in its turn: what there is to compact is known then.
+    if (activeBusy) return enqueue('compact', instructions)
     const said = (messages ?? []).filter((message) => !message.content.some(isCompaction))
     if (active === null || messages === null || said.length === 0 || messages.at(-1)?.content.some(isCompaction)) {
       fail('There’s nothing to compact yet')
-      return false
-    }
-    if (activeRun?.running) {
-      fail('Wait for the reply to finish, or stop it, before compacting')
       return false
     }
     const id = active
@@ -587,6 +665,10 @@ export function ChatPage() {
             current={activeRun?.running ? activeRun.current : null}
             onSend={submit}
             onStop={stop}
+            queued={queued}
+            onSendQueuedNow={sendQueuedNow}
+            onRemoveQueued={removeQueued}
+            draft={draftStore}
             onAnswer={answer}
             reconnecting={!!activeRun?.reconnecting || unreachable}
             context={activeSession?.context ?? null}
@@ -648,6 +730,7 @@ export function ChatPage() {
 }
 
 const NO_SUBAGENTS: SubagentsInfo['live'] = {}
+const NO_QUEUE: Queued[] = []
 
 const APPROVALS = (['normal', 'relaxed'] as const).map((value) => ({
   value,

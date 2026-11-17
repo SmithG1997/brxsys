@@ -2,10 +2,12 @@ mod agents;
 mod automations;
 mod brx;
 mod db;
+mod drafts;
 mod error;
 mod folders;
 mod patch;
 mod providers;
+mod queue;
 mod runs;
 mod sessions;
 mod settings;
@@ -45,6 +47,18 @@ impl AppState {
     }
 }
 
+/// The app around a run, for what it starts when it ends (see `queue.rs`).
+impl From<runs::Context> for AppState {
+    fn from(context: runs::Context) -> Self {
+        Self {
+            db: context.db,
+            providers: context.providers,
+            tools: context.tools,
+            runs: context.runs,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Health {
     status: &'static str,
@@ -63,6 +77,8 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .merge(folders::router())
         .merge(sessions::router())
+        .merge(queue::router())
+        .merge(drafts::router())
         .merge(providers::router())
         .merge(automations::router())
         .merge(settings::router())
