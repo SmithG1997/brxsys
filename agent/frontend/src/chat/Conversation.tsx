@@ -1,5 +1,5 @@
 import { Banner, Button, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
-import { ArrowDown, ChevronRight, SlidersHorizontal, Sparkle, Square } from '@brxsys/ui-kit/icons'
+import { ArrowDown, ChevronRight, Clock, Send, SlidersHorizontal, Sparkle, Square, X } from '@brxsys/ui-kit/icons'
 import {
   useCallback,
   useContext,
@@ -17,6 +17,7 @@ import {
   type ContentBlock,
   type ContextSize,
   type Message,
+  type Queued,
   type ToolResultBlock,
   type ToolUseBlock,
 } from '../api'
@@ -50,7 +51,8 @@ export type ConversationProps = {
   reply: ContentBlock[] | null
   /** Why the last run failed. */
   runError: string | null
-  /** Whether a reply is on the way: sending waits, and the composer offers Stop. */
+  /** Whether a reply is on the way: what's sent waits in the queue, and the composer offers Stop
+   * while it's empty. */
   running: boolean
   /** Whether the run compacts the session rather than answering (or, with `runError`, did). */
   compacting: boolean
@@ -66,6 +68,13 @@ export type ConversationProps = {
   onSend: (text: string) => boolean
   onStop: () => void
   onAnswer: (call: string, approve: boolean) => void
+  /** What the user sent while a run went on, waiting its turn: shown at the end, each of which
+   * can be sent at once (stopping the run) or removed. */
+  queued?: Queued[]
+  onSendQueuedNow?: (item: number) => void
+  onRemoveQueued?: (item: number) => void
+  /** Where what the user writes is kept until it's sent, so it survives closing the page. */
+  draft?: DraftStore
   /** The connection to the backend is down (or the run's stream broke off), and it's being made
    * again: a notice above the composer says so. */
   reconnecting?: boolean
@@ -94,6 +103,17 @@ export type ConversationProps = {
 }
 
 export type Approval = { id: string; reason: string }
+
+/** Loads and saves what the user writes but hasn't sent. */
+export type DraftStore = { load: () => Promise<string>; save: (text: string) => Promise<void> }
+
+/** How long after the user's last keystroke what they write is saved, in ms. */
+const DRAFT_SAVE_MS = 1000
+
+const NO_QUEUE: Queued[] = []
+
+/** How long after sending or removing a queued item the queue's buttons ignore clicks, in ms. */
+const QUEUE_ACTION_GAP_MS = 500
 
 /** How close to the end of the list counts as being at the end, in px: it then follows. */
 const STICK_DISTANCE = 80
@@ -165,6 +185,10 @@ export function Conversation({
   onSend,
   onStop,
   onAnswer,
+  queued = NO_QUEUE,
+  onSendQueuedNow,
+  onRemoveQueued,
+  draft,
   reconnecting = false,
   settings,
   context,
@@ -177,6 +201,16 @@ export function Conversation({
   olderError = null,
   onLoadOlder,
 }: ConversationProps) {
+  // A queued item leaves the list as soon as it's sent or removed, so the next one slides under the
+  // pointer: a double click's second click (or a repeated key) mustn't act on that one too.
+  const lastQueueAction = useRef(0)
+  const queueAction = () => {
+    const now = performance.now()
+    if (now - lastQueueAction.current < QUEUE_ACTION_GAP_MS) return false
+    lastQueueAction.current = now
+    return true
+  }
+
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
@@ -474,7 +508,18 @@ export function Conversation({
   }, [firstId])
 
   // Follow the conversation to its end as it grows: new messages and the reply as it comes.
-  useLayoutEffect(follow, [follow, messages, pending, reply, runError, approval, liveResults, compacting, compactError])
+  useLayoutEffect(follow, [
+    follow,
+    messages,
+    pending,
+    reply,
+    runError,
+    approval,
+    liveResults,
+    compacting,
+    compactError,
+    queued,
+  ])
 
   // ...and whatever grows or shrinks it after rendering: images, fonts, the on-screen keyboard
   // shrinking the list, a resized window.
@@ -555,7 +600,7 @@ export function Conversation({
     return true
   }
 
-  const empty = messages?.length === 0 && pending === null && reply === null
+  const empty = messages?.length === 0 && pending === null && reply === null && queued.length === 0
   const results = useMemo(() => {
     const results = toolResults(messages ?? [])
     for (const [id, result] of Object.entries(liveResults)) results.set(id, result)
@@ -692,6 +737,14 @@ export function Conversation({
             ),
             ...pieces.filter((piece) => piece.reply).map(renderPiece),
           ]}
+          {queued.map((item) => (
+            <QueuedBubble
+              key={`q${item.id}`}
+              item={item}
+              onSendNow={() => queueAction() && onSendQueuedNow?.(item.id)}
+              onRemove={() => queueAction() && onRemoveQueued?.(item.id)}
+            />
+          ))}
           {runError && (
             <Banner
               className="chat-run-error"
@@ -730,11 +783,12 @@ export function Conversation({
           footer
         ) : (
           <Composer
-            busy={pending !== null || (running && !approval)}
+            busy={pending !== null}
             running={running}
             answering={approval !== null}
             onSend={send}
             onStop={onStop}
+            draft={draft}
             settingsOpen={settings ? settingsOpen : undefined}
             onToggleSettings={toggleSettings}
             context={context}
@@ -899,6 +953,26 @@ function Bubble({
   )
 }
 
+/** A message waiting in the session's queue for the run to end. */
+function QueuedBubble({ item, onSendNow, onRemove }: { item: Queued; onSendNow: () => void; onRemove: () => void }) {
+  const text = item.kind === 'compact' ? `/compact${item.text ? ` ${item.text}` : ''}` : item.text
+  return (
+    <div className="chat-queued">
+      <div className="chat-bubble chat-bubble--user chat-bubble--pending chat-bubble--queued">{text}</div>
+      <div className="chat-queued-bar">
+        <span className="chat-queued-label">
+          <Clock aria-hidden />
+          Queued
+        </span>
+        <Button size="sm" variant="ghost" icon={<Send />} onClick={onSendNow}>
+          Send it now
+        </Button>
+        <IconButton size="sm" variant="ghost" label="Remove from the queue" icon={<X />} onClick={onRemove} />
+      </div>
+    </div>
+  )
+}
+
 /** Enter sends, Shift+Enter starts a new line; the box grows with the text. Typing `/` opens the
  * commands that fit: arrows pick one, Tab or Enter fills it in, Enter on a whole name runs it, and
  * Escape closes the menu. On a touch screen without a keyboard, whose on-screen keyboard has no
@@ -910,19 +984,23 @@ function Composer({
   answering,
   onSend,
   onStop,
+  draft,
   settingsOpen,
   onToggleSettings,
   context,
 }: {
   /** Sending waits. */
   busy: boolean
-  /** A reply is on the way: the send button stops it instead. */
+  /** A reply is on the way: what's sent is queued, and with nothing typed the send button stops
+   * it instead. */
   running: boolean
   /** A call waits for approval: what's typed declines it, so the button sends it. */
   answering: boolean
   /** False keeps the text. */
   onSend: (text: string) => boolean
   onStop: () => void
+  /** Where the text is kept until it's sent: loaded when the composer opens, saved as it's typed. */
+  draft?: DraftStore
   /** Whether the settings bar is open; no settings button when undefined. */
   settingsOpen?: boolean
   onToggleSettings: () => void
@@ -940,6 +1018,48 @@ function Composer({
   const commands = answering || dismissed === text ? [] : matchCommands(text)
   const highlighted = commands.length > 0 ? commands[Math.min(picked, commands.length - 1)] : null
 
+  // The draft: loaded once (unless the user started typing meanwhile), and saved a moment after
+  // they stop typing, when they leave the session, or when the page is hidden or goes away (a
+  // phone's app switched away from may never come back). The save outlives the page (see
+  // `api.saveDraft`).
+  const store = useRef(draft)
+  useEffect(() => {
+    store.current = draft
+  })
+  const unsaved = useRef<{ text: string | null; timer?: number }>({ text: null })
+  const saveDraft = useCallback(() => {
+    const waiting = unsaved.current
+    window.clearTimeout(waiting.timer)
+    if (waiting.text === null) return
+    const text = waiting.text
+    waiting.text = null
+    store.current?.save(text).catch(() => {})
+  }, [])
+  const keep = (next: string) => {
+    setText(next)
+    const waiting = unsaved.current
+    waiting.text = next
+    window.clearTimeout(waiting.timer)
+    waiting.timer = window.setTimeout(saveDraft, DRAFT_SAVE_MS)
+  }
+  useEffect(() => {
+    let cancelled = false
+    store.current?.load().then(
+      (saved) => !cancelled && saved && setText((current) => (current === '' ? saved : current)),
+      () => {},
+    )
+    const onHide = () => document.visibilityState === 'hidden' && saveDraft()
+    document.addEventListener('visibilitychange', onHide)
+    // Reloading, closing or leaving the page doesn't always hide it first (or unmount this).
+    window.addEventListener('pagehide', saveDraft)
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', saveDraft)
+      saveDraft()
+    }
+  }, [saveDraft])
+
   useLayoutEffect(() => {
     const element = input.current
     if (!element) return
@@ -950,12 +1070,15 @@ function Composer({
   const send = () => {
     const message = text.trim()
     if (!message || busy) return
-    if (onSend(message)) setText('')
+    if (!onSend(message)) return
+    // Sent: the draft goes at once.
+    keep('')
+    saveDraft()
   }
 
   /** Fills in the command, ready for what it takes. */
   const complete = (name: string) => {
-    setText(`/${name} `)
+    keep(`/${name} `)
     setPicked(0)
     input.current?.focus()
   }
@@ -999,7 +1122,11 @@ function Composer({
         rows={1}
         autoFocus
         placeholder={
-          answering ? 'Or say what to do instead…' : 'Ask the agent to change something, or type / for commands…'
+          answering
+            ? 'Or say what to do instead…'
+            : running
+              ? 'Queue a message for when the reply is done…'
+              : 'Ask the agent to change something, or type / for commands…'
         }
         aria-label="Message"
         enterKeyHint={touch ? 'enter' : 'send'}
@@ -1008,7 +1135,7 @@ function Composer({
         aria-activedescendant={highlighted ? `${menuId}-${highlighted.name}` : undefined}
         value={text}
         onChange={(event) => {
-          setText(event.target.value)
+          keep(event.target.value)
           setPicked(0)
         }}
         onKeyDown={(event) => {
@@ -1056,7 +1183,7 @@ function Composer({
           }}
         />
       )}
-      {running && !(answering && text.trim()) ? (
+      {running && !text.trim() ? (
         <button
           type="button"
           className="chat-send"

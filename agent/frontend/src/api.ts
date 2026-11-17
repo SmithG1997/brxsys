@@ -181,7 +181,20 @@ export type RunEvent =
    * approval or got one, or ended. A page attaching mid-run gets each one's latest. */
   | ({ type: 'subagent' } & SubagentState)
   | { type: 'error'; message: string }
+  /** The session's next queued message started a run of its own, right before `done`: a page
+   * follows that one next. */
+  | { type: 'next' }
   | { type: 'done' }
+
+/** A message (or a compaction) the user sent while the session's run went on: it waits for the
+ * run to end, and is sent in its turn (see `queue.rs`). */
+export type Queued = {
+  id: number
+  /** A compaction's text is what its summary should focus on, and may be empty. */
+  kind: 'message' | 'compact'
+  text: string
+  created_at: string
+}
 
 /** The agent's own settings, the same for every user. Each limit is a whole number of at least 1. */
 export type Settings = {
@@ -215,6 +228,9 @@ export function isTransient(err: unknown): boolean {
 /** How long a run's stream may stay silent before it counts as broken off, in ms: the backend
  * sends a keep-alive every 15 s. */
 const SILENCE_MS = 35_000
+
+/** The largest body sent with `keepalive`, in bytes: under the browser's 64 KiB for all of them. */
+const KEEPALIVE_MAX_BYTES = 60_000
 
 /** How a run's stream is followed: `signal` drops it (not the run), and `onActivity` hears of
  * everything that comes, keep-alives included. */
@@ -366,6 +382,36 @@ export const api = {
       method: 'POST',
       json: { call, approve, message },
     }),
+
+  /** The messages the session's queue holds, in the order they're sent. */
+  queue: (sessionId: number) => request<Queued[]>(`sessions/${sessionId}/queue`),
+  /** Queues a message (or a compaction) to send with the model once the run ends; `sent` says
+   * the session had no run, so the queue was sent on at once: the page follows its run. */
+  enqueue: (sessionId: number, kind: Queued['kind'], text: string, model: ModelChoice) =>
+    request<{ item: Queued; sent: boolean }>(`sessions/${sessionId}/queue`, {
+      method: 'POST',
+      json: { kind, text, ...model },
+    }),
+  dequeue: (sessionId: number, item: number) =>
+    request<void>(`sessions/${sessionId}/queue/${item}`, { method: 'DELETE' }),
+  /** Sends a queued message at once, stopping the run that goes on; the page follows its run. */
+  sendQueuedNow: (sessionId: number, item: number) =>
+    request<void>(`sessions/${sessionId}/queue/${item}/send`, { method: 'POST' }),
+
+  /** What the user was writing in the session (or, with null, for a new one), kept for any device. */
+  draft: (sessionId: number | null) =>
+    request<{ text: string }>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`),
+  /** Saves with `keepalive` when the text is small enough, so it still goes out while the page
+   * unloads (the browser lets such requests carry at most 64 KiB, all of them together). */
+  saveDraft: (sessionId: number | null, text: string) => {
+    const body = JSON.stringify({ text })
+    return request<void>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body,
+      keepalive: new Blob([body]).size <= KEEPALIVE_MAX_BYTES,
+    })
+  },
 
   settings: () => request<Settings>('settings'),
   /** Changes the settings given; the others stay. */

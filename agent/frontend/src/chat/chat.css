@@ -470,6 +470,40 @@ body,
   opacity: 0.7;
 }
 
+/* A message waiting in the queue: on the user's side, dashed, with what can be done with it. */
+.chat-queued {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.chat-bubble--queued {
+  background: transparent;
+  color: var(--bx-text);
+  border: 1px dashed var(--bx-accent);
+}
+
+.chat-queued-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--bx-text-small);
+  color: var(--bx-text-3);
+}
+
+.chat-queued-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+
+.chat-queued-label svg {
+  width: 14px;
+  height: 14px;
+}
+
 .chat-input {
   position: relative;
   flex-shrink: 0;

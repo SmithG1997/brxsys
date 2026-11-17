@@ -50,6 +50,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
+    AppState,
     providers::Providers,
     sessions::{self, ContextChange, ContextSize, Message},
     tools::{self, Tools, Toolset},
@@ -148,6 +149,8 @@ pub struct Runs {
     ended: watch::Sender<u64>,
     /// Held while a subagent is started, so two starts don't both fit in the last free place.
     pub subagent_starts: tokio::sync::Mutex<()>,
+    /// Held while a queued message is sent, so it's sent once, and in its turn (see `queue.rs`).
+    pub queue: tokio::sync::Mutex<()>,
 }
 
 impl Default for Runs {
@@ -156,6 +159,7 @@ impl Default for Runs {
             active: Mutex::default(),
             ended: watch::Sender::new(0),
             subagent_starts: tokio::sync::Mutex::new(()),
+            queue: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -255,6 +259,9 @@ pub enum RunEvent {
     /// approval or got one, or ended.
     Subagent(Subagent),
     Error(String),
+    /// The session's next queued message started a run of its own, which a page follows next.
+    /// Right before `Done`.
+    Next,
     /// The last one.
     Done,
 }
@@ -281,6 +288,7 @@ impl RunEvent {
             Self::Usage(size) => ("usage", json!(size)),
             Self::Subagent(state) => ("subagent", json!(state)),
             Self::Error(message) => ("error", json!({ "message": message })),
+            Self::Next => ("next", json!({})),
             Self::Done => ("done", json!({})),
         };
         SseEvent::default().event(name).data(data.to_string())
@@ -410,6 +418,14 @@ impl Runs {
             runs.stop_subagents(session);
             runs.ended.send_modify(|count| *count += 1);
             run.tell_parent(Some(&end));
+            // A finished turn sends on what the user queued meanwhile. One that was stopped or
+            // failed leaves it to them. Started before `Done`, so a page that follows the run on
+            // finds the next one.
+            if end == Outcome::EndTurn
+                && crate::queue::drain(&AppState::from(context), session).await.is_some()
+            {
+                let _ = run.events.send(RunEvent::Next);
+            }
             let _ = run.events.send(RunEvent::Done);
         });
         Some(follow(vec![first], receiver))
@@ -611,7 +627,7 @@ impl Run {
             RunEvent::Subagent(state) => {
                 progress.subagents.insert(state.id, state.clone());
             }
-            RunEvent::Error(_) | RunEvent::Done => {}
+            RunEvent::Error(_) | RunEvent::Next | RunEvent::Done => {}
         }
         // Nobody watching is fine.
         let _ = self.events.send(event);
