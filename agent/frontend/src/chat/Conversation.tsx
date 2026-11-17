@@ -112,6 +112,9 @@ const DRAFT_SAVE_MS = 1000
 
 const NO_QUEUE: Queued[] = []
 
+/** How long after sending or removing a queued item the queue's buttons ignore clicks, in ms. */
+const QUEUE_ACTION_GAP_MS = 500
+
 /** How close to the end of the list counts as being at the end, in px: it then follows. */
 const STICK_DISTANCE = 80
 
@@ -198,6 +201,16 @@ export function Conversation({
   olderError = null,
   onLoadOlder,
 }: ConversationProps) {
+  // A queued item leaves the list as soon as it's sent or removed, so the next one slides under the
+  // pointer: a double click's second click (or a repeated key) mustn't act on that one too.
+  const lastQueueAction = useRef(0)
+  const queueAction = () => {
+    const now = performance.now()
+    if (now - lastQueueAction.current < QUEUE_ACTION_GAP_MS) return false
+    lastQueueAction.current = now
+    return true
+  }
+
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const [settingsOpen, setSettingsOpen] = useState(readSettingsOpen)
@@ -728,8 +741,8 @@ export function Conversation({
             <QueuedBubble
               key={`q${item.id}`}
               item={item}
-              onSendNow={() => onSendQueuedNow?.(item.id)}
-              onRemove={() => onRemoveQueued?.(item.id)}
+              onSendNow={() => queueAction() && onSendQueuedNow?.(item.id)}
+              onRemove={() => queueAction() && onRemoveQueued?.(item.id)}
             />
           ))}
           {runError && (
@@ -1006,8 +1019,9 @@ function Composer({
   const highlighted = commands.length > 0 ? commands[Math.min(picked, commands.length - 1)] : null
 
   // The draft: loaded once (unless the user started typing meanwhile), and saved a moment after
-  // they stop typing, when they leave the session, or when the page is hidden (a phone's app
-  // switched away from may never come back).
+  // they stop typing, when they leave the session, or when the page is hidden or goes away (a
+  // phone's app switched away from may never come back). The save outlives the page (see
+  // `api.saveDraft`).
   const store = useRef(draft)
   useEffect(() => {
     store.current = draft
@@ -1036,9 +1050,12 @@ function Composer({
     )
     const onHide = () => document.visibilityState === 'hidden' && saveDraft()
     document.addEventListener('visibilitychange', onHide)
+    // Reloading, closing or leaving the page doesn't always hide it first (or unmount this).
+    window.addEventListener('pagehide', saveDraft)
     return () => {
       cancelled = true
       document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', saveDraft)
       saveDraft()
     }
   }, [saveDraft])

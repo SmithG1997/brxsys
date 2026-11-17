@@ -229,6 +229,9 @@ export function isTransient(err: unknown): boolean {
  * sends a keep-alive every 15 s. */
 const SILENCE_MS = 35_000
 
+/** The largest body sent with `keepalive`, in bytes: under the browser's 64 KiB for all of them. */
+const KEEPALIVE_MAX_BYTES = 60_000
+
 /** How a run's stream is followed: `signal` drops it (not the run), and `onActivity` hears of
  * everything that comes, keep-alives included. */
 export type StreamOptions = { signal?: AbortSignal; onActivity?: () => void }
@@ -398,11 +401,17 @@ export const api = {
   /** What the user was writing in the session (or, with null, for a new one), kept for any device. */
   draft: (sessionId: number | null) =>
     request<{ text: string }>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`),
-  saveDraft: (sessionId: number | null, text: string) =>
-    request<void>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`, {
+  /** Saves with `keepalive` when the text is small enough, so it still goes out while the page
+   * unloads (the browser lets such requests carry at most 64 KiB, all of them together). */
+  saveDraft: (sessionId: number | null, text: string) => {
+    const body = JSON.stringify({ text })
+    return request<void>(sessionId === null ? 'draft' : `sessions/${sessionId}/draft`, {
       method: 'PUT',
-      json: { text },
-    }),
+      headers: { 'content-type': 'application/json' },
+      body,
+      keepalive: new Blob([body]).size <= KEEPALIVE_MAX_BYTES,
+    })
+  },
 
   settings: () => request<Settings>('settings'),
   /** Changes the settings given; the others stay. */
