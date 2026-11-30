@@ -1,5 +1,5 @@
-//! A run's tools: the agent's own (see `shared.rs`, `skills.rs`, `transcripts.rs`, `brx.rs` and
-//! `agents.rs`), and those from packages (or dev tunnels) with the `brxsys.ai-tools` label, called
+//! A run's tools: the agent's own (see `shared.rs`, `skills.rs`, `transcripts.rs`, `brx.rs`,
+//! `files.rs` and `agents.rs`), and those from packages (or dev tunnels) with the `brxsys.ai-tools` label, called
 //! through the system's proxy (see `brxsys-tool-api`). Skills from packages with the
 //! `brxsys.ai-skills` label come with them. They're looked up at the start of each run, so a run
 //! has the same tools and skills throughout, and a package that doesn't answer is left out of it.
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
-    agents, brx,
+    agents, brx, files,
     images::{self, Block},
     providers::Providers,
     runs,
@@ -100,6 +100,7 @@ enum Own {
     Skills,
     Sessions,
     Brx,
+    Files,
     Agents,
 }
 
@@ -110,6 +111,7 @@ impl Own {
             Self::Skills => skills::NAME,
             Self::Sessions => transcripts::NAME,
             Self::Brx => brx::NAME,
+            Self::Files => files::NAME,
             Self::Agents => agents::NAME,
         }
     }
@@ -152,6 +154,7 @@ impl Tools {
             (Own::Skills, skills::definitions()),
             (Own::Sessions, transcripts::definitions()),
             (Own::Brx, brx::definitions()),
+            (Own::Files, files::definitions()),
         ];
         let providers = async {
             match agents {
@@ -308,6 +311,9 @@ impl Tools {
                     input,
                 )
                 .await;
+            }
+            Source::Own(Own::Files) => {
+                return files::call(&self.api, &entry.definition.name, input).await;
             }
             Source::Own(Own::Agents) => {
                 return agents::call(caller, &entry.definition.name, input).await;

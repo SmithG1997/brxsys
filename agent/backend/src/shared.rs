@@ -17,7 +17,10 @@ use reqwest::{Url, header::CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::system_api::SystemApi;
+use crate::{
+    images::{self, size},
+    system_api::SystemApi,
+};
 
 /// What the tools' names start with, as a package's name would.
 pub const NAME: &str = "shared";
@@ -96,7 +99,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool(
             "read_file",
             "Read a text file in the shared folder. Returns its lines numbered, like `cat -n`; a \
-             long file is read in parts with offset and limit.",
+             long file is read in parts with offset and limit. A PNG, JPEG, GIF or WebP image \
+             comes back as an image you can see (e.g. a screenshot, to check how a page looks), \
+             with its size.",
             json!({
                 "path": path,
                 "offset": { "type": "integer", "minimum": 1, "description": "The first line to read (1 is the first)." },
@@ -160,7 +165,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "Share a file in the shared folder with the user: uploads it to the system's file \
                  store and returns its id and the Markdown to put in your reply, which shows an \
                  image in the chat (other files as a link). For showing the user a screenshot, a \
-                 design export or a chart; you can't see the image yourself. At most {} MB.",
+                 design export or a chart; to look at an image yourself, read it with \
+                 shared_read_file. At most {} MB.",
                 MAX_SHARE_BYTES / 1024 / 1024
             ),
             json!({
@@ -266,8 +272,13 @@ impl Shared {
     pub async fn call(&self, name: &str, input: Value) -> ToolOutput {
         let shared = self.clone();
         let name = name.to_owned();
-        match tokio::task::spawn_blocking(move || shared.run(&name, input)).await {
-            Ok(Ok(text)) => ToolOutput::text(text),
+        let run = move || match name.as_str() {
+            // It may answer with an image.
+            "read_file" => shared.read_file(self::input(input)?),
+            _ => shared.run(&name, input).map(ToolOutput::text),
+        };
+        match tokio::task::spawn_blocking(run).await {
+            Ok(Ok(output)) => output,
             Ok(Err(error)) => ToolOutput::error(error),
             Err(err) => ToolOutput::error(format!("the tool failed: {err}")),
         }
@@ -350,7 +361,6 @@ impl Shared {
     fn run(&self, name: &str, value: Value) -> Result<String, String> {
         match name {
             "list" => self.list(input(value)?),
-            "read_file" => self.read_file(input(value)?),
             "write_file" => self.write_file(input(value)?),
             "edit_file" => self.edit_file(input(value)?, |_| Ok(())),
             "search" => self.search(input(value)?),
@@ -486,13 +496,18 @@ impl Shared {
         Ok(lines.join("\n"))
     }
 
-    fn read_file(&self, input: ReadInput) -> Result<String, String> {
-        let text = text_file(&self.resolve(&input.path, true)?, &input.path)?;
-        Ok(numbered(
+    /// A text file's lines, or an image file as an image.
+    fn read_file(&self, input: ReadInput) -> Result<ToolOutput, String> {
+        let contents = file_bytes(&self.resolve(&input.path, true)?, &input.path)?;
+        if let Some(image) = images::file_output(&input.path, &contents) {
+            return Ok(image);
+        }
+        let text = text_of(contents, &input.path)?;
+        Ok(ToolOutput::text(numbered(
             &text,
             input.offset.unwrap_or(1),
             input.limit.unwrap_or(DEFAULT_LINES),
-        ))
+        )))
     }
 
     pub fn write_file(&self, input: WriteInput) -> Result<String, String> {
@@ -758,6 +773,11 @@ fn walk(
 
 /// A file's text, for the file tools.
 fn text_file(file: &Path, path: &str) -> Result<String, String> {
+    text_of(file_bytes(file, path)?, path)
+}
+
+/// A file's bytes, for the file tools: not a directory's, nor over [`MAX_FILE_BYTES`].
+fn file_bytes(file: &Path, path: &str) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(file).map_err(|err| failed(path, err))?;
     if meta.is_dir() {
         return Err(format!("{path} is a directory: use {NAME}_list"));
@@ -765,7 +785,11 @@ fn text_file(file: &Path, path: &str) -> Result<String, String> {
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("{path} is too big ({} bytes)", meta.len()));
     }
-    let contents = fs::read(file).map_err(|err| failed(path, err))?;
+    fs::read(file).map_err(|err| failed(path, err))
+}
+
+/// The text of a file's bytes, unless it's a binary file or not UTF-8.
+fn text_of(contents: Vec<u8>, path: &str) -> Result<String, String> {
     if is_binary(&contents) {
         return Err(format!("{path} is a binary file ({} bytes)", contents.len()));
     }
@@ -809,14 +833,6 @@ fn glob(pattern: &str) -> Result<Regex, String> {
     Regex::new(&expression).map_err(|err| format!("invalid files pattern: {err}"))
 }
 
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
-    }
-}
-
 /// Lines from `offset` (1-based), numbered, as many as fit.
 fn numbered(text: &str, offset: usize, limit: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
@@ -855,6 +871,10 @@ fn numbered(text: &str, offset: usize, limit: usize) -> String {
 mod tests {
     use std::os::unix::fs::symlink;
 
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use brxsys_provider_api::ContentBlock;
+    use brxsys_tool_api::Content;
+
     use super::*;
 
     fn shared() -> (tempfile::TempDir, Shared) {
@@ -887,8 +907,8 @@ mod tests {
         assert!(shared.run("delete", json!({"path": "/shared"})).is_err());
     }
 
-    #[test]
-    fn writes_edits_and_reads_files() {
+    #[tokio::test]
+    async fn writes_edits_and_reads_files() {
         let (_dir, shared) = shared();
         let write = json!({"path": "/shared/a/b/notes.md", "content": "one\ntwo\none\n"});
         assert_eq!(shared.run("write_file", write), Ok("wrote /shared/a/b/notes.md".into()));
@@ -903,10 +923,50 @@ mod tests {
         assert!(edit("three", false).unwrap_err().contains("isn't in"));
         assert_eq!(edit("one", true), Ok("edited /shared/a/b/notes.md: 2 replacements".into()));
 
-        let read = shared.run("read_file", json!({"path": "/shared/a/b/notes.md", "offset": 2}));
-        assert_eq!(read, Ok("     2\ttwo\n     3\t1\n".into()));
-        let dir = shared.run("read_file", json!({"path": "/shared/a"}));
-        assert!(dir.unwrap_err().contains("is a directory"));
+        let read = shared.call("read_file", json!({"path": "/shared/a/b/notes.md", "offset": 2}));
+        assert_eq!(read.await, ToolOutput::text("     2\ttwo\n     3\t1\n"));
+        let dir = shared.call("read_file", json!({"path": "/shared/a"})).await;
+        assert!(dir.is_error && text(&dir).contains("is a directory"));
+    }
+
+    #[tokio::test]
+    async fn reads_images_as_images() {
+        let (_dir, shared) = shared();
+        let png = STANDARD.decode(images::tests::png_data(40, 30, false)).unwrap();
+        // By its content, whatever its name says.
+        fs::write(shared.root.join("shot.txt"), &png).unwrap();
+        let output = shared.call("read_file", json!({"path": "/shared/shot.txt"})).await;
+        assert!(!output.is_error);
+        let line = format!("/shared/shot.txt: PNG image, 40x30 pixels, {}", size(png.len() as u64));
+        assert_eq!(
+            output.content,
+            [Content::Text { text: line }, Content::image("image/png", STANDARD.encode(&png))]
+        );
+
+        // A big screenshot gets to the model scaled down, as any tool's image.
+        let big = STANDARD.decode(images::tests::png_data(4000, 1000, false)).unwrap();
+        fs::write(shared.root.join("big.png"), &big).unwrap();
+        let output = shared.call("read_file", json!({"path": "/shared/big.png"})).await;
+        let (api, _) = images::tests::fake_system().await;
+        match &crate::tools::result_content(&api, &output).await[..] {
+            [images::Block::Content(ContentBlock::Text { text }), images::Block::Image(image)] => {
+                assert!(text.starts_with("/shared/big.png: PNG image, 4000x1000 pixels, "));
+                assert_eq!((image.width, image.height), (images::MAX_EDGE, images::MAX_EDGE / 4));
+            }
+            content => panic!("{content:?}"),
+        }
+
+        // Other binary files, and broken images, read as before.
+        fs::write(shared.root.join("a.png"), b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        fs::write(shared.root.join("b.bin"), b"\0\x01").unwrap();
+        for (path, error) in [
+            ("/shared/a.png", "/shared/a.png is a binary file (10 bytes)"),
+            ("/shared/b.bin", "/shared/b.bin is a binary file (2 bytes)"),
+        ] {
+            let output = shared.call("read_file", json!({"path": path})).await;
+            assert!(output.is_error);
+            assert_eq!(text(&output), error);
+        }
     }
 
     #[test]

@@ -65,8 +65,10 @@ Your own tools work on files in the shared folder, /shared: every package on the
 it, and its files outlive them. The VMs don't see it. Packages on the system give you more tools.
 
 To show the user an image (a screenshot, a design export, a chart), upload it to the system's file \
-store and put `![description](/api/files/<id>)` in your reply: the chat shows it there. This is \
-for showing images to the user; you can't see them yourself. Upload a file in /shared with \
+store and put `![description](/api/files/<id>)` in your reply: the chat shows it there. That's \
+for showing images to the user. To look at an image yourself (e.g. a screenshot, to check how a \
+page looks), read it: shared_read_file for a file in /shared, files_view for one in the file \
+store, and the sandbox's read_file for one in a VM. Upload a file in /shared with \
 shared_share_file, which answers with the id and the Markdown. Upload a file in a VM with `curl \
 --data-binary @shot.png -H 'Content-Type: image/png' -H \"Authorization: Bearer $BRX_API_KEY\" \
 \"$BRX_URL/api/files?filename=shot.png\"`, which answers with its id, as with the other brx APIs \

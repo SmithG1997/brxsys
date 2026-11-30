@@ -4,6 +4,7 @@ mod brx;
 mod db;
 mod drafts;
 mod error;
+mod files;
 mod folders;
 mod images;
 mod patch;
