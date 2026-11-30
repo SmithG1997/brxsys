@@ -176,7 +176,7 @@ pub async fn answer(
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let input = not_a_command(match resume {
-                Some(_) => last.text(),
+                Some(_) => prompt(last),
                 None => render(earlier, last),
             });
             tracing::debug!(
@@ -635,7 +635,7 @@ fn not_a_command(prompt: String) -> String {
 
 fn render(earlier: &[Message], last: &Message) -> String {
     if earlier.is_empty() && last.tool_results().next().is_none() {
-        return last.text();
+        return prompt(last);
     }
     let mut text = String::from(
         "This conversation started elsewhere. Here it is so far, with earlier tool calls and their \
@@ -654,12 +654,36 @@ fn render(earlier: &[Message], last: &Message) -> String {
     text
 }
 
+/// A user message without tool results as `claude`'s prompt: its text, with a note for each image.
+/// The prompt is text, so images reach Claude only in the results of the tools it calls (through
+/// the MCP bridge); elsewhere it learns there was one.
+fn prompt(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
+            ContentBlock::Image { media_type, .. } => Some(image_note(media_type)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn image_note(media_type: &str) -> String {
+    format!("[image ({media_type}): it can't be shown here]")
+}
+
 fn blocks_as_text(message: &Message) -> String {
     let mut text = String::new();
     for block in &message.content {
         match block {
             ContentBlock::Text { text: part } => {
                 text.push_str(part);
+                text.push('\n');
+            }
+            ContentBlock::Image { media_type, .. } => {
+                text.push_str(&image_note(media_type));
                 text.push('\n');
             }
             ContentBlock::ToolUse { id, name, input } => {
@@ -676,7 +700,8 @@ fn blocks_as_text(message: &Message) -> String {
                 let output: Vec<_> = content
                     .iter()
                     .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        ContentBlock::Image { media_type, .. } => Some(image_note(media_type)),
                         _ => None,
                     })
                     .collect();
@@ -685,8 +710,7 @@ fn blocks_as_text(message: &Message) -> String {
                     output.join("\n")
                 ));
             }
-            // Not passed on yet: the models say they have no vision, so the agent sends text.
-            ContentBlock::Image { .. } | ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
+            ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
         }
     }
     text
@@ -858,6 +882,39 @@ mod tests {
         ));
         assert!(text.ends_with(
             "</conversation>\n\n<tool_result id=\"t1\" error=\"true\">\nx\n</tool_result>\n"
+        ));
+    }
+
+    #[test]
+    fn notes_images_it_cant_pass_on() {
+        let image = json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="});
+        let only_image = message(Role::User, json!([image]));
+        assert_eq!(
+            render(&[], &only_image),
+            "[image (image/png): it can't be shown here]"
+        );
+        let with_text = message(
+            Role::User,
+            json!([{"type": "text", "text": "what's this?"}, image]),
+        );
+        assert_eq!(
+            prompt(&with_text),
+            "what's this?\n\n[image (image/png): it can't be shown here]"
+        );
+        let call = message(
+            Role::Assistant,
+            json!([{"type": "tool_use", "id": "t1", "name": "screenshot", "input": {}}]),
+        );
+        let result = message(
+            Role::User,
+            json!([{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "a shot"}, image]}]),
+        );
+        let text = render(&[with_text, call], &result);
+        assert!(text.contains(
+            "<user>\nwhat's this?\n[image (image/png): it can't be shown here]\n</user>"
+        ));
+        assert!(text.ends_with(
+            "<tool_result id=\"t1\">\na shot\n[image (image/png): it can't be shown here]\n</tool_result>\n"
         ));
     }
 

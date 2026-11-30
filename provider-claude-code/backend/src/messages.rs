@@ -13,7 +13,7 @@ use axum::{
     },
     routing::post,
 };
-use brxsys_provider_api::{MESSAGES_PATH, MessagesRequest, Role};
+use brxsys_provider_api::{ContentBlock, MESSAGES_PATH, Message, MessagesRequest, Role};
 use futures_util::stream;
 use tokio::sync::mpsc;
 
@@ -63,12 +63,24 @@ fn check(request: &MessagesRequest) -> Result<(), String> {
     match request.messages.last() {
         Some(last)
             if last.role == Role::User
-                && (!last.text().trim().is_empty() || last.tool_results().next().is_some()) =>
+                && (!last.text().trim().is_empty()
+                    || last.tool_results().next().is_some()
+                    || has_image(last)) =>
         {
             Ok(())
         }
-        _ => Err("the conversation must end with a user message with text or tool results".into()),
+        _ => Err(
+            "the conversation must end with a user message with text, images or tool results"
+                .into(),
+        ),
     }
+}
+
+fn has_image(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }))
 }
 
 /// What Claude takes, with room for the MCP server's prefix.
@@ -78,4 +90,29 @@ fn valid_tool_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn request(content: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(json!({
+            "model": "claude-haiku-5-5",
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn takes_a_last_message_with_text_images_or_tool_results() {
+        let image = json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="});
+        assert!(check(&request(json!([{"type": "text", "text": "hi"}]))).is_ok());
+        assert!(check(&request(json!([image]))).is_ok());
+        let result = json!({"type": "tool_result", "tool_use_id": "t1", "content": [image]});
+        assert!(check(&request(json!([result]))).is_ok());
+        assert!(check(&request(json!([{"type": "text", "text": " "}]))).is_err());
+    }
 }
