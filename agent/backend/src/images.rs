@@ -8,7 +8,7 @@ use std::{collections::HashMap, io::Cursor, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use brxsys_provider_api::ContentBlock;
-use brxsys_tool_api::IMAGE_TYPES;
+use brxsys_tool_api::{Content, IMAGE_TYPES, ToolOutput, image_info};
 use image::{
     DynamicImage, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
@@ -280,9 +280,39 @@ impl<'a> Loader<'a> {
     }
 }
 
+/// What an agent's tool answers for a file that's a PNG, JPEG, GIF or WebP image (by its content):
+/// a line on what it is (`<what>: PNG image, 800x600 pixels, 12.3 KB`), then the image, which
+/// [`store`] scales down like any tool's. `None` for other files.
+pub fn file_output(what: &str, bytes: &[u8]) -> Option<ToolOutput> {
+    let info = image_info(bytes)?;
+    let kind = info.mime_type.trim_start_matches("image/").to_ascii_uppercase();
+    let text = format!(
+        "{what}: {kind} image, {}x{} pixels, {}",
+        info.width,
+        info.height,
+        size(bytes.len() as u64)
+    );
+    Some(ToolOutput {
+        content: vec![
+            Content::Text { text },
+            Content::image(info.mime_type, STANDARD.encode(bytes)),
+        ],
+        is_error: false,
+    })
+}
+
+/// A size in bytes, for people.
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
 /// A file's bytes from the system's `GET /api/files/<id>`, as this package; `None` when it isn't
 /// there.
-async fn download(api: &SystemApi, id: &str) -> Result<Option<Vec<u8>>, String> {
+pub async fn download(api: &SystemApi, id: &str) -> Result<Option<Vec<u8>>, String> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Ok(None);
     }

@@ -8,7 +8,8 @@ use axum::{
     extract::{Path, State},
     routing::{get, post},
 };
-use brxsys_tool_api::{TOOLS_PATH, ToolCall, ToolDefinition, ToolOutput};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use brxsys_tool_api::{Content, TOOLS_PATH, ToolCall, ToolDefinition, ToolOutput, image_info};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     AppState,
     error::ApiError,
-    incus::{Entry, Owner},
+    incus::{self, Entry, Owner},
     shells::{Key, Report},
     user::Caller,
     vms::{self, VmView},
@@ -131,7 +132,9 @@ fn definitions() -> Vec<ToolDefinition> {
         tool(
             "read_file",
             "Read a text file in a VM. Returns its lines numbered, like `cat -n`; a long file is \
-             read in parts with offset and limit. For a directory, returns its entries.",
+             read in parts with offset and limit. For a directory, returns its entries. A PNG, \
+             JPEG, GIF or WebP image comes back as an image you can see (e.g. a screenshot, to \
+             check how a page looks), with its size.",
             json!({
                 "vm": vm,
                 "path": path,
@@ -248,11 +251,20 @@ async fn call(
     }
     let session = format!("{caller}/{}", call.session);
     state.shells.touch(&session);
-    let output = run(&state, &session, &name, call.input).await;
-    Ok(Json(match output {
-        Ok(text) => ToolOutput::text(text),
-        Err(error) => ToolOutput::error(error),
-    }))
+    let output = match name.as_str() {
+        "read_file" => read(&state, call.input).await,
+        _ => run(&state, &session, &name, call.input)
+            .await
+            .map(ToolOutput::text),
+    };
+    Ok(Json(output.unwrap_or_else(ToolOutput::error)))
+}
+
+/// `read_file`, which may answer with an image.
+async fn read(state: &AppState, value: Value) -> Result<ToolOutput, String> {
+    let input: ReadInput = input(value)?;
+    usable(state, &input.vm).await?;
+    read_file(state, &input).await
 }
 
 fn input<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, String> {
@@ -310,11 +322,6 @@ async fn run(state: &AppState, session: &str, name: &str, value: Value) -> Resul
             let name = input.shell.clone();
             state.shells.close(&key(input.vm, input.shell)).await?;
             Ok(format!("closed the shell {name:?}"))
-        }
-        "read_file" => {
-            let input: ReadInput = input(value)?;
-            usable(state, &input.vm).await?;
-            read_file(state, &input).await
         }
         "write_file" => {
             let input: WriteInput = input(value)?;
@@ -431,7 +438,12 @@ fn absolute(path: &str) -> Result<&str, String> {
 
 /// A file's text, for the file tools.
 async fn text_file(state: &AppState, vm: &str, path: &str) -> Result<(String, Owner), String> {
-    match state.incus.read_file(vm, absolute(path)?).await {
+    text_of(state.incus.read_file(vm, absolute(path)?).await, path)
+}
+
+/// The text of what was read at a path, if it's a text file.
+fn text_of(read: Result<Entry, incus::Error>, path: &str) -> Result<(String, Owner), String> {
+    match read {
         Ok(Entry::File { contents, owner }) => {
             if contents.len() > MAX_FILE_BYTES {
                 return Err(format!(
@@ -454,28 +466,63 @@ async fn text_file(state: &AppState, vm: &str, path: &str) -> Result<(String, Ow
     }
 }
 
-async fn read_file(state: &AppState, input: &ReadInput) -> Result<String, String> {
-    if let Ok(Entry::Directory(entries)) =
-        state.incus.read_file(&input.vm, absolute(&input.path)?).await
-    {
-        let mut entries = entries;
-        entries.sort();
-        return Ok(format!(
-            "{} is a directory: {}",
-            input.path,
-            if entries.is_empty() {
-                "empty".into()
-            } else {
-                entries.join(", ")
+async fn read_file(state: &AppState, input: &ReadInput) -> Result<ToolOutput, String> {
+    let read = state.incus.read_file(&input.vm, absolute(&input.path)?).await;
+    match &read {
+        Ok(Entry::Directory(entries)) => {
+            let mut entries = entries.clone();
+            entries.sort();
+            return Ok(ToolOutput::text(format!(
+                "{} is a directory: {}",
+                input.path,
+                if entries.is_empty() {
+                    "empty".into()
+                } else {
+                    entries.join(", ")
+                }
+            )));
+        }
+        Ok(Entry::File { contents, .. }) if contents.len() <= MAX_FILE_BYTES => {
+            if let Some(image) = image(&input.path, contents) {
+                return Ok(image);
             }
-        ));
+        }
+        _ => {}
     }
-    let (text, _) = text_file(state, &input.vm, &input.path).await?;
-    Ok(numbered(
+    let (text, _) = text_of(read, &input.path)?;
+    Ok(ToolOutput::text(numbered(
         &text,
         input.offset.unwrap_or(1),
         input.limit.unwrap_or(DEFAULT_LINES),
-    ))
+    )))
+}
+
+/// A PNG, JPEG, GIF or WebP file (by its content) as an image for the model, after a line on
+/// what it is; `None` for other files.
+fn image(path: &str, contents: &[u8]) -> Option<ToolOutput> {
+    let info = image_info(contents)?;
+    let kind = info.mime_type.trim_start_matches("image/").to_ascii_uppercase();
+    let text = format!(
+        "{path}: {kind} image, {}x{} pixels, {}",
+        info.width,
+        info.height,
+        file_size(contents.len())
+    );
+    Some(ToolOutput {
+        content: vec![
+            Content::Text { text },
+            Content::image(info.mime_type, STANDARD.encode(contents)),
+        ],
+        is_error: false,
+    })
+}
+
+fn file_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
 }
 
 /// Lines from `offset` (1-based), numbered, as many as fit.
@@ -605,6 +652,38 @@ mod tests {
         assert_eq!(numbered("a\nb", 1, 10), "     1\ta\n     2\tb\n");
         assert_eq!(numbered("a", 5, 10), "[the file has 1 lines]");
         assert_eq!(numbered("", 1, 10), "[the file is empty]");
+    }
+
+    #[test]
+    fn reads_images_as_images() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x03\x20\0\0\x02\x58\x08\x06\0\0\0";
+        let output = image("/root/shot.png", png).unwrap();
+        assert!(!output.is_error);
+        assert_eq!(
+            output.content,
+            [
+                Content::Text {
+                    text: "/root/shot.png: PNG image, 800x600 pixels, 29 B".into()
+                },
+                Content::image("image/png", STANDARD.encode(png)),
+            ]
+        );
+        // By its content, not its name.
+        let gif = image("/root/a.txt", b"GIF89a\x10\0\x20\0\xf7\0\0").unwrap();
+        assert!(matches!(&gif.content[1], Content::Image { mime_type, .. } if mime_type == "image/gif"));
+        assert_eq!(image("/root/shot.png", b"not a png"), None);
+        assert_eq!(image("/root/a.bin", b"\0\x01\x02"), None);
+
+        // Text and other binary files read as before.
+        let file = |contents: &[u8]| {
+            Ok(Entry::File {
+                contents: Bytes::copy_from_slice(contents),
+                owner: Owner::ROOT,
+            })
+        };
+        assert_eq!(text_of(file(b"a\nb"), "/a").unwrap().0, "a\nb");
+        let binary = text_of(file(b"\0\x01\x02"), "/a.bin").unwrap_err();
+        assert_eq!(binary, "/a.bin is a binary file (3 bytes)");
     }
 
     #[test]

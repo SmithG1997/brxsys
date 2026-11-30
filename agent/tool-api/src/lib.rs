@@ -15,7 +15,8 @@
 //! A tool's output is text, and images ([`Content::Image`], shaped like MCP's `ImageContent`): PNG,
 //! JPEG, GIF or WebP ([`IMAGE_TYPES`]). The agent scales big images down, takes a few per call
 //! and turns them into text for models that can't see images. An agent that doesn't know images
-//! reads them as [`Content::Unknown`] and skips them.
+//! reads them as [`Content::Unknown`] and skips them. A tool that reads files tells an image by
+//! its content with [`image_info`].
 //!
 //! **Skills, version 1.** A package with the label [`SKILLS_LABEL`] set to [`VERSION`] gives the
 //! agent skills: written-down ways of doing kinds of tasks, in the Agent Skills format (a
@@ -133,11 +134,146 @@ impl Content {
     }
 }
 
+/// What an image file is, from its first bytes: see [`image_info`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// One of [`IMAGE_TYPES`].
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Whether a file's bytes are a PNG, JPEG, GIF or WebP image, by its content (not its name), and
+/// its type and size in pixels from its header. `None` for anything else, and for an image whose
+/// header is cut short or says it's empty. Only the header is read: the image itself may still be
+/// broken.
+pub fn image_info(bytes: &[u8]) -> Option<ImageInfo> {
+    let u16_le = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    let u24_le = |at: usize| {
+        let b = bytes.get(at..at + 3)?;
+        Some(u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16))
+    };
+    let (mime_type, width, height) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // The first chunk is IHDR: width and height, big-endian.
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        let size = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        ("image/png", size(16)?, size(20)?)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image/gif", u16_le(6)?.into(), u16_le(8)?.into())
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        let (height, width) = jpeg_size(bytes)?;
+        ("image/jpeg", width.into(), height.into())
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12)? == b"WEBP" {
+        match bytes.get(12..16)? {
+            // Lossy: a key frame's start code, then 14-bit sizes.
+            b"VP8 " if bytes.get(23..26)? == b"\x9d\x01\x2a" => (
+                "image/webp",
+                u32::from(u16_le(26)? & 0x3fff),
+                u32::from(u16_le(28)? & 0x3fff),
+            ),
+            // Lossless: a signature byte, then the sizes less one, 14 bits each.
+            b"VP8L" if *bytes.get(20)? == 0x2f => {
+                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+                ("image/webp", (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+            }
+            // Extended: the canvas's sizes less one, 24 bits each.
+            b"VP8X" => ("image/webp", u24_le(24)? + 1, u24_le(27)? + 1),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (width > 0 && height > 0).then_some(ImageInfo {
+        mime_type,
+        width,
+        height,
+    })
+}
+
+/// A JPEG's height and width, from its first start-of-frame segment.
+fn jpeg_size(bytes: &[u8]) -> Option<(u16, u16)> {
+    let mut at = 2;
+    loop {
+        // Markers may be padded with any number of 0xff.
+        if *bytes.get(at)? != 0xff {
+            return None;
+        }
+        while *bytes.get(at)? == 0xff {
+            at += 1;
+        }
+        let marker = *bytes.get(at)?;
+        at += 1;
+        match marker {
+            // Markers without a segment: TEM, RST0-7.
+            0x01 | 0xd0..=0xd7 => continue,
+            // The image starts again, or ends, before a frame: not a JPEG we can read.
+            0xd8 | 0xd9 => return None,
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+        // Start of frame, except DHT (c4), JPG (c8) and DAC (cc): length, precision, height,
+        // width.
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let size = |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+            return Some((size(at + 3)?, size(at + 5)?));
+        }
+        if len < 2 {
+            return None;
+        }
+        at += len;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn tells_images_by_their_content() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x03\x20\0\0\x02\x58\x08\x06\0\0\0";
+        let info = |mime_type, width, height| {
+            Some(ImageInfo {
+                mime_type,
+                width,
+                height,
+            })
+        };
+        assert_eq!(image_info(png), info("image/png", 800, 600));
+        assert_eq!(image_info(b"GIF89a\x10\0\x20\0\xf7\0\0"), info("image/gif", 16, 32));
+        // An APP0 segment, then a baseline frame (c0) of 480x640.
+        let jpeg = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\
+                     \xff\xff\xc0\0\x11\x08\x02\x80\x01\xe0\x03\x01\x22\0";
+        assert_eq!(image_info(jpeg), info("image/jpeg", 480, 640));
+        let lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\x30\x01\0\x9d\x01\x2a\x40\x01\xf0\0";
+        assert_eq!(image_info(lossy), info("image/webp", 320, 240));
+        // 100x50: 99 | 49 << 14.
+        let bits = (99u32 | (49 << 14)).to_le_bytes();
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        lossless.extend(bits);
+        assert_eq!(image_info(&lossless), info("image/webp", 100, 50));
+        let extended = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\xff\x0f\0\x37\x08\0";
+        assert_eq!(image_info(extended), info("image/webp", 4096, 2104));
+
+        // Not images, whatever their names would say; cut short; empty.
+        for bytes in [
+            &b""[..],
+            b"hello, world",
+            b"%PDF-1.7",
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0",
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\0\0\0\0\x10",
+            b"GIF89a\x10",
+            b"\xff\xd8\xff\xe0\0\x10JFIF",
+            b"\xff\xd8\xff\xd9",
+            b"RIFF\0\0\0\0WAVEfmt ",
+            b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\x30\x01\0\0\0\0\x40\x01\xf0\0",
+        ] {
+            assert_eq!(image_info(bytes), None, "{bytes:?}");
+        }
+    }
 
     #[test]
     fn reads_and_writes_the_wire_format() {
