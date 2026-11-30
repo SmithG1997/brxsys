@@ -967,6 +967,7 @@ mod tests {
             small: false,
             context_window: None,
             hint: hint.map(Into::into),
+            vision: false,
         };
         let providers = [Provider {
             id: "p".into(),

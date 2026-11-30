@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::{Context, Request, Run};
 use crate::{
+    images,
     providers::Providers,
     sessions::{ContextChange, Message},
 };
@@ -363,12 +364,22 @@ fn transcript(messages: &[Message]) -> String {
                     block["name"].as_str().unwrap_or("a tool"),
                     clip(&block["input"].to_string(), MAX_INPUT)
                 ),
+                // Images aren't summarised: they stay in the file store, by id.
+                Some("image") => {
+                    let who = if assistant { "Agent" } else { "User" };
+                    format!("{who}: {}", images::placeholder(block).unwrap_or_default())
+                }
                 Some("tool_result") => {
                     let text: Vec<_> = block["content"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|block| block["text"].as_str())
+                        .filter_map(|block| {
+                            block["text"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| images::placeholder(block))
+                        })
                         .collect();
                     let label = if block["is_error"].as_bool() == Some(true) {
                         "Error"
@@ -469,6 +480,24 @@ mod tests {
         assert!(text.ends_with("… [5 more characters]"));
         assert!(text.contains("Error: xxx"));
         assert!(!text.contains("hidden"));
+    }
+
+    #[test]
+    fn writes_images_as_their_file_ids() {
+        let image = json!({ "type": "image", "file_id": "f1", "media_type": "image/png", "width": 8, "height": 8 });
+        let messages = [
+            message(
+                "user",
+                json!([{ "type": "tool_result", "tool_use_id": "t", "content": [
+                    { "type": "text", "text": "the page" }, image.clone(),
+                ] }]),
+            ),
+            message("user", json!([image])),
+        ];
+        assert_eq!(
+            transcript(&messages),
+            "Result: the page\n[image: f1]\n\nUser: [image: f1]"
+        );
     }
 
     #[test]

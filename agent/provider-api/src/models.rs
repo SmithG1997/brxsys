@@ -43,11 +43,26 @@ pub struct Model {
         deserialize_with = "lenient_hint"
     )]
     pub hint: Option<String>,
+    /// Whether the model can see images (since 1.1). Callers send
+    /// [`Image`](crate::ContentBlock::Image) blocks only to models that can, and describe the
+    /// images in text for the others. Anything
+    /// but `true` reads as `false`.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_flag"
+    )]
+    pub vision: bool,
 }
 
 /// A count, or `None` for anything else (a string, a negative or fractional number, null).
 fn lenient_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)?.as_u64())
+}
+
+/// `true`, or `false` for anything else (a string, a number, null).
+fn lenient_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(true))
 }
 
 /// A text with something in it, trimmed, or `None` for anything else (an empty or blank string, a
@@ -150,10 +165,27 @@ mod tests {
         let hints: Vec<_> = list.models.iter().map(|m| m.hint.as_deref()).collect();
         assert_eq!(hints, [Some("Strongest; slow and costly."), None, None, None, None]);
         assert!(list.models[1].small);
+        assert!(list.models.iter().all(|model| !model.vision));
 
         let written = serde_json::to_value(&list.models[0]).unwrap();
         assert_eq!(written["hint"], "Strongest; slow and costly.");
         let written = serde_json::to_value(&list.models[1]).unwrap();
         assert!(written.get("hint").is_none(), "{written}");
+    }
+
+    #[test]
+    fn reads_and_writes_vision() {
+        let list: ModelList = serde_json::from_str(
+            r#"{"name": "P", "models": [
+                {"id": "a", "name": "A", "vision": true}, {"id": "b", "name": "B"},
+                {"id": "c", "name": "C", "vision": "yes"}, {"id": "d", "name": "D", "vision": null}
+            ]}"#,
+        )
+        .unwrap();
+        let vision: Vec<_> = list.models.iter().map(|m| m.vision).collect();
+        assert_eq!(vision, [true, false, false, false]);
+        assert_eq!(serde_json::to_value(&list.models[0]).unwrap()["vision"], true);
+        let written = serde_json::to_value(&list.models[1]).unwrap();
+        assert!(written.get("vision").is_none(), "{written}");
     }
 }

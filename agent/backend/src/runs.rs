@@ -51,6 +51,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
     AppState,
+    images::{Block, Loader},
     providers::Providers,
     sessions::{self, ContextChange, ContextSize, Message},
     tools::{self, Tools, Toolset},
@@ -193,7 +194,7 @@ struct Progress {
     /// The call that runs now.
     running: Option<String>,
     /// The results of the reply's calls that finished, until they're stored.
-    results: Vec<(String, Vec<ContentBlock>, bool)>,
+    results: Vec<(String, Vec<Block>, bool)>,
     /// How full the session's context is, once the run has changed it.
     context: Option<ContextSize>,
     /// Why the run's last compaction by itself failed, until one succeeds.
@@ -249,7 +250,8 @@ pub enum RunEvent {
     ToolStart { id: String },
     /// A call's result, as soon as it has one (also when it didn't run). They're all stored
     /// together when the reply's calls are done.
-    ToolResult { id: String, content: Vec<ContentBlock>, is_error: bool },
+    /// Images in it are references to the file store, as they're stored.
+    ToolResult { id: String, content: Vec<Block>, is_error: bool },
     /// A stored message: the user's at the start, then each reply and each round of tool results.
     Message(Arc<Message>),
     /// How full the session's context is now, after a stored message changed it: a reply that
@@ -709,18 +711,19 @@ impl Run {
     }
 
     async fn answer_rounds(&self, context: &Context, request: Request) -> Outcome {
-        let mut messages = match provider_messages(&request.messages) {
+        // The model that answers: its window, for its replies' context size, and whether it sees
+        // images; asked meanwhile. A subagent can't start subagents of its own.
+        let (toolset, model) = tokio::join!(
+            context.tools.discover(request.parent.is_none()),
+            context.providers.model(&request.provider, &request.model),
+        );
+        let window = model.as_ref().and_then(|model| model.context_window);
+        let vision = model.is_some_and(|model| model.vision);
+        let mut images = Loader::new(context.tools.api(), vision);
+        let mut messages = match provider_messages(&request.messages, &mut images).await {
             Ok(messages) => messages,
             Err(err) => return Outcome::Error(format!("a stored message couldn't be read: {err}")),
         };
-        // The window of the model that answers, for its replies' context size; asked meanwhile.
-        // A subagent can't start subagents of its own.
-        let (toolset, window) = tokio::join!(
-            context.tools.discover(request.parent.is_none()),
-            context
-                .providers
-                .context_window(&request.provider, &request.model),
-        );
         let skills = context
             .tools
             .skills()
@@ -746,7 +749,7 @@ impl Run {
             if let Some(percent) = due {
                 match self.compact_by_itself(context, &request, percent, window).await {
                     AutoCompaction::Compacted(stored) => {
-                        messages = match provider_messages(&stored) {
+                        messages = match provider_messages(&stored, &mut images).await {
                             Ok(messages) => messages,
                             Err(err) => {
                                 return Outcome::Error(format!(
@@ -822,33 +825,33 @@ impl Run {
                 }
                 _ => "the reply broke off, so this call didn't run",
             };
-            let content = calls
+            let not_run = [Block::text(not_run)];
+            let content: Vec<_> = calls
                 .iter()
                 .map(|(id, _, _)| match results.get(id) {
-                    Some((content, is_error)) => ContentBlock::ToolResult {
-                        tool_use_id: id.clone(),
-                        content: content.clone(),
-                        is_error: *is_error,
-                    },
-                    None => ContentBlock::ToolResult {
-                        tool_use_id: id.clone(),
-                        content: vec![ContentBlock::Text {
-                            text: not_run.into(),
-                        }],
-                        is_error: true,
-                    },
+                    Some((content, is_error)) => tool_result(id, content, *is_error),
+                    None => tool_result(id, &not_run, true),
                 })
                 .collect();
-            let mut results_message = ProviderMessage {
-                role: Role::User,
-                content,
-            };
+            // Stored with the images' references; the provider gets the images (or notes).
+            let content = Value::Array(content);
             let stored = self
-                .store(&context.db, session, &results_message, ContextChange::Keep)
+                .store_content(&context.db, session, "user", &content, ContextChange::Keep)
                 .await;
             if let Err(err) = stored {
                 return Outcome::Error(err);
             }
+            let mut content = content;
+            images.resolve(&mut content).await;
+            let mut results_message = match serde_json::from_value(content) {
+                Ok(content) => ProviderMessage {
+                    role: Role::User,
+                    content,
+                },
+                Err(err) => {
+                    return Outcome::Error(format!("the tool results couldn't be read: {err}"));
+                }
+            };
             // Stored on its own, as the user's; the provider gets it with the results.
             if let Some(text) = message {
                 let message = ProviderMessage {
@@ -932,11 +935,11 @@ impl Run {
         toolset: &Toolset,
         calls: &[(String, String, Value)],
         caller: &tools::Caller<'_>,
-    ) -> (HashMap<String, (Vec<ContentBlock>, bool)>, Option<String>) {
+    ) -> (HashMap<String, (Vec<Block>, bool)>, Option<String>) {
         let mut results = HashMap::new();
         let mut declined = false;
         let mut message = None;
-        let error = |text: &str| (vec![ContentBlock::Text { text: text.into() }], true);
+        let error = |text: &str| (vec![Block::text(text)], true);
         for (id, name, input) in calls {
             if declined {
                 self.finish(&mut results, id, error(SKIPPED));
@@ -971,12 +974,16 @@ impl Run {
                 call: id,
                 ..*caller
             };
-            let output = tokio::select! {
-                output = context.tools.call(toolset, name, input, &caller) => output,
+            let result = async {
+                let output = context.tools.call(toolset, name, input, &caller).await;
+                let content = tools::result_content(context.tools.api(), &output).await;
+                (content, output.is_error)
+            };
+            let result = tokio::select! {
+                result = result => result,
                 // Dropping the call closes its connection.
                 () = self.stopped() => break,
             };
-            let result = (tools::result_content(&output), output.is_error);
             self.finish(&mut results, id, result);
         }
         (results, message)
@@ -985,9 +992,9 @@ impl Run {
     /// A call's result, for the page now and for the results message later.
     fn finish(
         &self,
-        results: &mut HashMap<String, (Vec<ContentBlock>, bool)>,
+        results: &mut HashMap<String, (Vec<Block>, bool)>,
         id: &str,
-        (content, is_error): (Vec<ContentBlock>, bool),
+        (content, is_error): (Vec<Block>, bool),
     ) {
         self.send(RunEvent::ToolResult {
             id: id.to_owned(),
@@ -1100,15 +1107,28 @@ fn activity(name: &str, input: &Value) -> String {
     format!("{kept}…")
 }
 
-/// The stored messages as the provider takes them, from the last compaction's summary on. Messages
-/// of the same role in a row are joined, e.g. a new message after the results of a stopped run's
-/// tool calls, or after a summary.
-fn provider_messages(stored: &[Message]) -> Result<Vec<ProviderMessage>, serde_json::Error> {
+/// A tool result block as it's stored: like the provider API's, with the images' references.
+fn tool_result(id: &str, content: &[Block], is_error: bool) -> Value {
+    let mut block = json!({ "type": "tool_result", "tool_use_id": id, "content": content });
+    if is_error {
+        block["is_error"] = json!(true);
+    }
+    block
+}
+
+/// The stored messages as the provider takes them, from the last compaction's summary on, with the
+/// images loaded (see `images.rs`). Messages of the same role in a row are joined, e.g. a new
+/// message after the results of a stopped run's tool calls, or after a summary.
+async fn provider_messages(
+    stored: &[Message],
+    images: &mut Loader<'_>,
+) -> Result<Vec<ProviderMessage>, serde_json::Error> {
     let mut messages: Vec<ProviderMessage> = Vec::new();
     for message in compact::since_compaction(stored) {
-        let message: ProviderMessage = serde_json::from_value(
-            json!({ "role": message.role, "content": message.content }),
-        )?;
+        let mut content = message.content.clone();
+        images.resolve(&mut content).await;
+        let message: ProviderMessage =
+            serde_json::from_value(json!({ "role": message.role, "content": content }))?;
         match messages.last_mut() {
             Some(last) if last.role == message.role => last.content.extend(message.content),
             _ => messages.push(message),
@@ -1157,9 +1177,21 @@ pub fn sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        images::{self, tests::fake_system},
+        system_api::SystemApi,
+    };
 
-    #[test]
-    fn joins_messages_of_the_same_role() {
+    /// The provider's messages, with no image to load.
+    async fn plain(stored: &[Message]) -> Vec<ProviderMessage> {
+        let api = SystemApi::at("http://127.0.0.1:9", "t");
+        provider_messages(stored, &mut Loader::new(&api, true))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn joins_messages_of_the_same_role() {
         let stored: Vec<Message> = serde_json::from_value(json!([
             {"id": 1, "role": "user", "content": [{"type": "text", "text": "a"}], "created_at": ""},
             {"id": 2, "role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "x", "input": {}}], "created_at": ""},
@@ -1167,14 +1199,14 @@ mod tests {
             {"id": 4, "role": "user", "content": [{"type": "text", "text": "b"}], "created_at": ""},
         ]))
         .unwrap();
-        let messages = provider_messages(&stored).unwrap();
+        let messages = plain(&stored).await;
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].content.len(), 2);
         assert_eq!(messages[2].text(), "b");
     }
 
-    #[test]
-    fn starts_at_the_last_summary() {
+    #[tokio::test]
+    async fn starts_at_the_last_summary() {
         let stored: Vec<Message> = serde_json::from_value(json!([
             {"id": 1, "role": "user", "content": [{"type": "text", "text": "a"}], "created_at": ""},
             {"id": 2, "role": "assistant", "content": [{"type": "text", "text": "b"}], "created_at": ""},
@@ -1182,8 +1214,58 @@ mod tests {
             {"id": 4, "role": "user", "content": [{"type": "text", "text": "c"}], "created_at": ""},
         ]))
         .unwrap();
-        let messages = provider_messages(&stored).unwrap();
+        let messages = plain(&stored).await;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text(), "summary\n\nc");
+    }
+
+    #[tokio::test]
+    async fn loads_the_images_of_tool_results() {
+        let (api, store) = fake_system().await;
+        let data = images::tests::png_data(30, 20, false);
+        let image = images::store(&api, "image/png", &data).await.unwrap();
+        let content = [Block::text("a screenshot"), Block::Image(image.clone())];
+        let stored: Vec<Message> = serde_json::from_value(json!([
+            {"id": 1, "role": "user", "content": [{"type": "text", "text": "look"}], "created_at": ""},
+            {"id": 2, "role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "x", "input": {}}], "created_at": ""},
+            {"id": 3, "role": "user", "content": [tool_result("t", &content, false)], "created_at": ""},
+        ]))
+        .unwrap();
+        // No base64 in what's stored.
+        assert!(!stored[2].content.to_string().contains(&data[..40]));
+
+        let messages = provider_messages(&stored, &mut Loader::new(&api, true)).await.unwrap();
+        let (id, content, is_error) = messages[2].tool_results().next().unwrap();
+        assert_eq!((id, is_error), ("t", false));
+        assert_eq!(content[0], ContentBlock::Text { text: "a screenshot".into() });
+        let ContentBlock::Image { media_type, data: sent } = &content[1] else {
+            panic!("{content:?}")
+        };
+        assert_eq!(media_type, "image/png");
+        let uploaded = store.lock().unwrap()[0].1.clone();
+        let uploaded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, uploaded);
+        assert_eq!(sent, &uploaded);
+
+        let messages = provider_messages(&stored, &mut Loader::new(&api, false)).await.unwrap();
+        let (_, content, _) = messages[2].tool_results().next().unwrap();
+        assert_eq!(
+            content[1],
+            ContentBlock::Text {
+                text: "[image: image/png, 30x20; this model can't see images]".into()
+            }
+        );
+    }
+
+    #[test]
+    fn stores_tool_results_as_before() {
+        let block = tool_result("t", &[Block::text("ok")], false);
+        let old = ContentBlock::ToolResult {
+            tool_use_id: "t".into(),
+            content: vec![ContentBlock::Text { text: "ok".into() }],
+            is_error: false,
+        };
+        assert_eq!(block, serde_json::to_value(&old).unwrap());
+        let failed = tool_result("t", &[], true);
+        assert_eq!(failed["is_error"], true);
     }
 }

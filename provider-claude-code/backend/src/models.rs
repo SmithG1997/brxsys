@@ -71,6 +71,9 @@ fn model_list(signed_in: bool) -> ModelList {
                 small: id == SMALL,
                 context_window: Some(context_window),
                 hint: Some(hint.into()),
+                // Claude sees images, but this provider doesn't pass them on yet: the agent
+                // describes them in text instead.
+                vision: false,
             })
             .collect()
     } else {

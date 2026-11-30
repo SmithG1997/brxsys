@@ -5,6 +5,7 @@ mod db;
 mod drafts;
 mod error;
 mod folders;
+mod images;
 mod patch;
 mod providers;
 mod queue;

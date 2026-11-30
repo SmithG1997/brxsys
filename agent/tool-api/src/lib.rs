@@ -12,6 +12,11 @@
 //! The model sees a package's tools as `<package>_<name>`, so names are short and plain:
 //! lowercase letters, digits and `_`.
 //!
+//! A tool's output is text, and images ([`Content::Image`], shaped like MCP's `ImageContent`): PNG,
+//! JPEG, GIF or WebP ([`IMAGE_TYPES`]). The agent scales big images down, takes a few per call
+//! and turns them into text for models that can't see images. An agent that doesn't know images
+//! reads them as [`Content::Unknown`] and skips them.
+//!
 //! **Skills, version 1.** A package with the label [`SKILLS_LABEL`] set to [`VERSION`] gives the
 //! agent skills: written-down ways of doing kinds of tasks, in the Agent Skills format (a
 //! `SKILL.md` with `name` and `description` frontmatter, and any files it points to).
@@ -32,6 +37,8 @@ pub const TOOLS_PATH: &str = "/ai/v1/tools";
 pub const SKILLS_LABEL: &str = "brxsys.ai-skills";
 pub const SKILLS_PATH: &str = "/ai/v1/skills";
 pub const SKILL_FILE: &str = "SKILL.md";
+/// The media types of the images a tool may return.
+pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SkillSummary {
@@ -101,9 +108,29 @@ pub enum Content {
     Text {
         text: String,
     },
+    /// An image, as MCP has it: `{"type": "image", "mimeType": "image/png", "data": "<base64>"}`.
+    /// One of [`IMAGE_TYPES`]. Missing fields read as empty, so that one broken image is
+    /// left out with a note rather than failing the whole output.
+    Image {
+        #[serde(rename = "mimeType", default)]
+        mime_type: String,
+        /// The image file's bytes, base64-encoded (standard alphabet, with padding).
+        #[serde(default)]
+        data: String,
+    },
     /// A kind from a newer version of the API.
     #[serde(other)]
     Unknown,
+}
+
+impl Content {
+    /// An image from its file's bytes.
+    pub fn image(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Image {
+            mime_type: mime_type.into(),
+            data: data.into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,7 +151,27 @@ mod tests {
             json!({"content": [{"type": "text", "text": "no"}], "is_error": true})
         );
         let output: ToolOutput =
-            serde_json::from_value(json!({"content": [{"type": "image"}]})).unwrap();
+            serde_json::from_value(json!({"content": [{"type": "audio"}]})).unwrap();
         assert_eq!(output.content, [Content::Unknown]);
+    }
+
+    #[test]
+    fn reads_and_writes_images_as_mcp_does() {
+        let wire = json!({"content": [
+            {"type": "text", "text": "a screenshot"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+        ]});
+        let output: ToolOutput = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            output.content[1],
+            Content::image("image/png", "iVBORw0KGgo=")
+        );
+        assert_eq!(serde_json::to_value(&output).unwrap(), wire);
+        // A broken one still reads, for the agent to leave out with a note.
+        let broken: ToolOutput = serde_json::from_value(
+            json!({"content": [{"type": "image", "mimeType": "image/png"}]}),
+        )
+        .unwrap();
+        assert_eq!(broken.content, [Content::image("image/png", "")]);
     }
 }
