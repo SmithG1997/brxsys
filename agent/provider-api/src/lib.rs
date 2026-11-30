@@ -15,6 +15,12 @@
 //! with `tool_use`; the caller runs the calls and asks again with the reply and a user message of
 //! `tool_result` blocks. The types are open where that matters: unknown block, event and stop
 //! kinds read as `Unknown`, for callers to skip.
+//!
+//! Version 1.1 ([`REVISION`]) adds images, compatibly, so the label stays [`VERSION`]:
+//! - [`ContentBlock::Image`], in a `tool_result`'s content and in user messages. A provider of
+//!   1.0 reads them as `Unknown` and skips them.
+//! - [`Model::vision`]: whether the model can see images. Callers send images only to models that
+//!   say so, and describe them in text for the others; a model list without it means no vision.
 
 mod messages;
 mod models;
@@ -25,5 +31,8 @@ pub use models::*;
 
 pub const LABEL: &str = "brxsys.ai-provider";
 pub const VERSION: &str = "1";
+/// The revision of [`VERSION`] this crate describes: changes in a revision are compatible, so
+/// providers and callers of the same version work together whichever revision each speaks.
+pub const REVISION: &str = "1.1";
 pub const MODELS_PATH: &str = "/ai/v1/models";
 pub const MESSAGES_PATH: &str = "/ai/v1/messages";

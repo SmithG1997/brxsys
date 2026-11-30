@@ -377,6 +377,7 @@ pub(crate) mod tests {
                                 small: false,
                                 context_window: Some(10_000),
                                 hint: None,
+                                vision: false,
                             },
                             Model {
                                 id: "fake-2".into(),
@@ -386,6 +387,7 @@ pub(crate) mod tests {
                                 small: false,
                                 context_window: None,
                                 hint: None,
+                                vision: false,
                             },
                         ],
                     })
@@ -1098,6 +1100,7 @@ pub(crate) mod tests {
                     small: false,
                     context_window: None,
                     hint: None,
+                    vision: false,
                 })
                 .collect(),
         }

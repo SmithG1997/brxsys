@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 
 use crate::{
     error::ApiError,
+    images,
     sessions::{self, Message},
     user::User,
 };
@@ -74,12 +75,18 @@ fn render(id: i64, title: &str, messages: &[Message]) -> String {
                     block["name"].as_str().unwrap_or("?"),
                     cut(&block["input"].to_string())
                 ),
+                Some("image") => images::placeholder(block).unwrap_or_default(),
                 Some("tool_result") => {
-                    let text: Vec<&str> = block["content"]
+                    let text: Vec<String> = block["content"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|part| part["text"].as_str())
+                        .filter_map(|part| {
+                            part["text"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| images::placeholder(part))
+                        })
                         .collect();
                     let failed = if block["is_error"].as_bool() == Some(true) {
                         " (failed)"
@@ -149,6 +156,20 @@ mod tests {
         assert!(text.contains("[called shell with {\"command\":\"xxx"));
         assert!(text.contains("… [cut]]"));
         assert!(text.contains("[result (failed): boom]"));
+    }
+
+    #[test]
+    fn names_images_by_their_file() {
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            { "id": 1, "role": "user", "created_at": "", "content": [
+                { "type": "tool_result", "tool_use_id": "t", "content": [
+                    { "type": "text", "text": "shot" },
+                    { "type": "image", "file_id": "abc", "media_type": "image/png", "width": 1, "height": 1 },
+                ]},
+            ]},
+        ]))
+        .unwrap();
+        assert!(render(1, "t", &messages).contains("[result: shot\n[image: abc]]"));
     }
 
     #[test]

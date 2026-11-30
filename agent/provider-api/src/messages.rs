@@ -77,7 +77,8 @@ impl Message {
     }
 }
 
-/// A piece of a message, shaped like Anthropic's: `{"type": "text", "text": "..."}`.
+/// A piece of a message, shaped like Anthropic's: `{"type": "text", "text": "..."}`. User
+/// messages hold text, images and tool results; assistant messages text, thinking and tool calls.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
@@ -97,10 +98,19 @@ pub enum ContentBlock {
         /// An object, as the tool's `input_schema` describes.
         input: Value,
     },
+    /// An image (since 1.1), in a user message or a tool result's content: `{"type": "image",
+    /// "media_type": "image/png", "data": "<base64>"}`. PNG, JPEG, GIF or WebP. Sent only to models
+    /// with [`vision`](crate::Model::vision).
+    Image {
+        /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+        media_type: String,
+        /// The image file's bytes, base64-encoded (standard alphabet, with padding).
+        data: String,
+    },
     /// What a tool call gave, in the user message after the call.
     ToolResult {
         tool_use_id: String,
-        /// Text blocks.
+        /// Text and image blocks, in order.
         content: Vec<ContentBlock>,
         /// Whether the call failed; the content says why.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -214,12 +224,13 @@ mod tests {
             "model": "m",
             "effort": "high",
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "a"}, {"type": "image", "source": {}}, {"type": "text", "text": "b"}
+                {"type": "text", "text": "a"}, {"type": "document", "source": {}}, {"type": "text", "text": "b"}
             ]}],
         }))
         .unwrap();
         assert_eq!(request.effort, Some(Effort::High));
         assert_eq!(request.messages[0].content[1], ContentBlock::Unknown);
+        assert_eq!(request.messages[0].content.len(), 3);
         assert_eq!(request.messages[0].text(), "a\n\nb");
         assert!(request.tools.is_empty() && request.session.is_none());
 
@@ -277,5 +288,27 @@ mod tests {
         .unwrap();
         assert_eq!(call.name(), "tool_use");
         assert!(!call.is_last());
+    }
+
+    #[test]
+    fn reads_and_writes_images() {
+        let image = json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="});
+        let result = json!({"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "text", "text": "a screenshot"}, image.clone(),
+        ]});
+        let message: Message = serde_json::from_value(
+            json!({"role": "user", "content": [result.clone(), image.clone()]}),
+        )
+        .unwrap();
+        let png = ContentBlock::Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        };
+        let (_, content, _) = message.tool_results().next().unwrap();
+        assert_eq!(content[1], png);
+        assert_eq!(message.content[1], png);
+        assert_eq!(message.text(), "");
+        assert_eq!(serde_json::to_value(&message.content[0]).unwrap(), result);
+        assert_eq!(serde_json::to_value(&png).unwrap(), image);
     }
 }

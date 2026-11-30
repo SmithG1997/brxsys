@@ -18,6 +18,7 @@ use sqlx::SqlitePool;
 
 use crate::{
     agents, brx,
+    images::{self, Block},
     providers::Providers,
     runs,
     shared::{self, Shared},
@@ -137,6 +138,10 @@ impl Tools {
 
     pub fn providers(&self) -> &Providers {
         &self.providers
+    }
+
+    pub fn api(&self) -> &SystemApi {
+        &self.api
     }
 
     /// The agent's own tools and those the packages have now, and the packages' skills. With
@@ -475,14 +480,64 @@ fn exposed_name(package: &str, name: &str) -> String {
         .collect()
 }
 
-/// A tool's answer as a tool result's content, cut to size.
-pub fn result_content(output: &ToolOutput) -> Vec<ContentBlock> {
+/// A tool's answer as a tool result's content: its text, cut to size, then its images, in order,
+/// kept in the file store (see `images.rs`). At most [`images::MAX_IMAGES`] of them; the rest, and
+/// those that aren't images the model can take, are left out with a note after the text.
+pub async fn result_content(api: &SystemApi, output: &ToolOutput) -> Vec<Block> {
+    let mut text = output_text(output);
+    let given: Vec<_> = output
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Image { mime_type, data } => Some((mime_type, data)),
+            _ => None,
+        })
+        .collect();
+    let mut notes = Vec::new();
+    let mut stored = Vec::new();
+    for (index, (mime_type, data)) in given.iter().enumerate().take(images::MAX_IMAGES) {
+        match images::store(api, mime_type, data).await {
+            Ok(image) => stored.push(Block::Image(image)),
+            Err(err) => notes.push(format!("[image {} left out: {err}]", index + 1)),
+        }
+    }
+    if let Some(extra) = given.len().checked_sub(images::MAX_IMAGES).filter(|n| *n > 0) {
+        notes.push(format!(
+            "[{extra} more image(s) left out: a tool result has at most {}]",
+            images::MAX_IMAGES
+        ));
+    }
+    if !notes.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&notes.join("\n"));
+    }
+    if text.is_empty() && stored.is_empty() {
+        text = if output.is_error { "failed" } else { "done" }.into();
+    }
+    let text = (!text.is_empty()).then(|| Block::text(text));
+    text.into_iter().chain(stored).collect()
+}
+
+/// The answer of a tool without images (as `skill_view`) as a tool result's content: its text, cut
+/// to size.
+pub fn text_content(output: &ToolOutput) -> Vec<ContentBlock> {
+    let mut text = output_text(output);
+    if text.is_empty() {
+        text = if output.is_error { "failed" } else { "done" }.into();
+    }
+    vec![ContentBlock::Text { text }]
+}
+
+/// A tool's text, joined and cut to size.
+fn output_text(output: &ToolOutput) -> String {
     let mut text: String = output
         .content
         .iter()
         .filter_map(|content| match content {
             Content::Text { text } => Some(text.as_str()),
-            Content::Unknown => None,
+            Content::Image { .. } | Content::Unknown => None,
         })
         .collect::<Vec<_>>()
         .join("\n\n");
@@ -491,10 +546,7 @@ pub fn result_content(output: &ToolOutput) -> Vec<ContentBlock> {
         text.truncate(cut);
         text.push_str("\n\n[cut: the output was too long]");
     }
-    if text.is_empty() {
-        text = if output.is_error { "failed" } else { "done" }.into();
-    }
-    vec![ContentBlock::Text { text }]
+    text
 }
 
 #[cfg(test)]
@@ -502,6 +554,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::images::{MAX_EDGE, MAX_IMAGES, StoredImage, tests::{fake_system, png_data}};
 
     fn tool(name: &str) -> ToolDefinition {
         ToolDefinition {
@@ -559,11 +612,13 @@ mod tests {
         assert_eq!(toolset.approval("p_missing", &risky), None);
     }
 
-    #[test]
-    fn cuts_long_output() {
+    #[tokio::test]
+    async fn cuts_long_output() {
+        // Text only: no system needed.
+        let api = SystemApi::at("http://127.0.0.1:9", "t");
         let output = ToolOutput::text("é".repeat(MAX_OUTPUT_BYTES));
-        let content = result_content(&output);
-        let [ContentBlock::Text { text }] = content.as_slice() else {
+        let content = result_content(&api, &output).await;
+        let [Block::Content(ContentBlock::Text { text })] = content.as_slice() else {
             panic!()
         };
         assert!(text.len() < MAX_OUTPUT_BYTES + 100 && text.ends_with("too long]"));
@@ -571,11 +626,95 @@ mod tests {
             content: vec![],
             is_error: true,
         };
-        assert_eq!(
-            result_content(&empty),
-            [ContentBlock::Text {
-                text: "failed".into()
-            }]
+        assert_eq!(result_content(&api, &empty).await, [Block::text("failed")]);
+        assert_eq!(text_content(&empty), [ContentBlock::Text { text: "failed".into() }]);
+        // As it was stored before images.
+        let stored = serde_json::to_value(result_content(&api, &ToolOutput::text("ok")).await);
+        assert_eq!(stored.unwrap(), json!([{"type": "text", "text": "ok"}]));
+    }
+
+    fn image(block: &Block) -> &StoredImage {
+        match block {
+            Block::Image(image) => image,
+            other => panic!("not an image: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_text_then_images() {
+        let (api, store) = fake_system().await;
+        let output = ToolOutput {
+            content: vec![
+                Content::Text { text: "first".into() },
+                Content::image("image/png", png_data(4000, 2000, false)),
+                Content::Unknown,
+                Content::Text { text: "second".into() },
+                Content::image("image/png", png_data(20, 10, false)),
+            ],
+            is_error: false,
+        };
+        let content = result_content(&api, &output).await;
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[0], Block::text("first\n\nsecond"));
+        let (big, small) = (image(&content[1]), image(&content[2]));
+        assert_eq!((big.width, big.height), (MAX_EDGE, MAX_EDGE / 2));
+        assert_eq!((small.width, small.height), (20, 10));
+        assert_ne!(big.file_id, small.file_id);
+        assert_eq!(store.lock().unwrap().len(), 2);
+
+        // Only images: no text block.
+        let only = ToolOutput {
+            content: vec![Content::image("image/png", png_data(2, 2, false))],
+            is_error: false,
+        };
+        let content = result_content(&api, &only).await;
+        assert!(matches!(content.as_slice(), [Block::Image(_)]));
+    }
+
+    #[tokio::test]
+    async fn leaves_out_bad_and_extra_images_with_a_note() {
+        let (api, store) = fake_system().await;
+        let mut content = vec![
+            Content::image("image/png", "%%%"),
+            Content::image("image/bmp", "Qk0="),
+        ];
+        content.extend(
+            (0..MAX_IMAGES + 2).map(|_| Content::image("image/png", png_data(3, 3, false))),
         );
+        let output = ToolOutput {
+            content,
+            is_error: false,
+        };
+        let content = result_content(&api, &output).await;
+        let Block::Content(ContentBlock::Text { text }) = &content[0] else {
+            panic!("{content:?}")
+        };
+        assert_eq!(
+            text,
+            "[image 1 left out: its data isn't valid base64]\n\
+             [image 2 left out: its type \"image/bmp\" isn't PNG, JPEG, GIF or WebP]\n\
+             [4 more image(s) left out: a tool result has at most 5]"
+        );
+        // The first five: two bad, three stored.
+        assert_eq!(content.len(), 4);
+        assert_eq!(store.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn notes_an_image_the_store_refuses() {
+        // Nothing listens there.
+        let api = SystemApi::at("http://127.0.0.1:9", "t");
+        let output = ToolOutput {
+            content: vec![
+                Content::Text { text: "shot".into() },
+                Content::image("image/png", png_data(2, 2, false)),
+            ],
+            is_error: false,
+        };
+        let content = result_content(&api, &output).await;
+        let [Block::Content(ContentBlock::Text { text })] = content.as_slice() else {
+            panic!("{content:?}")
+        };
+        assert!(text.starts_with("shot\n\n[image 1 left out: it couldn't be stored"), "{text}");
     }
 }

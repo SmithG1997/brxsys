@@ -89,17 +89,16 @@ impl Providers {
             .await
     }
 
-    /// How many tokens the model's context holds, as its provider says; `None` when it doesn't say,
-    /// doesn't have the model, or doesn't answer.
-    pub async fn context_window(&self, provider: &str, model: &str) -> Option<u64> {
+    /// The model as its provider says it is now (how many tokens its context holds, whether it
+    /// can see images); `None` when the provider doesn't have it or doesn't answer.
+    pub async fn model(&self, provider: &str, model: &str) -> Option<Model> {
         let (url, token) = self.api.system().ok()?;
         match self.models(url, token, provider).await {
-            Ok(list) => list
-                .models
-                .into_iter()
-                .find(|m| m.id == model)?
-                .context_window
-                .filter(|window| *window > 0),
+            Ok(list) => {
+                let mut model = list.models.into_iter().find(|m| m.id == model)?;
+                model.context_window = model.context_window.filter(|window| *window > 0);
+                Some(model)
+            }
             Err(err) => {
                 tracing::warn!(provider, %err, "a provider didn't say its models");
                 None
@@ -230,6 +229,7 @@ mod tests {
             small: true,
             context_window: None,
             hint: None,
+            vision: false,
         };
         let provider = provider(
             Package {
@@ -269,6 +269,7 @@ mod tests {
             small: false,
             context_window: None,
             hint: hint.map(Into::into),
+            vision: false,
         };
         let provider = provider(
             Package {

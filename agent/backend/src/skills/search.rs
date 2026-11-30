@@ -116,7 +116,7 @@ async fn search(
             let output = tools.view_skill(toolset, input).await;
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id,
-                content: tools::result_content(&output),
+                content: tools::text_content(&output),
                 is_error: output.is_error,
             });
         }

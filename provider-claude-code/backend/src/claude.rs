@@ -685,7 +685,8 @@ fn blocks_as_text(message: &Message) -> String {
                     output.join("\n")
                 ));
             }
-            ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
+            // Not passed on yet: the models say they have no vision, so the agent sends text.
+            ContentBlock::Image { .. } | ContentBlock::Thinking { .. } | ContentBlock::Unknown => {}
         }
     }
     text
