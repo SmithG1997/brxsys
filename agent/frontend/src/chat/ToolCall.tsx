@@ -1,7 +1,8 @@
 import { Button, cx } from '@brxsys/ui-kit'
 import { CircleAlert, Clock, ShieldAlert, Wrench } from '@brxsys/ui-kit/icons'
 import type { ToolResultBlock } from '../api'
-import { summary, type CallState } from './calls'
+import { imageCount, resultImages, summary, type CallState } from './calls'
+import { FileImage } from './Markdown'
 
 /** A tool call of a reply, folded to one line: what it was called with, and what it gave. One that
  * waits for approval shows open, with why and the buttons to answer under it. */
@@ -27,6 +28,7 @@ export function ToolCall({
     .filter((block) => block.type === 'text')
     .map((block) => block.text)
     .join('\n\n')
+  const images = resultImages(result)
   return (
     <>
       <details
@@ -37,6 +39,7 @@ export function ToolCall({
           <CallIcon state={state} failed={failed} />
           <span className="chat-tool-name">{name}</span>
           <span className="chat-tool-summary">{summary(input)}</span>
+          {images.length > 0 && <span className="chat-tool-image-count">{imageCount(images.length)}</span>}
         </summary>
         <div className="chat-tool-body">
           <dl className="chat-tool-input">
@@ -51,7 +54,22 @@ export function ToolCall({
               ))}
           </dl>
           {result ? (
-            <pre className="chat-tool-output">{output}</pre>
+            <>
+              {/* A result of images only has no text to show. */}
+              {(output || images.length === 0) && <pre className="chat-tool-output">{output}</pre>}
+              {images.length > 0 && (
+                <div className="chat-tool-images">
+                  {images.map((image, index) => (
+                    <FileImage
+                      key={`${index}-${image.file_id}`}
+                      id={image.file_id}
+                      alt={images.length === 1 ? `Image from ${name}` : `Image ${index + 1} from ${name}`}
+                      size={image}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
           ) : (
             state === 'not-run' && <p className="chat-tool-note">It didn't run.</p>
           )}

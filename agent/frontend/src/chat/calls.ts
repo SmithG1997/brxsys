@@ -1,4 +1,4 @@
-import type { ToolResultBlock, ToolUseBlock } from '../api'
+import type { ImageBlock, ToolResultBlock, ToolUseBlock } from '../api'
 
 /** Where a call is: it waits for the user's approval, runs now, waits its turn behind the calls
  * before it, has a result, or won't run (its run ended without one). */
@@ -45,4 +45,17 @@ export function visibleCall(states: CallState[]): number {
   if (running >= 0) return running
   const finished = states.lastIndexOf('finished')
   return finished >= 0 ? finished : 0
+}
+
+/** The images a call's result holds, in order. Blocks that lack a file id are left out. */
+export function resultImages(result: ToolResultBlock | null | undefined): ImageBlock[] {
+  if (!result) return []
+  return result.content.filter(
+    (block): block is ImageBlock => block.type === 'image' && typeof block.file_id === 'string' && block.file_id !== '',
+  )
+}
+
+/** How many images, in words: "1 image", "3 images". */
+export function imageCount(count: number): string {
+  return `${count} ${count === 1 ? 'image' : 'images'}`
 }
