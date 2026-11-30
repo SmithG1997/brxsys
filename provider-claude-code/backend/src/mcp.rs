@@ -126,14 +126,7 @@ impl Endpoint {
 
     /// The agent's result for a call: answers the MCP call, now or when it comes.
     pub fn answer(&self, id: &str, content: &[ContentBlock], is_error: bool) {
-        let text: Vec<_> = content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(json!({ "type": "text", "text": text })),
-                _ => None,
-            })
-            .collect();
-        let result = json!({ "content": text, "isError": is_error });
+        let result = json!({ "content": mcp_content(content), "isError": is_error });
         self.calls
             .lock()
             .unwrap()
@@ -246,6 +239,21 @@ async fn handle(
     }
 }
 
+/// A tool result's text and images as MCP content, in order. Other kinds don't occur in a tool
+/// result, and are left out.
+fn mcp_content(content: &[ContentBlock]) -> Vec<Value> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(json!({ "type": "text", "text": text })),
+            ContentBlock::Image { media_type, data } => {
+                Some(json!({ "type": "image", "data": data, "mimeType": media_type }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn answer(id: &Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -294,5 +302,36 @@ mod tests {
         assert!(!first.is_finished());
         endpoint.answer("t1", &text("A"), false);
         assert_eq!(first.await.unwrap()["content"][0]["text"], "A");
+    }
+
+    #[tokio::test]
+    async fn passes_images_on_in_order() {
+        let endpoint = endpoint();
+        endpoint.expect("t1", "screenshot", &json!({}));
+        let content = [
+            ContentBlock::Text {
+                text: "before".into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+            ContentBlock::Text {
+                text: "after".into(),
+            },
+        ];
+        endpoint.answer("t1", &content, false);
+        let result = endpoint.call("screenshot", &json!({})).await;
+        assert_eq!(
+            result,
+            json!({
+                "content": [
+                    { "type": "text", "text": "before" },
+                    { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" },
+                    { "type": "text", "text": "after" },
+                ],
+                "isError": false,
+            })
+        );
     }
 }

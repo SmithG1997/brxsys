@@ -5,7 +5,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -13,14 +13,22 @@ use axum::{
     },
     routing::post,
 };
-use brxsys_provider_api::{MESSAGES_PATH, MessagesRequest, Role};
+use brxsys_provider_api::{ContentBlock, MESSAGES_PATH, Message, MessagesRequest, Role};
 use futures_util::stream;
 use tokio::sync::mpsc;
 
 use crate::{AppState, claude, models};
 
+/// The biggest request the messages route takes. The agent sends the whole conversation each
+/// time, with every earlier image's bytes in base64, so a chat with a few screenshots is well
+/// past axum's default of 2 MB.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn router() -> Router<AppState> {
-    Router::new().route(MESSAGES_PATH, post(messages))
+    Router::new().route(
+        MESSAGES_PATH,
+        post(messages).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+    )
 }
 
 async fn messages(State(state): State<AppState>, Json(request): Json<MessagesRequest>) -> Response {
@@ -63,12 +71,24 @@ fn check(request: &MessagesRequest) -> Result<(), String> {
     match request.messages.last() {
         Some(last)
             if last.role == Role::User
-                && (!last.text().trim().is_empty() || last.tool_results().next().is_some()) =>
+                && (!last.text().trim().is_empty()
+                    || last.tool_results().next().is_some()
+                    || has_image(last)) =>
         {
             Ok(())
         }
-        _ => Err("the conversation must end with a user message with text or tool results".into()),
+        _ => Err(
+            "the conversation must end with a user message with text, images or tool results"
+                .into(),
+        ),
     }
+}
+
+fn has_image(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }))
 }
 
 /// What Claude takes, with room for the MCP server's prefix.
@@ -78,4 +98,55 @@ fn valid_tool_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn request(content: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(json!({
+            "model": "claude-haiku-5-5",
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn takes_a_last_message_with_text_images_or_tool_results() {
+        let image = json!({"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo="});
+        assert!(check(&request(json!([{"type": "text", "text": "hi"}]))).is_ok());
+        assert!(check(&request(json!([image]))).is_ok());
+        let result = json!({"type": "tool_result", "tool_use_id": "t1", "content": [image]});
+        assert!(check(&request(json!([result]))).is_ok());
+        assert!(check(&request(json!([{"type": "text", "text": " "}]))).is_err());
+    }
+
+    /// The status of a request of about `size` bytes, an image's worth of base64 for a model
+    /// that doesn't exist: 400 when the body was read, 413 when it was too big to.
+    async fn status_for_body_of(size: usize) -> StatusCode {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("pcc-limit-{}", uuid::Uuid::new_v4()));
+        let state = AppState {
+            account: crate::account::Account::load(dir.join("token"), "claude".into()),
+            sessions: claude::Sessions::new(dir, crate::mcp::Bridge::start().await.unwrap()),
+        };
+        let image = json!({"type": "image", "media_type": "image/png", "data": "A".repeat(size)});
+        let body = json!({"model": "none", "messages": [{"role": "user", "content": [image]}]});
+        let request = axum::http::Request::post(MESSAGES_PATH)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router().with_state(state).oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn takes_requests_with_several_images() {
+        assert_eq!(status_for_body_of(10 * 1024 * 1024).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status_for_body_of(MAX_BODY_BYTES).await, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

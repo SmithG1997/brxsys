@@ -71,9 +71,8 @@ fn model_list(signed_in: bool) -> ModelList {
                 small: id == SMALL,
                 context_window: Some(context_window),
                 hint: Some(hint.into()),
-                // Claude sees images, but this provider doesn't pass them on yet: the agent
-                // describes them in text instead.
-                vision: false,
+                // Images in tool results reach Claude through the MCP bridge.
+                vision: true,
             })
             .collect()
     } else {
@@ -99,6 +98,7 @@ mod tests {
         }
         let written = serde_json::to_value(&list).unwrap();
         assert!(written["models"][0]["hint"].is_string(), "{written}");
+        assert!(list.models.iter().all(|model| model.vision));
         assert!(model_list(false).models.is_empty());
     }
 }
