@@ -5,7 +5,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -19,8 +19,16 @@ use tokio::sync::mpsc;
 
 use crate::{AppState, claude, models};
 
+/// The biggest request the messages route takes. The agent sends the whole conversation each
+/// time, with every earlier image's bytes in base64, so a chat with a few screenshots is well
+/// past axum's default of 2 MB.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn router() -> Router<AppState> {
-    Router::new().route(MESSAGES_PATH, post(messages))
+    Router::new().route(
+        MESSAGES_PATH,
+        post(messages).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+    )
 }
 
 async fn messages(State(state): State<AppState>, Json(request): Json<MessagesRequest>) -> Response {
@@ -114,5 +122,31 @@ mod tests {
         let result = json!({"type": "tool_result", "tool_use_id": "t1", "content": [image]});
         assert!(check(&request(json!([result]))).is_ok());
         assert!(check(&request(json!([{"type": "text", "text": " "}]))).is_err());
+    }
+
+    /// The status of a request of about `size` bytes, an image's worth of base64 for a model
+    /// that doesn't exist: 400 when the body was read, 413 when it was too big to.
+    async fn status_for_body_of(size: usize) -> StatusCode {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("pcc-limit-{}", uuid::Uuid::new_v4()));
+        let state = AppState {
+            account: crate::account::Account::load(dir.join("token"), "claude".into()),
+            sessions: claude::Sessions::new(dir, crate::mcp::Bridge::start().await.unwrap()),
+        };
+        let image = json!({"type": "image", "media_type": "image/png", "data": "A".repeat(size)});
+        let body = json!({"model": "none", "messages": [{"role": "user", "content": [image]}]});
+        let request = axum::http::Request::post(MESSAGES_PATH)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router().with_state(state).oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn takes_requests_with_several_images() {
+        assert_eq!(status_for_body_of(10 * 1024 * 1024).await, StatusCode::BAD_REQUEST);
+        assert_eq!(status_for_body_of(MAX_BODY_BYTES).await, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
