@@ -56,9 +56,10 @@ function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: ()
 
 /**
  * An image from the system's file store, fetched with the user's token and shown from a blob URL.
- * Clicking it opens it full size.
+ * Clicking it opens it full size. `size`, when known (a tool result's image), shapes the loading
+ * box like the image, so it doesn't jump when the image comes.
  */
-function FileImage({ id, alt }: { id: string; alt: string }) {
+export function FileImage({ id, alt, size }: { id: string; alt: string; size?: { width: number; height: number } }) {
   // Keyed by id where it's used, so a changed src starts over rather than showing the old image.
   // A file fetched already shows at once, without a frame of the loading placeholder.
   // A file whose bytes didn't decode before shows as unavailable at once, not as a broken image.
@@ -99,7 +100,16 @@ function FileImage({ id, alt }: { id: string; alt: string }) {
       </span>
     )
   }
-  if (!url) return <span className="chat-image-loading" role="img" aria-label={alt ? `Loading image: ${alt}` : 'Loading image'} />
+  if (!url) {
+    return (
+      <span
+        className="chat-image-loading"
+        role="img"
+        aria-label={alt ? `Loading image: ${alt}` : 'Loading image'}
+        style={size && size.width > 0 && size.height > 0 ? { aspectRatio: `${size.width} / ${size.height}` } : undefined}
+      />
+    )
+  }
   return (
     <>
       <button

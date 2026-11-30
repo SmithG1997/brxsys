@@ -3,7 +3,7 @@ import { ChevronDown, Wrench } from '@brxsys/ui-kit/icons'
 import { useState } from 'react'
 import type { ToolResultBlock, ToolUseBlock } from '../api'
 import type { ChainEntry } from './chains'
-import { callState, summary, visibleCall, type CallState } from './calls'
+import { callState, imageCount, resultImages, summary, visibleCall, type CallState } from './calls'
 import { ApprovalPanel, CallIcon, ToolCall } from './ToolCall'
 
 type Call = ChainEntry & { block: ToolUseBlock }
@@ -36,6 +36,7 @@ export function ToolChain({
   const calls = entries.filter((entry): entry is Call => entry.block.type === 'tool_use')
   const states = calls.map((call) => callState(call.block, results, call.running, current, approval))
   const failures = calls.filter((call) => results.get(call.block.id)?.is_error).length
+  const images = calls.reduce((sum, call) => sum + resultImages(results.get(call.block.id)).length, 0)
   const shown = visibleCall(states)
   const visible = calls[shown]
   const waiting = states[shown] === 'waiting'
@@ -60,6 +61,7 @@ export function ToolChain({
 
   const failed = failures > 0 && <span className="chat-chain-failed">{failures} failed</span>
   const total = `${calls.length} tool calls`
+  const pictures = images > 0 && <span className="chat-tool-image-count">{imageCount(images)}</span>
 
   return (
     <>
@@ -78,7 +80,7 @@ export function ToolChain({
           aria-label={
             !expanded && going
               ? `Tool calls: ${shown + 1} of ${calls.length}, ${visible.block.name}${failures ? `, ${failures} failed` : ''}`
-              : `${total}${failures ? `, ${failures} failed` : ''}`
+              : `${total}${images ? `, ${imageCount(images)}` : ''}${failures ? `, ${failures} failed` : ''}`
           }
           onClick={() => {
             setExpanded(!expanded)
@@ -95,6 +97,8 @@ export function ToolChain({
                   <Wrench className="chat-tool-icon" aria-hidden />
                 )}
                 <span className="chat-tool-name">{total}</span>
+                {pictures && <span className="chat-chain-sep">·</span>}
+                {pictures}
                 {failed && <span className="chat-chain-sep">·</span>}
                 {failed}
               </span>

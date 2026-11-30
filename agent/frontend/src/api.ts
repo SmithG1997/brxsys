@@ -114,13 +114,15 @@ export type TextBlock = {
   watchdog?: string
 }
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
+/** An image a tool gave, in its result: kept in the system's file store (`/api/files/<id>`). */
+export type ImageBlock = { type: 'image'; file_id: string; media_type: string; width: number; height: number }
 /** A call of one of the tools packages give the agent, in a reply. */
 export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
 /** What a call gave, in the user message after the reply. */
 export type ToolResultBlock = {
   type: 'tool_result'
   tool_use_id: string
-  content: TextBlock[]
+  content: (TextBlock | ImageBlock)[]
   is_error?: boolean
 }
 
@@ -174,7 +176,7 @@ export type RunEvent =
   /** A call starts running; the ones after it wait their turn. */
   | { type: 'tool_start'; id: string }
   /** A call's result as soon as it has one; stored with the others when the reply's calls are done. */
-  | { type: 'tool_result'; id: string; content: TextBlock[]; is_error: boolean }
+  | { type: 'tool_result'; id: string; content: (TextBlock | ImageBlock)[]; is_error: boolean }
   /** How full the context is now: after a reply that said what it took, or a compaction. */
   | ({ type: 'usage' } & ContextSize)
   /** One of the subagents the run started changed: it started, called a tool, waits for an

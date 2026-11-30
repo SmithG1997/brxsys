@@ -1195,6 +1195,32 @@ body,
   color: var(--bx-text-3);
 }
 
+/* The images a call's result holds, as thumbnails under its text; a click opens one full size. */
+.chat-tool-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chat-tool-images .chat-image img {
+  max-width: 100%;
+  max-height: 240px;
+  height: auto;
+}
+
+/* Shaped like the image (its aspect ratio is set on it), at the thumbnail's height. */
+.chat-tool-images .chat-image-loading {
+  width: auto;
+  height: 240px;
+}
+
+.chat-tool-image-count {
+  flex: none;
+  color: var(--bx-text-3);
+  white-space: nowrap;
+}
+
 .chat-tool--waiting {
   border-color: var(--bx-peach);
 }
