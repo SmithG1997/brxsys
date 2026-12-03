@@ -215,10 +215,16 @@
   margin-top: 8px;
 }
 
-/* Fingerprints and paths are long words. */
+/* Fingerprints and paths are long words: they wrap, and the labels keep their width. */
 .machine-cards .bx-dl,
 .key-change {
   overflow-wrap: anywhere;
+}
+
+.machine-cards .bx-dl dt,
+.key-change dt {
+  flex-shrink: 0;
+  overflow-wrap: normal;
 }
 
 /* Phones. After the rules above, which they change. */

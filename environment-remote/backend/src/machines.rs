@@ -6,12 +6,13 @@
 //! small pool, so the limit never shows to the caller.
 //!
 //! Before a connection counts as up, it's checked like a new machine is: signed in with the
-//! accepted host key, root or passwordless sudo, the env file written, the forward taken, and
-//! `BRX_URL` reaching the system from the machine. A machine that fails any of these is
-//! unavailable, with why, rather than half-working.
+//! accepted host key, root or passwordless sudo, the forward taken, `BRX_URL` reaching the system
+//! from the machine, and only then the env file written. A machine that fails any of these is
+//! unavailable, with why, rather than half-working, and one that's refused when it's added is left
+//! without this package's key.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -101,6 +102,24 @@ pub struct Machines {
     vault: Arc<Vault>,
     access: Option<Arc<Access>>,
     all: Mutex<HashMap<String, Arc<Machine>>>,
+    /// The names and addresses of machines being added now.
+    adding: Mutex<HashSet<String>>,
+}
+
+/// Holds a name and an address while a machine is being added, so a second add of either waits
+/// for nothing and is refused clearly.
+pub struct Reservation {
+    machines: Arc<Machines>,
+    keys: [String; 2],
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut adding = self.machines.adding.lock().unwrap();
+        for key in &self.keys {
+            adding.remove(key);
+        }
+    }
 }
 
 pub struct Machine {
@@ -198,6 +217,34 @@ impl Machines {
             vault,
             access: access.map(Arc::new),
             all: Mutex::default(),
+            adding: Mutex::default(),
+        })
+    }
+
+    /// Reserves a name and an address for a machine being added; says which is taken by another
+    /// add going on.
+    pub fn reserve(self: &Arc<Self>, name: &str, target: &Target) -> Result<Reservation, String> {
+        let keys = [
+            format!("name {name}"),
+            format!(
+                "address {}:{}",
+                target.host.to_ascii_lowercase(),
+                target.port
+            ),
+        ];
+        let mut adding = self.adding.lock().unwrap();
+        if adding.contains(&keys[0]) {
+            return Err(format!("a machine called {name} is being added already"));
+        }
+        if adding.contains(&keys[1]) {
+            return Err(format!(
+                "{target} is being added already: a machine can be added once"
+            ));
+        }
+        adding.extend(keys.iter().cloned());
+        Ok(Reservation {
+            machines: Arc::clone(self),
+            keys,
         })
     }
 
@@ -243,21 +290,53 @@ impl Machines {
         tokio::spawn(Arc::clone(self).supervise(machine, primary));
     }
 
-    /// Stops keeping it connected, and forgets it.
-    pub async fn remove(&self, name: &str) {
+    /// Stops keeping it connected, and forgets it. The env file (with this package's key) is
+    /// deleted from the machine: on its connection, or, when it isn't connected, on one made for
+    /// that with `credentials` (not when its host key changed: that may not be the machine).
+    /// Says whether the env file is gone.
+    pub async fn remove(&self, name: &str, credentials: Option<Credentials>) -> bool {
         let Some(machine) = self.all.lock().unwrap().remove(name) else {
-            return;
+            return true;
         };
-        // The key is the package's: it doesn't stay on a machine that's not used any more.
-        if let (Some(info), Ok((channel, _lease))) = (machine.info(), machine.channel().await) {
-            let command = format!(
-                "rm -f {} {}",
-                quote(&info.env_file()),
-                quote(&info.forward_file())
-            );
-            let _ = ssh::run(channel, &command, b"", SCRIPT_TIMEOUT).await;
-        }
+        let cleaned = match machine.health() {
+            Health::Ready => match machine.channel().await {
+                Ok((channel, _lease)) => forget(channel).await,
+                Err(_) => false,
+            },
+            Health::HostKeyChanged { .. } => false,
+            Health::Connecting | Health::Unavailable(_) => match credentials {
+                Some(credentials) => self.forget_once(&machine, credentials).await,
+                None => false,
+            },
+        };
         machine.stop.send_replace(true);
+        if !cleaned {
+            tracing::warn!(
+                machine = name,
+                "couldn't delete the env file from the machine as it was removed"
+            );
+        }
+        cleaned
+    }
+
+    /// Connects once to a machine that isn't connected, to delete the env file from it.
+    async fn forget_once(&self, machine: &Machine, credentials: Credentials) -> bool {
+        let record = machine.record.lock().unwrap().clone();
+        let Ok(host_key) = ssh::parse_key(&record.host_key) else {
+            return false;
+        };
+        let Ok(secret) = self.secret(credentials).await else {
+            return false;
+        };
+        let Ok(connection) = ssh::connect(&target(&record), &host_key, &secret, None).await else {
+            return false;
+        };
+        let cleaned = match connection.open().await {
+            Ok(channel) => forget(channel).await,
+            Err(_) => false,
+        };
+        connection.disconnect().await;
+        cleaned
     }
 
     /// The credentials a machine signs in with: stored here, or read from the vault.
@@ -665,38 +744,57 @@ fn env_file(access: &Access) -> String {
     )
 }
 
-/// Run as the SSH user with bash: checks root or sudo, writes the env file, adds the line that
-/// sources it to the profiles, and says what it found as `key=value` lines.
-fn prepare_script(access: &Access) -> String {
+/// Run as the SSH user with bash, first, changing nothing: checks root or sudo, and says what it
+/// found as `key=value` lines.
+const PROBE_SCRIPT: &str = r#"set -u
+uid=$(id -u)
+if [ "$uid" != 0 ] && ! sudo -n true 2>/dev/null; then echo "error=sudo"; exit 0; fi
+echo "home=$HOME"
+echo "uid=$uid"
+if [ -r /etc/os-release ]; then (. /etc/os-release; echo "os=${PRETTY_NAME:-}"); fi
+if [ "$uid" != 0 ]; then
+  for server in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do
+    if [ -x "$server" ]; then echo "sftp=$server"; break; fi
+  done
+fi
+"#;
+
+/// Run last, once everything else passed: writes the env file (through a file of its own, as
+/// another connection may write it at the same time) and adds the line that sources it to the
+/// profiles. Prints `written` when the env file is there.
+fn install_script(access: &Access) -> String {
     let env = env_file(access);
     format!(
         r#"set -u
-uid=$(id -u)
-if [ "$uid" != 0 ] && ! sudo -n true 2>/dev/null; then echo "error=sudo"; exit 0; fi
 dir="$HOME/.config/brxsys"
-if ! (umask 077 && mkdir -p "$dir" && cat > "$dir/env.new" <<'BRXSYS_ENV_END'
+new="$dir/env.$$"
+if ! (umask 077 && mkdir -p "$dir" && cat > "$new" <<'BRXSYS_ENV_END'
 {env}BRXSYS_ENV_END
-chmod 600 "$dir/env.new" && mv -f "$dir/env.new" "$dir/env"); then echo "error=env"; exit 0; fi
+chmod 600 "$new" && mv -f "$new" "$dir/env"); then rm -f "$new"; exit 0; fi
+echo written
 for profile in "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zprofile"; do
   if [ "$profile" != "$HOME/.profile" ] && [ ! -e "$profile" ]; then continue; fi
   if ! grep -qF '{PROFILE_MARK}' "$profile" 2>/dev/null; then
     printf '\n%s\n%s\n' '{PROFILE_MARK}' 'if [ -r "$HOME/{ENV_FILE}" ]; then . "$HOME/{ENV_FILE}"; fi' >> "$profile" || echo "warning=$profile"
   fi
 done
-echo "home=$HOME"
-echo "uid=$uid"
-if [ -r /etc/os-release ]; then (. /etc/os-release; echo "os=${{PRETTY_NAME:-}}"); fi
-if [ "$uid" != 0 ]; then
-  for server in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do
-    if [ -x "$server" ]; then echo "sftp=$server"; break; fi
-  done
-fi
 "#
     )
 }
 
-/// What `prepare_script` found, or why the machine can't work.
-fn parse_prepare(output: &str, user: &str) -> Result<Info, String> {
+/// Deletes what this package leaves in the SSH user's home: the env file (with its key), the
+/// forward's marker, and their directory if that's empty then.
+const FORGET_SCRIPT: &str = r#"dir="$HOME/.config/brxsys"; rm -f "$dir/env" "$dir/forward" && { rmdir "$dir" 2>/dev/null; true; }"#;
+
+/// Runs `FORGET_SCRIPT` on the channel: whether it worked.
+async fn forget(channel: Channel<Msg>) -> bool {
+    ssh::run(channel, FORGET_SCRIPT, b"", SCRIPT_TIMEOUT)
+        .await
+        .is_ok_and(|output| output.code == Some(0))
+}
+
+/// What `PROBE_SCRIPT` found, or why the machine can't work.
+fn parse_probe(output: &str, user: &str) -> Result<Info, String> {
     let mut info = Info::default();
     for line in output.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -708,11 +806,6 @@ fn parse_prepare(output: &str, user: &str) -> Result<Info, String> {
                     "{user} isn't root and can't use sudo without a password: the machine has to \
                      work like a VM (installing packages, Docker), so use root or give {user} \
                      passwordless sudo"
-                ));
-            }
-            "error" => {
-                return Err(format!(
-                    "couldn't write the env file ~/{ENV_FILE} on the machine"
                 ));
             }
             "home" => info.home = value.to_owned(),
@@ -754,7 +847,7 @@ done
 
 /// Marks the forward as this machine's (the sshd process the commands of this connection run
 /// under holds it), then checks `BRX_URL` from the machine, with curl or bash's `/dev/tcp`:
-/// prints the HTTP status.
+/// prints the HTTP status. The env file isn't written yet: the health check needs no key.
 fn brx_url_script(info: &Info, id: &str) -> String {
     format!(
         r#"sshd=$PPID
@@ -762,17 +855,19 @@ while [ "${{sshd:-0}}" -gt 1 ]; do
   case "$(cat /proc/$sshd/comm 2>/dev/null)" in sshd*) break ;; esac
   sshd=$(awk '{{print $4}}' /proc/$sshd/stat 2>/dev/null)
 done
-(umask 077; printf '%s %s\n' {id} "$sshd" > {forward})
-. {env}
+(umask 077; mkdir -p {dir} && printf '%s %s\n' {id} "$sshd" > {forward})
 if command -v curl >/dev/null 2>&1; then
-  curl -sS -m 10 -o /dev/null -w 'status=%{{http_code}}\n' "$BRX_URL/api/health" 2>&1
+  curl -sS -m 10 -o /dev/null -w 'status=%{{http_code}}\n' http://127.0.0.1:{FORWARD_PORT}/api/health 2>&1
 else
   exec 3<>/dev/tcp/127.0.0.1/{FORWARD_PORT} || exit 0
   printf 'GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3
   read -r -t 10 version code rest <&3 && echo "status=$code"
 fi
 "#,
-        env = quote(&info.env_file()),
+        dir = quote(&format!(
+            "{}/.config/brxsys",
+            info.home.trim_end_matches('/')
+        )),
         forward = quote(&info.forward_file()),
         id = quote(id),
     )
@@ -794,8 +889,10 @@ async fn check(
     target: &Target,
     access: &Access,
 ) -> Result<Info, String> {
-    let output = script(connection, &prepare_script(access)).await?;
-    let info = parse_prepare(&output.stdout, &target.username).map_err(|err| {
+    // Nothing is written on the machine until the forward is taken: a machine that's refused,
+    // e.g. one that's added already elsewhere, keeps what it has.
+    let output = script(connection, PROBE_SCRIPT).await?;
+    let info = parse_probe(&output.stdout, &target.username).map_err(|err| {
         if output.stderr.trim().is_empty() {
             err
         } else {
@@ -841,7 +938,31 @@ async fn check(
         }
     }
 
-    let reached = script(connection, &brx_url_script(&info, id)).await?;
+    let finished = finish(connection, id, access, &info).await;
+    if finished.is_err() {
+        // Refused after all: the forward's marker goes, and the directory if it was made for it.
+        let command = format!(
+            "rm -f {}; rmdir {} 2>/dev/null; true",
+            quote(&info.forward_file()),
+            quote(&format!(
+                "{}/.config/brxsys",
+                info.home.trim_end_matches('/')
+            ))
+        );
+        let _ = script(connection, &command).await;
+    }
+    finished.map(|()| info)
+}
+
+/// The last checks of a connection that holds the forward: `BRX_URL` reaches the system, and the
+/// env file is written.
+async fn finish(
+    connection: &Connection,
+    id: &str,
+    access: &Access,
+    info: &Info,
+) -> Result<(), String> {
+    let reached = script(connection, &brx_url_script(info, id)).await?;
     let status = reached
         .stdout
         .lines()
@@ -863,7 +984,19 @@ async fn check(
             }
         ));
     }
-    Ok(info)
+    let installed = script(connection, &install_script(access)).await?;
+    if !installed.stdout.lines().any(|line| line == "written") {
+        let detail = installed.stderr.trim();
+        return Err(format!(
+            "couldn't write the env file ~/{ENV_FILE} on the machine{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -885,12 +1018,12 @@ mod tests {
         )));
         assert!(env.contains(r"export BRX_API_KEY='bxp_it'\''s'"));
         // The script carries it in a quoted here-document, so nothing in it is expanded.
-        assert!(prepare_script(&access()).contains("<<'BRXSYS_ENV_END'\n# Written"));
+        assert!(install_script(&access()).contains("<<'BRXSYS_ENV_END'\n# Written"));
     }
 
     #[test]
     fn reads_what_the_checks_found() {
-        let info = parse_prepare(
+        let info = parse_probe(
             "home=/home/dev\nuid=1000\nos=Debian GNU/Linux 13 (trixie)\nsftp=/usr/lib/openssh/sftp-server\n",
             "dev",
         )
@@ -900,12 +1033,12 @@ mod tests {
         assert_eq!(info.os.as_deref(), Some("Debian GNU/Linux 13 (trixie)"));
         assert_eq!(info.sudo(), "sudo -n -H ");
 
-        let root = parse_prepare("home=/root\nuid=0\nos=\n", "root").unwrap();
+        let root = parse_probe("home=/root\nuid=0\nos=\n", "root").unwrap();
         assert!(root.root && root.os.is_none() && root.sudo().is_empty());
 
-        let refused = parse_prepare("error=sudo\n", "dev").unwrap_err();
+        let refused = parse_probe("error=sudo\n", "dev").unwrap_err();
         assert!(refused.contains("passwordless sudo"), "{refused}");
-        assert!(parse_prepare("", "dev").is_err());
+        assert!(parse_probe("", "dev").is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ type Message =
   | { type: 'brxsys-environment:deleted'; name: string }
 
 /** Whether the page is in a frame (the core's page) rather than opened on its own. */
-const framed = window.parent !== window
+export const framed = window.parent !== window
 
 export function tellCore(message: Message) {
   if (framed) window.parent.postMessage(message, window.location.origin)

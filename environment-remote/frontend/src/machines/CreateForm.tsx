@@ -1,8 +1,8 @@
 import { Banner, Button, Checkbox, Chip, ChipGroup, Field, Input, Select, Textarea } from '@brxsys/ui-kit'
 import { KeyRound } from '@brxsys/ui-kit/icons'
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { api, errorMessage } from '../api'
-import { reportHeight, tellCore } from '../messages'
+import { framed, reportHeight, tellCore } from '../messages'
 import { VAULT_FIELDS, type Auth, type HostKey, type VaultView } from './machine'
 
 /** As the provider API's `valid_name`: the backend (and the core) check it too. */
@@ -15,8 +15,8 @@ type Where = { host: string; port: number }
  * The form that adds a machine (`/create`): step 2 of the environment core's *New environment*
  * modal, in its iframe. The user gives where the machine is, accepts the host key it shows, and
  * gives the credentials; the backend then checks everything the machine needs to work fully
- * before it's added, and says what failed if it can't be. The modal has its own Cancel, and this
- * form one too for when it's opened on its own.
+ * before it's added, and says what failed if it can't be, by the buttons. The modal has its own
+ * Cancel: this form shows one only when it's opened on its own.
  */
 export function CreateForm() {
   const [name, setName] = useState('')
@@ -33,8 +33,13 @@ export function CreateForm() {
   const [vault, setVault] = useState<VaultView | null>(null)
   const [busy, setBusy] = useState<'scan' | 'add' | null>(null)
   const [error, setError] = useState<{ title: string; message: string } | null>(null)
+  const errorRef = useRef<HTMLDivElement>(null)
 
   useEffect(reportHeight, [])
+  // The error is by the buttons, which may be below what the core's modal shows.
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [error])
   useEffect(() => {
     // Without the vault, credentials are kept here; the form works the same.
     api<VaultView>('vault').then(setVault, () => setVault(null))
@@ -109,7 +114,6 @@ export function CreateForm() {
 
   return (
     <form className="create-form" onSubmit={(event) => void submit(event)}>
-      {error && <Banner title={error.title}>{error.message}</Banner>}
       <Field label="Name" hint={nameError ? undefined : 'Lowercase letters, digits and dashes.'} error={nameError}>
         <Input
           value={name}
@@ -257,14 +261,17 @@ export function CreateForm() {
           Checking the machine: signing in, sudo, the forward for BRX_URL, and BRX_URL reaching brx…
         </p>
       )}
+      {error && (
+        <div ref={errorRef} role="alert">
+          <Banner title={error.title}>{error.message}</Banner>
+        </div>
+      )}
       <div className="create-form-actions">
-        <Button
-          variant="ghost"
-          disabled={busy === 'add'}
-          onClick={() => tellCore({ type: 'brxsys-environment:cancel' })}
-        >
-          Cancel
-        </Button>
+        {!framed && (
+          <Button variant="ghost" disabled={busy === 'add'} onClick={() => window.history.back()}>
+            Cancel
+          </Button>
+        )}
         {key ? (
           <Button variant="primary" type="submit" loading={busy === 'add'} disabled={!trusted || !credentialsReady}>
             Add machine

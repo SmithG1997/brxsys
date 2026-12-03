@@ -6,7 +6,10 @@
 //!
 //! The shell's prompt is a marker with the last exit code, so the output of a command ends where
 //! the marker comes. A command is written to a script on the machine and sourced, so it can be any
-//! length and span lines, and bash sees it as one command. Commands may outlast a call: the output
+//! length and span lines, and bash sees it as one command. The script goes in through the shell
+//! itself (base64 in a here-document), not a channel of its own: a call never needs a second
+//! channel while its shell holds one, so shells that use up every channel the machine allows can't
+//! wedge each other. Commands may outlast a call: the output
 //! is kept until the next call takes it. When the connection drops, the shells on it end, and say
 //! so on their next call.
 
@@ -73,8 +76,6 @@ struct Shell {
     /// Its prompt, between two `\x1e`: `BRX-<token>:<exit code>`.
     marker: String,
     script: String,
-    /// What writes a command to the script, as root.
-    writer: String,
     reader: JoinHandle<()>,
 }
 
@@ -172,9 +173,13 @@ impl Shells {
             .unwrap()
             .iter()
             .filter(|(key, _)| key.session == session && key.environment == environment)
-            .map(|(key, shell)| {
+            .filter_map(|(key, shell)| {
+                // One that ended is gone: its next call says so, and opens a new one.
                 let state = shell.state.lock().unwrap();
-                (key.name.clone(), state.running && state.ended.is_none())
+                state
+                    .ended
+                    .is_none()
+                    .then(|| (key.name.clone(), state.running))
             })
             .collect();
         shells.sort();
@@ -213,12 +218,15 @@ impl Shells {
         let shell = match shell {
             Some(shell) => shell,
             None => {
+                // Shells that ended (their machine dropped or was removed) don't count.
                 let open = self
                     .shells
                     .lock()
                     .unwrap()
-                    .keys()
-                    .filter(|other| other.session == key.session)
+                    .iter()
+                    .filter(|(other, shell)| {
+                        other.session == key.session && shell.ended().is_none()
+                    })
                     .count();
                 if open >= MAX_SHELLS_PER_SESSION {
                     return Err(format!(
@@ -243,16 +251,6 @@ impl Shells {
                 key.name
             ));
         }
-        let (channel, _lease) = machine.channel().await?;
-        let written = ssh::run(channel, &shell.writer, command.as_bytes(), START_TIMEOUT)
-            .await
-            .map_err(|err| format!("couldn't hand the command to the shell: {err}"))?;
-        if written.code != Some(0) {
-            return Err(format!(
-                "couldn't hand the command to the shell: {}",
-                written.stderr.trim()
-            ));
-        }
         {
             let mut state = shell.state.lock().unwrap();
             state.output.clear();
@@ -260,7 +258,9 @@ impl Shells {
             state.running = true;
             state.exit = None;
         }
-        shell.write(format!(". {}\n", shell.script)).await?;
+        shell
+            .write(hand_over(&shell.script, &shell.marker, command))
+            .await?;
         let mut report = shell.wait(timeout).await;
         report.replaced = replaced;
         Ok(report)
@@ -288,6 +288,22 @@ impl Shells {
             shell.write("\x03".to_owned()).await?;
         }
         Ok(shell.wait(timeout).await)
+    }
+
+    /// Closes every session's shells in an environment, which is gone.
+    pub async fn forget(&self, environment: &str) {
+        let closing: Vec<_> = {
+            let mut all = self.shells.lock().unwrap();
+            let keys: Vec<_> = all
+                .keys()
+                .filter(|key| key.environment == environment)
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|key| all.remove(key)).collect()
+        };
+        for shell in closing {
+            shell.close().await;
+        }
     }
 
     pub async fn close(&self, key: &Key) -> Result<(), String> {
@@ -320,11 +336,6 @@ impl Shell {
         let marker = format!("BRX-{token}");
         let script = format!("{script_dir}/{token}.sh");
         let command = machine.shell_command(false)?;
-        let writer = format!(
-            "{}sh -c 'umask 077; cat > \"$1\"' brxsys {}",
-            machine.sudo()?,
-            quote(&script)
-        );
         let (mut channel, lease) = machine.channel().await?;
         // A login shell for root, without line editing so the terminal's echo can be turned off.
         // Programs see a plain terminal: no colours, pagers or prompts.
@@ -380,13 +391,12 @@ impl Shell {
             changed,
             marker,
             script,
-            writer,
             reader,
         };
 
         // Quiet, with the marker as its prompt; the first marker says it's ready.
         let setup = format!(
-            "stty -echo; unset PROMPT_COMMAND; PS1=''; PS2=''; \
+            "stty -echo; set +o history; unset PROMPT_COMMAND; PS1=''; PS2=''; \
              export TERM=dumb LANG=C.UTF-8 NO_COLOR=1 PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER= \
              DEBIAN_FRONTEND=noninteractive; \
              PROMPT_COMMAND='printf \"\\036{}:%d\\036\" $?'; \
@@ -477,6 +487,44 @@ impl Shell {
         let _ = self.input.lock().await.close().await;
         self.reader.abort();
     }
+}
+
+/// What the shell is sent to run a command: it writes the command to its script and sources it,
+/// as one line plus a here-document. The command goes as base64, in short lines, so the terminal
+/// takes it whatever it holds (control characters, long lines, a line like the delimiter).
+fn hand_over(script: &str, marker: &str, command: &str) -> String {
+    let script = quote(script);
+    let end = format!("{marker}-END");
+    let mut text = format!("(umask 077; base64 -d > {script}) <<'{end}' && . {script}\n");
+    let encoded = base64(command.as_bytes());
+    for line in encoded.as_bytes().chunks(76) {
+        text.push_str(std::str::from_utf8(line).unwrap_or_default());
+        text.push('\n');
+    }
+    text.push_str(&end);
+    text.push('\n');
+    text
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// Takes output from the shell: finds the markers, which end commands.
@@ -630,6 +678,27 @@ mod tests {
         let shown = show(&state.output, state.dropped);
         assert!(shown.contains("bytes left out"));
         assert!(shown.len() < SHOW_HEAD + SHOW_TAIL + 100);
+    }
+
+    #[test]
+    fn hands_commands_over_as_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"\x03\xff\n"), "A/8K");
+        let text = hand_over("/run/s/t.sh", "BRX-t", &"x".repeat(100));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "(umask 077; base64 -d > '/run/s/t.sh') <<'BRX-t-END' && . '/run/s/t.sh'"
+        );
+        assert_eq!(lines.last(), Some(&"BRX-t-END"));
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.len() <= 76 || line.starts_with('('))
+        );
     }
 
     #[test]

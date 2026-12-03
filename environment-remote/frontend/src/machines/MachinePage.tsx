@@ -184,7 +184,7 @@ export function MachinePage({ name, tab }: { name: string; tab: MachineTab }) {
         icon={<Trash2 />}
         tone="rose"
         title={`Remove ${name}?`}
-        description="Its connections close, and its env file (with this package's key) is deleted from it. The machine itself stays as it is, and can be added again."
+        description={removeNote(machine)}
         actions={
           <>
             <Button variant="ghost" disabled={busy !== null} onClick={() => setRemoving(false)}>
@@ -198,6 +198,20 @@ export function MachinePage({ name, tab }: { name: string; tab: MachineTab }) {
       />
     </Container>
   )
+}
+
+/** What removing the machine leaves on it: the env file with this package's key goes, unless the
+ * machine can't be reached for that (or mustn't be, with its host key changed). */
+function removeNote(machine: Machine | null): string {
+  const envFile = machine?.env_file ?? '~/.config/brxsys/env'
+  const stays = 'The machine itself stays as it is, and can be added again.'
+  if (machine?.status === 'ready') {
+    return `Its shells and connections close, and its env file (with this package's key) is deleted from it. ${stays}`
+  }
+  if (machine?.status === 'host_key_changed') {
+    return `With its host key changed, it isn't connected to, so its env file ${envFile} (with this package's key) stays on it: delete it there yourself. ${stays}`
+  }
+  return `It isn't connected: removing it tries once to connect and delete its env file ${envFile} (with this package's key). If that fails, the file stays: delete it there yourself. Programs started on it keep running. ${stays}`
 }
 
 function Overview({ machine }: { machine: Machine }) {

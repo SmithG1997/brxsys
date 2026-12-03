@@ -196,6 +196,12 @@ async fn create(
         }
         _ => {}
     }
+    // Held until it's added or refused: a second add of the same name or machine meanwhile is
+    // refused for that, rather than failing on the first one's forward.
+    let _adding = state
+        .machines
+        .reserve(&name, &target)
+        .map_err(ApiError::Conflict)?;
     if state.machines.get(&name).is_some()
         || state
             .store
@@ -345,8 +351,9 @@ async fn show(
     Ok(Json(view(&*find(&state, &name)?)))
 }
 
-/// Forgets the machine: its connections close, and its env file (with this package's key) is
-/// deleted from it if it's connected. The machine itself stays as it is.
+/// Forgets the machine: its shells and connections close, and its env file (with this package's
+/// key) is deleted from it, connecting once for that if it isn't connected (see
+/// `Machines::remove`). The machine itself stays as it is.
 async fn remove(
     _user: User,
     State(state): State<AppState>,
@@ -354,13 +361,15 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     let machine = find(&state, &name)?;
     let id = machine.record.lock().unwrap().id.clone();
+    let credentials = state.store.credentials(&id).await.ok();
     state
         .store
         .delete(&id)
         .await
         .map_err(ApiError::Unavailable)?;
-    state.machines.remove(&name).await;
-    tracing::info!(name, "removed a machine");
+    state.shells.forget(&name).await;
+    let cleaned = state.machines.remove(&name, credentials).await;
+    tracing::info!(name, cleaned, "removed a machine");
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -393,6 +393,11 @@ async fn file_write(
 ) -> Result<StatusCode, ApiError> {
     let machine = ready(&state, &write.environment)?;
     let path = absolute(&write.path)?;
+    if path.ends_with('/') {
+        return Err(ApiError::BadRequest(format!(
+            "{path} ends with a slash: give the path of a file"
+        )));
+    }
     if write.content.len() as u64 > MAX_FILE_BYTES {
         return Err(ApiError::BadRequest(format!(
             "that's more than {MAX_FILE_BYTES} bytes"
@@ -455,9 +460,13 @@ async fn make_parents(sftp: &SftpSession, path: &str) -> Result<(), ApiError> {
         }
     }
     for dir in missing.into_iter().rev() {
-        sftp.create_dir(dir)
-            .await
-            .map_err(|err| sftp_failed("make the directory", dir, err))?;
+        if let Err(err) = sftp.create_dir(dir).await {
+            // Another write may have made it meanwhile: SFTP says only "failure" then.
+            match sftp.metadata(dir).await {
+                Ok(meta) if meta.is_dir() => continue,
+                _ => return Err(sftp_failed("make the directory", dir, err)),
+            }
+        }
         let mut mode = FileAttributes::empty();
         mode.permissions = Some(0o755);
         sftp.set_metadata(dir, mode)
