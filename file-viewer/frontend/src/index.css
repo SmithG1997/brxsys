@@ -1,0 +1,346 @@
+/* The viewer's layout. Tokens, base styles and components come from @brxsys/ui-kit. */
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  overflow: hidden;
+}
+
+.fv-home {
+  padding-top: 48px;
+}
+
+/* The whole frame: the bar on top, the file under it. */
+.fv {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bx-bg);
+}
+
+.fv-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 58px;
+  padding: 8px 12px 8px 16px;
+  padding-top: max(8px, env(safe-area-inset-top));
+  border-bottom: 1px solid var(--bx-line);
+  background: var(--bx-surface);
+}
+
+/* The shell draws its × over the top right corner of a modal. */
+.fv--modal .fv-bar {
+  padding-right: 60px;
+  padding-right: calc(60px + env(safe-area-inset-right));
+}
+
+.fv-title {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fv-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fv-size {
+  flex: none;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+.fv-nav,
+.fv-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.fv-count {
+  min-width: 3.5em;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.fv-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+a.fv-action {
+  text-decoration: none;
+}
+
+.fv-bar-error {
+  flex: none;
+  margin: 0;
+  padding: 6px 16px;
+  background: var(--bx-rose-soft);
+  color: var(--bx-rose);
+  font-size: var(--bx-text-small);
+}
+
+.fv-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.fv-view {
+  position: absolute;
+  inset: 0;
+}
+
+.fv-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  padding: 16px;
+  overflow: auto;
+}
+
+.fv-muted {
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+/* A floating bar of tools at the bottom: zoom, pages. */
+.fv-toolbar {
+  position: absolute;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  transform: translateX(-50%);
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-pill);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow-overlay);
+}
+
+.fv-zoom {
+  min-width: 3.6em;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.fv-page-count {
+  min-width: 4.5em;
+  padding: 0 4px;
+}
+
+/* Image: gestures are the viewer's, not the browser's. */
+.fv-image,
+.fv-image-stage {
+  position: absolute;
+  inset: 0;
+}
+
+.fv-image-stage {
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.fv-image-stage--dragging {
+  cursor: grabbing;
+}
+
+.fv-image-img {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  max-height: none;
+  transform-origin: 0 0;
+  visibility: hidden;
+  will-change: transform;
+  /* A checkerboard under transparent images. */
+  background: repeating-conic-gradient(var(--bx-surface-2) 0 25%, var(--bx-surface) 0 50%) 0 0 / 16px 16px;
+}
+
+.fv-image--ready {
+  visibility: visible;
+}
+
+/* Video and audio. */
+.fv-video {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  background: #000;
+}
+
+.fv-video-player {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.fv-audio-icon {
+  width: 56px;
+  height: 56px;
+  color: var(--bx-accent);
+}
+
+.fv-audio-player {
+  width: min(480px, 100%);
+}
+
+/* PDF: pages in a column, scrolling in the stage. */
+.fv-pdf {
+  position: absolute;
+  inset: 0;
+}
+
+.fv-pdf-pages {
+  height: 100%;
+  overflow: auto;
+  padding: 16px 16px 80px;
+  background: var(--bx-surface-3);
+  outline: none;
+}
+
+.fv-pdf-page {
+  position: relative;
+  margin: 0 auto 16px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: var(--bx-shadow);
+}
+
+.fv-pdf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Text. */
+.fv-text {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.fv-text-tools {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--bx-line);
+  background: var(--bx-surface);
+}
+
+.fv-text-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 0 24px;
+  background: var(--bx-surface);
+  font-family: var(--bx-font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.fv-text-block {
+  width: max-content;
+  min-width: 100%;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px;
+}
+
+.fv-text-body--wrap .fv-text-block {
+  width: auto;
+}
+
+.fv-line {
+  display: flex;
+  /* Empty lines keep their height. */
+  min-height: 1.55em;
+}
+
+.fv-line-number {
+  position: sticky;
+  left: 0;
+  flex: none;
+  width: var(--fv-gutter, 5ch);
+  padding-right: 1ch;
+  background: var(--bx-surface);
+  color: var(--bx-text-3);
+  text-align: right;
+  user-select: none;
+}
+
+.fv-line-text {
+  padding-right: 16px;
+  white-space: pre;
+}
+
+.fv-text-body--wrap .fv-line-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* Other files. */
+.fv-other {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: min(360px, 100%);
+  text-align: center;
+}
+
+.fv-other .bx-description-list {
+  width: 100%;
+  text-align: left;
+}
+
+.fv-other-name {
+  max-width: 100%;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* Phones: the labels of the bar's buttons go, their icons stay. */
+@media (width < 640px) {
+  .fv-bar {
+    padding-left: 12px;
+  }
+
+  .fv-action-label {
+    display: none;
+  }
+
+  /* Name over size; stretched, so a long name is cut to the width. */
+  .fv-title {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+}
