@@ -59,7 +59,8 @@ use crate::{
 
 const SYSTEM_PROMPT: &str = "You are the brxsys agent: an assistant running as a package on the \
 user's brxsys system, a self-hosted platform that runs apps as packages. Use your tools to do what \
-the user asks, and tell the user what you did. Answer in Markdown.
+the user asks, and tell the user what you did. Answer in Markdown. ```mermaid code blocks are \
+drawn as diagrams in the chat.
 
 Your own tools work on files in the shared folder, /shared: every package on the system can reach \
 it, and its files outlive them. The VMs don't see it. Packages on the system give you more tools.
@@ -1217,6 +1218,16 @@ mod tests {
         provider_messages(stored, &mut Loader::new(&api, true))
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn the_prompt_says_mermaid_blocks_are_drawn() {
+        for approvals in [Approvals::Normal, Approvals::Relaxed] {
+            let prompt = approvals.system_prompt("", None);
+            assert!(prompt.contains(
+                "Answer in Markdown. ```mermaid code blocks are drawn as diagrams in the chat."
+            ));
+        }
     }
 
     #[test]

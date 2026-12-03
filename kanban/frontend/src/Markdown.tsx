@@ -1,3 +1,4 @@
+import { MermaidBlock, mermaidSource } from '@brxsys/ui-kit'
 import { Paperclip } from '@brxsys/ui-kit/icons'
 import { useEffect, useState, type ComponentProps } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
@@ -64,7 +65,12 @@ function Link({ href, children }: ComponentProps<'a'>) {
 const components: Components = {
   a: ({ node: _node, ...props }) => <Link {...props} />,
   img: ({ node: _node, src, alt }) => <Image src={typeof src === 'string' ? src : undefined} alt={alt} />,
-  pre: ({ node: _node, ...props }) => <pre {...props} className="bx-code-block" />,
+  // A ```mermaid block is drawn as a diagram.
+  pre: ({ node, ...props }) => {
+    const source = mermaidSource(node)
+    if (source !== null) return <MermaidBlock source={source} />
+    return <pre {...props} className="bx-code-block" />
+  },
 }
 
 /** Markdown with GitHub's extensions (tables, task lists, strikethrough). */
