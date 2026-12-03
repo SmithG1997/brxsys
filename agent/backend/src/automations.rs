@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AppState,
+    AppState, attachments,
     error::ApiError,
     folders,
     providers::Provider,
@@ -266,7 +266,11 @@ async fn status(
 struct Message {
     /// The system's id of the user whose session it is.
     user: i64,
+    #[serde(default)]
     text: String,
+    /// Ids of files in the system's file store attached to it, as with the user's own messages.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// Sends a message to the session as the user, marked as the calling package's, and starts the
@@ -279,6 +283,7 @@ async fn send(
     Json(body): Json<Message>,
 ) -> Result<StatusCode, ApiError> {
     let user = caller.acting_as(body.user)?;
+    sessions::check_message(&body.text, body.files.len())?;
     let model = sessions::model_of(&state.db, user, id).await?;
     if model.provider.is_none() || model.model.is_none() {
         return Err(ApiError::Conflict(
@@ -287,9 +292,9 @@ async fn send(
     }
     // A call with a user's token (a dev setup) names no package.
     let package = caller.package.as_deref().unwrap_or_default();
-    let events =
-        sessions::start_turn(&state, user, id, &body.text, Vec::new(), model, Some(package))
-            .await?;
+    let files = attachments::resolve(state.tools.api(), &body.files).await?;
+    let events = sessions::start_turn(&state, user, id, &body.text, files, model, Some(package))
+        .await?;
     tokio::spawn(events.for_each(|_| async {}));
     tracing::info!(
         session = id,

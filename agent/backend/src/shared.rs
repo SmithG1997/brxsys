@@ -398,12 +398,21 @@ impl Shared {
         if input.id.is_empty() || !input.id.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(format!("{:?} isn't a file id", input.id));
         }
-        // Checked before downloading, so a call that can't save doesn't download, and again
-        // before writing.
         let SaveInput { id, path, overwrite } = input;
+        // A path naming a directory (`/shared/new/`, `/shared/new/.`) would otherwise save a file
+        // named after it.
+        if path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..") {
+            return Err(format!("{path} names a directory: give the path of a file"));
+        }
         let shared = self.clone();
         let target = path.clone();
-        blocking(move || shared.save_target(&target, overwrite).map(drop)).await?;
+        // Checked before downloading, so a call that can't save doesn't download, and again
+        // before writing. Said back as it's saved, `//shared/./x` as `/shared/x`.
+        let path = blocking(move || {
+            let local = shared.save_target(&target, overwrite)?;
+            Ok(shared.shown(&local))
+        })
+        .await?;
         let bytes = download(api, &id).await?;
         let shared = self.clone();
         let len = bytes.len() as u64;
@@ -502,6 +511,12 @@ impl Shared {
             return Err(format!("{path} leads out of {SHARED} through a link"));
         }
         Ok(local)
+    }
+
+    /// How a path `resolve` gave is shown: from `/shared`, without `.`, `..` or doubled slashes.
+    fn shown(&self, local: &Path) -> String {
+        let rest = local.strip_prefix(&self.root).unwrap_or(Path::new(""));
+        Path::new(SHARED).join(rest).to_string_lossy().into_owned()
     }
 
     /// A path that changes what it names, which mustn't be the shared folder itself.
@@ -1329,6 +1344,10 @@ mod tests {
         assert!(!output.is_error, "{output:?}");
         assert_eq!(fs::read(shared.root.join("in/a/report.doc")).unwrap(), b"v2");
 
+        // Said back without doubled slashes or dots.
+        let output = save(json!({"id": first, "path": "//shared/./in/../in/b.doc"})).await;
+        assert_eq!(text(&output), format!("saved file {first} to /shared/in/b.doc (9 B)"));
+
         // What isn't saved.
         fs::write(dir.path().join("secret"), "x").unwrap();
         symlink(dir.path(), shared.root.join("out")).unwrap();
@@ -1344,6 +1363,8 @@ mod tests {
             (json!({"id": first, "path": "/shared/dangling"}), "link to nothing"),
             (json!({"id": first, "path": "/shared", "overwrite": true}), "is a directory"),
             (json!({"id": first, "path": "relative"}), "isn't an absolute path"),
+            (json!({"id": first, "path": "/shared/newdir/"}), "names a directory"),
+            (json!({"id": first, "path": "/shared/newdir/."}), "names a directory"),
             (json!({"id": first}), "missing field `path`"),
             (json!({"id": first, "path": "/shared/y", "name": "y"}), "unknown field `name`"),
         ] {
@@ -1354,6 +1375,7 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("secret")).unwrap(), b"x");
         assert!(!dir.path().join("nothing").exists());
         assert!(!shared.root.join("x").exists());
+        assert!(!shared.root.join("newdir").exists());
 
         // Too big for the tools.
         let big = vec![0; MAX_SHARE_BYTES as usize + 1];

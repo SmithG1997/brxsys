@@ -560,10 +560,13 @@ body,
   border-radius: 22px;
 }
 
+/* A whole row of the composer, reaching into its left padding. min-width: 0 keeps the chips' long
+ * names from sizing it wider than the composer, so they wrap and ellipsise inside it. */
 .chat-attachments {
   display: flex;
-  flex-basis: 100%;
+  flex: 1 1 100%;
   flex-wrap: wrap;
+  min-width: 0;
   gap: 6px;
   margin: 2px 0 0 -14px;
   padding: 0;
@@ -2347,6 +2350,13 @@ body,
   .tree-input,
   .chat-composer-input {
     font-size: 16px;
+  }
+}
+
+/* Narrow phones: with the attach, settings and send buttons in its row, the text keeps more room. */
+@media (width < 400px) {
+  .chat-composer {
+    gap: 4px;
   }
 }
 

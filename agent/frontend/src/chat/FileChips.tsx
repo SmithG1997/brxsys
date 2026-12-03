@@ -46,6 +46,16 @@ export function AttachmentChips({ items, onRemove }: { items: Attachment[]; onRe
             onPointerDown={(event) => event.preventDefault()}
             onClick={(event) => {
               event.stopPropagation()
+              // From the keyboard (no clicks counted), focus goes on to the next chip's ×, the
+              // previous one's, or the text, instead of being lost with the removed button.
+              if (event.detail === 0) {
+                const chip = event.currentTarget.closest('li')
+                const next = chip?.nextElementSibling ?? chip?.previousElementSibling
+                const target =
+                  next?.querySelector<HTMLElement>('.chat-attachment-remove') ??
+                  chip?.closest('.chat-composer')?.querySelector<HTMLElement>('textarea')
+                target?.focus()
+              }
               onRemove(item.key)
             }}
           >

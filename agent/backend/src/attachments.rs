@@ -51,7 +51,9 @@ pub async fn resolve(api: &SystemApi, ids: &[String]) -> Result<Vec<Value>, ApiE
 }
 
 async fn meta(api: &SystemApi, id: &str) -> Result<Meta, ApiError> {
-    let missing = || ApiError::BadRequest(format!("there's no file {id:?} in the file store"));
+    // Not echoed whole: an id can be any length here.
+    let shown: String = id.chars().take(64).collect();
+    let missing = || ApiError::BadRequest(format!("there's no file {shown:?} in the file store"));
     if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(missing());
     }
@@ -189,6 +191,35 @@ mod tests {
         let body = with_model(json!({ "files": [DOCX] }));
         assert_eq!(agent.call("POST", &path, Some(2), Some(body)).await.0, StatusCode::NOT_FOUND);
         assert_eq!(agent.messages(id).await.len(), 4);
+    }
+
+    /// A package's message to a session can have files too, and a bad id isn't echoed whole.
+    #[tokio::test]
+    async fn packages_send_messages_with_files() {
+        let agent = Agent::new().await;
+        let (_, made) = agent.call("POST", "/sessions", Some(1), Some(json!({ "title": "p" }))).await;
+        let id = made["id"].as_i64().unwrap();
+        let model = json!({ "provider": "fake", "model": "fake-1" });
+        agent.call("PATCH", &format!("/sessions/{id}"), Some(1), Some(model)).await;
+        let path = format!("/automations/sessions/{id}/messages");
+
+        let body = json!({ "user": 1, "files": [PNG] });
+        let (code, error) = agent.call("POST", &path, None, Some(body)).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{error}");
+        agent.ended(id).await;
+        assert_eq!(names(&agent.messages(id).await[0]), ["shot.png"]);
+
+        let long = "a".repeat(100_000);
+        for body in [
+            json!({ "user": 1, "text": "x", "files": [long] }),
+            json!({ "user": 1, "text": "x", "files": vec![DOCX; MAX_FILES + 1] }),
+            json!({ "user": 1 }),
+        ] {
+            let (code, error) = agent.call("POST", &path, None, Some(body)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{error}");
+            assert!(error.to_string().len() < 300, "{error}");
+        }
+        assert_eq!(agent.messages(id).await.len(), 2);
     }
 
     /// A message queued with files keeps them, and is sent with them.
