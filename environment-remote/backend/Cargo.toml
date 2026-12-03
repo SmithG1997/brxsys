@@ -1,0 +1,32 @@
+[package]
+name = "brxsys-environment-remote"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+brxsys-environment-provider-api = { path = "../../environment/provider-api" }
+bytes = "1.12.1"
+chacha20poly1305 = "0.10"
+futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+# ring, not aws-lc (the default), which would add a C build to the cross-compiled release image.
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
+russh-sftp = "4.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

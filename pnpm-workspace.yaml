@@ -11,3 +11,4 @@ packages:
   - scripts/frontend
   - environment/frontend
   - environment-incus/frontend
+  - environment-remote/frontend
