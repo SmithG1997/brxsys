@@ -131,10 +131,22 @@ impl Approvals {
 }
 
 /// How many times a run asks the provider again with tool results before it gives up.
-const MAX_ROUNDS: usize = 50;
+const MAX_ROUNDS: usize = 200;
+/// The same for a subagent's run, which nobody can tell to go on: subagents are for long research.
+const MAX_SUBAGENT_ROUNDS: usize = 300;
 /// How many times a run tries to compact by itself after failing to: then it goes on without, so
 /// a summary that keeps failing doesn't cost a request every round.
 const MAX_AUTO_FAILURES: usize = 3;
+
+/// How many rounds of tool calls a run gets: more for a subagent, a run with a parent session.
+fn max_rounds(parent: Option<i64>) -> usize {
+    if parent.is_some() {
+        MAX_SUBAGENT_ROUNDS
+    } else {
+        MAX_ROUNDS
+    }
+}
+
 /// How long a call waits for the user's approval; then it counts as declined.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The results of calls that didn't get the user's approval.
@@ -512,8 +524,9 @@ impl Runs {
 /// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// It asked the provider again with tool results `MAX_ROUNDS` times.
-    RoundLimit,
+    /// It asked the provider again with tool results as many times as its limit (see `max_rounds`)
+    /// allows, the limit it carries.
+    RoundLimit(usize),
     /// The provider failed, the answer broke off, or something couldn't be stored.
     Error(String),
     /// The model finished its turn.
@@ -526,7 +539,7 @@ impl Outcome {
     /// As the status reply names it.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::RoundLimit => "round_limit",
+            Self::RoundLimit(_) => "round_limit",
             Self::Error(_) => "error",
             Self::EndTurn => "end_turn",
             Self::Stopped => "stopped",
@@ -692,8 +705,8 @@ impl Run {
             }
         };
         match &end {
-            Outcome::RoundLimit => self.send(RunEvent::Error(format!(
-                "stopped after {MAX_ROUNDS} rounds of tool calls; send a message to go on"
+            Outcome::RoundLimit(limit) => self.send(RunEvent::Error(format!(
+                "stopped after {limit} rounds of tool calls; send a message to go on"
             ))),
             Outcome::Error(error) => self.send(RunEvent::Error(error.clone())),
             Outcome::EndTurn | Outcome::Stopped => {}
@@ -742,10 +755,11 @@ impl Run {
             .and_then(|used| u64::try_from(used).ok());
         // How many of the run's compactions by itself failed.
         let mut failures = 0;
+        let limit = max_rounds(request.parent);
 
         for round in 0.. {
-            if round == MAX_ROUNDS {
-                return Outcome::RoundLimit;
+            if round == limit {
+                return Outcome::RoundLimit(limit);
             }
             let due = compact::due(used, window).filter(|_| failures < MAX_AUTO_FAILURES);
             if let Some(percent) = due {
@@ -1190,6 +1204,12 @@ mod tests {
         provider_messages(stored, &mut Loader::new(&api, true))
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn subagents_get_more_rounds() {
+        assert_eq!(max_rounds(None), 200);
+        assert_eq!(max_rounds(Some(7)), 300);
     }
 
     #[tokio::test]
