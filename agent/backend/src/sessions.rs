@@ -39,12 +39,27 @@ const WATCHDOG: &str = "watchdog";
 /// What `last_end` holds while a run goes on.
 const RUNNING: &str = "running";
 
+/// A session's last activity: its last message, reply or compaction (`updated_at`), or the start
+/// or end of its last run, whichever came later. A temporary session's clock runs from it.
+macro_rules! last_active {
+    () => {
+        "max(updated_at, COALESCE(last_end_at, updated_at))"
+    };
+}
+
 /// The session columns, as a macro so queries stay `&'static str` (sqlx only takes dynamic SQL
 /// marked safe).
 macro_rules! session_columns {
     () => {
-        "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
-         context_used, context_window, parent_id, parent_call, last_end, last_error, last_end_at"
+        concat!(
+            "id, folder_id, title, provider, model, effort, approvals, created_at, updated_at, \
+             context_used, context_window, parent_id, parent_call, last_end, last_error, \
+             last_end_at, saved_at, \
+             CASE WHEN saved_at IS NULL AND parent_id IS NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ', ",
+            last_active!(),
+            ", '+' || (SELECT temporary_session_days FROM settings WHERE id = 1) || ' days') \
+             END AS expires_at"
+        )
     };
 }
 
@@ -81,6 +96,12 @@ pub struct Session {
     last_error: Option<String>,
     /// When that run started (while it goes on) or ended.
     last_end_at: Option<String>,
+    /// When it was saved; null while it's temporary, and deleted once it's been inactive for the
+    /// days the settings say (see [`remove_expired`]).
+    saved_at: Option<String>,
+    /// When a temporary session will be deleted if nothing happens in it; null for a saved one and
+    /// for a subagent, which goes with its parent.
+    expires_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, FromRow, Default, Clone, Debug, PartialEq)]
@@ -216,6 +237,9 @@ struct CreateSession {
     model: ModelChoice,
     #[serde(default)]
     approvals: Option<String>,
+    /// Kept until deleted; else temporary, deleted after a while without activity.
+    #[serde(default)]
+    saved: bool,
 }
 
 async fn create(
@@ -224,11 +248,21 @@ async fn create(
     Json(body): Json<CreateSession>,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
     let approvals = body.approvals.as_deref().unwrap_or("normal");
-    let session = insert(&state, user, body.folder_id, &body.title, body.model, approvals).await?;
+    let session = insert(
+        &state,
+        user,
+        body.folder_id,
+        &body.title,
+        body.model,
+        approvals,
+        body.saved,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(session)))
 }
 
-/// Makes a session in the user's folder (or at the top), checked as the page's would be.
+/// Makes a session in the user's folder (or at the top), checked as the page's would be: saved, or
+/// temporary.
 pub async fn insert(
     state: &AppState,
     user: User,
@@ -236,6 +270,7 @@ pub async fn insert(
     title: &str,
     model: ModelChoice,
     approvals: &str,
+    saved: bool,
 ) -> Result<Session, ApiError> {
     let title = validate_title(title)?;
     if let Some(folder) = folder {
@@ -244,8 +279,11 @@ pub async fn insert(
     let model = validate_model(model)?;
     let approvals = validate_approvals(approvals)?;
     Ok(sqlx::query_as(concat!(
-        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort, approvals)
-         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING ",
+        "INSERT INTO sessions (user_id, folder_id, title, provider, model, effort, approvals,
+             saved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?,
+             CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
+         RETURNING ",
         session_columns!()
     ))
     .bind(user.0)
@@ -255,6 +293,7 @@ pub async fn insert(
     .bind(model.model)
     .bind(model.effort)
     .bind(approvals)
+    .bind(saved)
     .fetch_one(&state.db)
     .await?)
 }
@@ -318,6 +357,10 @@ struct UpdateSession {
     /// Taken by the next message's run.
     #[serde(default)]
     approvals: Option<String>,
+    /// Saves the session, or makes it temporary again. A new title or a folder saves it too, unless
+    /// this says otherwise.
+    #[serde(default)]
+    saved: Option<bool>,
 }
 
 async fn update(
@@ -328,22 +371,38 @@ async fn update(
 ) -> Result<Json<Session>, ApiError> {
     let mut tx = state.db.begin().await?;
     ensure_owned(&mut *tx, user, id).await?;
+    // Naming a session by hand, or putting it in a folder, is keeping it. Going back to the top of
+    // the tree doesn't unsave it.
+    let mut saved = None;
     if let Some(title) = &body.title {
         sqlx::query("UPDATE sessions SET title = ? WHERE id = ?")
             .bind(validate_title(title)?)
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        saved = Some(true);
     }
     if let Patch::Set(folder) = body.folder_id {
         if let Some(folder) = folder {
             folders::ensure_owned(&mut *tx, user, folder).await?;
+            saved = Some(true);
         }
         sqlx::query("UPDATE sessions SET folder_id = ? WHERE id = ?")
             .bind(folder)
             .bind(id)
             .execute(&mut *tx)
             .await?;
+    }
+    if let Some(saved) = body.saved.or(saved) {
+        // Saving a saved session again keeps when it was first saved.
+        sqlx::query(
+            "UPDATE sessions SET saved_at = CASE WHEN ? \
+             THEN COALESCE(saved_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) END WHERE id = ?",
+        )
+        .bind(saved)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
     if let Some(approvals) = &body.approvals {
         sqlx::query("UPDATE sessions SET approvals = ? WHERE id = ?")
@@ -413,6 +472,42 @@ pub async fn remove(state: &AppState, user: User, id: i64) -> Result<(), ApiErro
         state.runs.stop(subagent);
     }
     Ok(())
+}
+
+/// Deletes the temporary sessions that have been inactive for longer than the settings keep them,
+/// as their users would ([`remove`]), with their subagents, queued messages and drafts. A session
+/// with a run going on (its own or a subagent's), a call waiting for approval or queued messages is
+/// left alone. Says how many went.
+pub async fn remove_expired(state: &AppState) -> Result<usize, ApiError> {
+    let expired: Vec<(i64, i64)> = sqlx::query_as(concat!(
+        "SELECT id, user_id FROM sessions
+         WHERE saved_at IS NULL AND parent_id IS NULL
+           AND ",
+        last_active!(),
+        " < strftime('%Y-%m-%dT%H:%M:%fZ', 'now',
+               '-' || (SELECT temporary_session_days FROM settings WHERE id = 1) || ' days')
+           AND NOT EXISTS (SELECT 1 FROM queued_messages WHERE session_id = sessions.id)"
+    ))
+    .fetch_all(&state.db)
+    .await?;
+    let mut removed = 0;
+    for (id, user) in expired {
+        let subagents: Vec<i64> = sqlx::query_scalar("SELECT id FROM sessions WHERE parent_id = ?")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
+        let busy = |id: i64| state.runs.is_running(id) || state.runs.is_waiting(id);
+        if busy(id) || subagents.into_iter().any(busy) {
+            continue;
+        }
+        match remove(state, User(user), id).await {
+            Ok(()) => removed += 1,
+            // Deleted meanwhile.
+            Err(ApiError::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(removed)
 }
 
 /// Which messages to give: with any of these set, a page of them (see [`load_page`]). Taken as
@@ -1302,6 +1397,313 @@ mod tests {
             let (code, body) = agent.call("GET", &path, Some(1), None).await;
             assert_eq!(code, StatusCode::OK);
             assert_eq!(body, json!([]));
+        }
+    }
+
+    mod temporary {
+        use std::time::Duration;
+
+        use axum::http::StatusCode;
+        use serde_json::{Value, json};
+
+        use super::super::remove_expired;
+        use crate::automations::tests::Agent;
+
+        /// Makes a session of user 1's from the page; the session.
+        async fn create(agent: &Agent, body: Value) -> Value {
+            let (code, made) = agent.call("POST", "/sessions", Some(1), Some(body)).await;
+            assert_eq!(code, StatusCode::CREATED, "{made}");
+            made
+        }
+
+        async fn patch(agent: &Agent, id: i64, body: Value) -> Value {
+            let path = format!("/sessions/{id}");
+            let (code, session) = agent.call("PATCH", &path, Some(1), Some(body)).await;
+            assert_eq!(code, StatusCode::OK, "{session}");
+            session
+        }
+
+        /// Starts a session for user 1 as a package would, whose run answers `text`; its id.
+        async fn start(agent: &Agent, text: &str, saved: Option<bool>) -> i64 {
+            let mut body = json!({ "user": 1, "title": text, "text": text, "model": "Fake 1" });
+            if let Some(saved) = saved {
+                body["saved"] = json!(saved);
+            }
+            let (code, made) = agent.call("POST", "/automations/sessions", None, Some(body)).await;
+            assert_eq!(code, StatusCode::CREATED, "{made}");
+            made["id"].as_i64().unwrap()
+        }
+
+        /// The session as the list has it; null once it's gone.
+        async fn listed(agent: &Agent, id: i64) -> Value {
+            let (code, list) = agent.call("GET", "/sessions", Some(1), None).await;
+            assert_eq!(code, StatusCode::OK, "{list}");
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|session| session["id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        }
+
+        fn id(session: &Value) -> i64 {
+            session["id"].as_i64().unwrap()
+        }
+
+        /// Sets the session's last activity `days` ago, as if nothing had happened in it since.
+        async fn age(agent: &Agent, id: i64, days: f64) {
+            sqlx::query(
+                "UPDATE sessions SET
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days'),
+                     last_end_at = CASE WHEN last_end_at IS NOT NULL
+                         THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ? || ' days') END
+                 WHERE id = ?",
+            )
+            .bind(-days)
+            .bind(-days)
+            .bind(id)
+            .execute(&agent.db)
+            .await
+            .unwrap();
+        }
+
+        /// A subagent of the session, made in the db as a run's `agents_start` would.
+        async fn subagent(agent: &Agent, parent: i64) -> i64 {
+            sqlx::query_scalar(
+                "INSERT INTO sessions (user_id, title, provider, model, parent_id, parent_call)
+                 VALUES (1, 'sub', 'fake', 'fake-1', ?, 'call') RETURNING id",
+            )
+            .bind(parent)
+            .fetch_one(&agent.db)
+            .await
+            .unwrap()
+        }
+
+        async fn wait_until(agent: &Agent, id: i64, what: &str) {
+            for _ in 0..500 {
+                if agent.status(id).await[what] == true {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("session {id} isn't {what}");
+        }
+
+        /// New sessions are temporary unless made saved; saving and unsaving, a new title and a
+        /// folder save them, going back to the top doesn't unsave them.
+        #[tokio::test]
+        async fn saves_and_unsaves() {
+            let agent = Agent::new().await;
+            let temporary = create(&agent, json!({ "title": "quick question" })).await;
+            assert_eq!(temporary["saved_at"], Value::Null);
+            // Three days after its last activity, by default.
+            let expires: String = sqlx::query_scalar(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+3 days') FROM sessions
+                 WHERE id = ?",
+            )
+            .bind(id(&temporary))
+            .fetch_one(&agent.db)
+            .await
+            .unwrap();
+            assert_eq!(temporary["expires_at"], json!(expires));
+
+            let kept = create(&agent, json!({ "title": "kept", "saved": true })).await;
+            assert!(kept["saved_at"].is_string(), "{kept}");
+            assert_eq!(kept["expires_at"], Value::Null);
+
+            let id = id(&temporary);
+            let saved = patch(&agent, id, json!({ "saved": true })).await;
+            assert!(saved["saved_at"].is_string(), "{saved}");
+            assert_eq!(saved["expires_at"], Value::Null);
+            // Saving again keeps when.
+            let again = patch(&agent, id, json!({ "saved": true })).await;
+            assert_eq!(again["saved_at"], saved["saved_at"]);
+            let unsaved = patch(&agent, id, json!({ "saved": false })).await;
+            assert_eq!(unsaved["saved_at"], Value::Null);
+            assert_eq!(unsaved["expires_at"], json!(expires));
+            // Other changes leave it as it is.
+            let relaxed = patch(&agent, id, json!({ "approvals": "relaxed" })).await;
+            assert_eq!(relaxed["saved_at"], Value::Null);
+
+            // A title given by hand saves it.
+            let renamed = patch(&agent, id, json!({ "title": "worth keeping" })).await;
+            assert!(renamed["saved_at"].is_string(), "{renamed}");
+            // Unless the same call says otherwise.
+            let unsaved = patch(&agent, id, json!({ "title": "not", "saved": false })).await;
+            assert_eq!(unsaved["saved_at"], Value::Null);
+
+            // Into a folder saves it; back to the top doesn't unsave it.
+            let (code, folder) = agent
+                .call("POST", "/folders", Some(1), Some(json!({ "name": "keep" })))
+                .await;
+            assert_eq!(code, StatusCode::CREATED, "{folder}");
+            let moved = patch(&agent, id, json!({ "folder_id": folder["id"] })).await;
+            assert!(moved["saved_at"].is_string(), "{moved}");
+            let top = patch(&agent, id, json!({ "folder_id": null })).await;
+            assert_eq!(top["saved_at"], moved["saved_at"]);
+            assert_eq!(top["folder_id"], Value::Null);
+            // A temporary session going to the top stays temporary.
+            patch(&agent, id, json!({ "saved": false })).await;
+            let top = patch(&agent, id, json!({ "folder_id": null })).await;
+            assert_eq!(top["saved_at"], Value::Null);
+
+            // Another user's isn't there to save.
+            let (code, _) = agent
+                .call("PATCH", &format!("/sessions/{id}"), Some(2), Some(json!({ "saved": true })))
+                .await;
+            assert_eq!(code, StatusCode::NOT_FOUND);
+            let (code, _) = agent
+                .call("PATCH", &format!("/sessions/{id}"), Some(1), Some(json!({ "saved": "yes" })))
+                .await;
+            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        /// A package's sessions are temporary too, unless it says `saved`.
+        #[tokio::test]
+        async fn packages_save_what_they_ask_to() {
+            let agent = Agent::new().await;
+            let temporary = start(&agent, "end", None).await;
+            let saved = start(&agent, "end", Some(true)).await;
+            agent.ended(temporary).await;
+            agent.ended(saved).await;
+            let temporary = listed(&agent, temporary).await;
+            assert_eq!(temporary["saved_at"], Value::Null);
+            assert!(temporary["expires_at"].is_string(), "{temporary}");
+            let saved = listed(&agent, saved).await;
+            assert!(saved["saved_at"].is_string(), "{saved}");
+            assert_eq!(saved["expires_at"], Value::Null);
+        }
+
+        /// The cleanup deletes the unsaved sessions inactive for longer than the setting, with
+        /// their subagents and queued messages, and leaves the others alone.
+        #[tokio::test]
+        async fn deletes_unsaved_sessions_inactive_for_too_long() {
+            let agent = Agent::new().await;
+            let title = |title: &str| json!({ "title": title });
+
+            let expired = id(&create(&agent, title("expired")).await);
+            let its_subagent = subagent(&agent, expired).await;
+            age(&agent, expired, 4.0).await;
+            age(&agent, its_subagent, 4.0).await;
+
+            let recent = id(&create(&agent, title("recent")).await);
+            age(&agent, recent, 2.5).await;
+            let saved = id(&create(&agent, json!({ "title": "saved", "saved": true })).await);
+            age(&agent, saved, 30.0).await;
+            // A subagent on its own goes with its parent, which is saved here.
+            let lone_subagent = subagent(&agent, saved).await;
+            age(&agent, lone_subagent, 30.0).await;
+
+            // A run that ended lately counts as activity.
+            let ran = id(&create(&agent, title("ran")).await);
+            age(&agent, ran, 4.0).await;
+            sqlx::query(
+                "UPDATE sessions SET last_end = 'end_turn',
+                     last_end_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 days') WHERE id = ?",
+            )
+            .bind(ran)
+            .execute(&agent.db)
+            .await
+            .unwrap();
+
+            let queued = id(&create(&agent, title("queued")).await);
+            sqlx::query(
+                "INSERT INTO queued_messages (session_id, kind, text, provider, model)
+                 VALUES (?, 'message', 'later', 'fake', 'fake-1')",
+            )
+            .bind(queued)
+            .execute(&agent.db)
+            .await
+            .unwrap();
+            age(&agent, queued, 4.0).await;
+
+            let running = start(&agent, "hang", None).await;
+            wait_until(&agent, running, "running").await;
+            age(&agent, running, 4.0).await;
+            let waiting = start(&agent, "approve", None).await;
+            wait_until(&agent, waiting, "waiting").await;
+            age(&agent, waiting, 4.0).await;
+            // A parent whose subagent was sent a message and runs.
+            let busy_parent = id(&create(&agent, title("busy parent")).await);
+            let busy_subagent = subagent(&agent, busy_parent).await;
+            assert_eq!(agent.send(busy_subagent, "hang").await, StatusCode::ACCEPTED);
+            wait_until(&agent, busy_subagent, "running").await;
+            age(&agent, busy_parent, 4.0).await;
+
+            assert_eq!(remove_expired(&agent.state).await.unwrap(), 1);
+            assert_eq!(listed(&agent, expired).await, Value::Null);
+            assert_eq!(listed(&agent, its_subagent).await, Value::Null);
+            for kept in [
+                recent,
+                saved,
+                lone_subagent,
+                ran,
+                queued,
+                running,
+                waiting,
+                busy_parent,
+                busy_subagent,
+            ] {
+                assert_ne!(listed(&agent, kept).await, Value::Null, "{kept}");
+            }
+
+            // Without the queued message, the queued one goes too, with what it queued; a shorter
+            // setting takes the recent one.
+            sqlx::query("DELETE FROM queued_messages")
+                .execute(&agent.db)
+                .await
+                .unwrap();
+            let (code, _) = agent
+                .call(
+                    "PATCH",
+                    "/settings",
+                    Some(1),
+                    Some(json!({ "temporary_session_days": 2 })),
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(remove_expired(&agent.state).await.unwrap(), 2);
+            assert_eq!(listed(&agent, queued).await, Value::Null);
+            assert_eq!(listed(&agent, recent).await, Value::Null);
+            assert_ne!(listed(&agent, ran).await, Value::Null);
+            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE id IN (?, ?)")
+                .bind(expired)
+                .bind(its_subagent)
+                .fetch_one(&agent.db)
+                .await
+                .unwrap();
+            assert_eq!(left, 0);
+        }
+
+        /// The days are a whole number from 1 to 90.
+        #[tokio::test]
+        async fn keeps_the_days_in_range() {
+            let agent = Agent::new().await;
+            for bad in [json!(0), json!(91), json!("3"), json!(2.5), json!(null)] {
+                let body = json!({ "temporary_session_days": bad });
+                let (code, _) = agent.call("PATCH", "/settings", Some(1), Some(body)).await;
+                assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+            }
+            for good in [1, 90] {
+                let body = json!({ "temporary_session_days": good });
+                let (code, settings) = agent.call("PATCH", "/settings", Some(1), Some(body)).await;
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(settings["temporary_session_days"], good);
+            }
+            // The other settings stay.
+            let (_, settings) = agent.call("GET", "/settings", Some(1), None).await;
+            assert_eq!(settings["max_subagents"], 6);
+            // A temporary session's expiry follows the setting.
+            let made = create(&agent, json!({ "title": "t" })).await;
+            let expires: String = sqlx::query_scalar(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+90 days') FROM sessions
+                 WHERE id = ?",
+            )
+            .bind(id(&made))
+            .fetch_one(&agent.db)
+            .await
+            .unwrap();
+            assert_eq!(made["expires_at"], json!(expires));
         }
     }
 }

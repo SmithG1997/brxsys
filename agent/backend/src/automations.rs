@@ -93,6 +93,10 @@ struct Start {
     /// The folder at the top of the user's tree it goes in, made if it isn't there.
     #[serde(default)]
     folder: Option<String>,
+    /// Kept until deleted, like a session the user saved; else temporary, as every new session
+    /// is, and deleted after a while without activity.
+    #[serde(default)]
+    saved: bool,
 }
 
 #[derive(Serialize)]
@@ -129,6 +133,7 @@ async fn start(
         &body.title,
         model.clone(),
         approvals,
+        body.saved,
     )
     .await?;
     let events =

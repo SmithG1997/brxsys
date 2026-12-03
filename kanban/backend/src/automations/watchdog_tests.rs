@@ -35,7 +35,9 @@ async fn fake_agent(sessions: Arc<Mutex<Sessions>>) -> String {
     let app = Router::new()
         .route(
             "/api/automations/sessions",
-            post(move || async move {
+            post(move |body: axum::Json<Value>| async move {
+                // The kanban keeps its sessions until it deletes them.
+                assert_eq!(body["saved"], true);
                 let mut sessions = start.lock().unwrap();
                 sessions.started += 1;
                 let id = sessions.started;

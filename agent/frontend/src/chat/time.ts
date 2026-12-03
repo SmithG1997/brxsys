@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+
 const MINUTE = 60_000
 const DAY = 24 * 60 * MINUTE
 
@@ -17,4 +19,25 @@ export function formatSessionTime(iso: string, now: number): string {
     month: 'short',
     year: time.getFullYear() === today.getFullYear() ? undefined : 'numeric',
   })
+}
+
+/** When a temporary session goes, for the page: `Deleted in 2 days unless saved`. Rounded up, to
+ * whole days, or hours on its last day. */
+export function formatExpiry(iso: string, now: number): string {
+  const left = new Date(iso).getTime() - now
+  const hour = 60 * MINUTE
+  // Over a day (an hour) left rounds up to at least two.
+  if (left > DAY) return `Deleted in ${Math.ceil(left / DAY)} days unless saved`
+  if (left > hour) return `Deleted in ${Math.ceil(left / hour)} hours unless saved`
+  return left > 0 ? 'Deleted within the hour unless saved' : 'Deleted soon unless saved'
+}
+
+/** The current time, updated every minute, for relative times. */
+export function useNow() {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return now
 }

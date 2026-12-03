@@ -68,6 +68,11 @@ export type Session = {
   last_error: string | null
   /** When that run started (while it goes on) or ended. */
   last_end_at: string | null
+  /** When it was saved; null while it's temporary: deleted after a while without activity. */
+  saved_at: string | null
+  /** When a temporary session will be deleted if nothing happens in it; null for a saved one and a
+   * subagent, which goes with its parent. */
+  expires_at: string | null
 }
 
 /** Where a subagent is: `starting` until its session exists, then as its parent's run tells it.
@@ -204,6 +209,8 @@ export type Settings = {
   max_subagents_per_session: number
   /** How many subagents may run at once across all sessions. */
   max_subagents: number
+  /** How many days a session that isn't saved is kept without activity: 1 to 90. */
+  temporary_session_days: number
 }
 
 /** A request the backend refused, with its HTTP status (404: what it names is gone). */
@@ -331,9 +338,10 @@ export const api = {
       method: 'POST',
       json: { title, folder_id: folderId, ...model, approvals },
     }),
+  /** A new title or a folder saves the session too. */
   updateSession: (
     id: number,
-    changes: { title?: string; folder_id?: number | null } | ModelChoice | { approvals: Approvals },
+    changes: { title?: string; folder_id?: number | null } | ModelChoice | { approvals: Approvals } | { saved: boolean },
   ) =>
     request<Session>(`sessions/${id}`, { method: 'PATCH', json: changes }),
   deleteSession: (id: number) => request<void>(`sessions/${id}`, { method: 'DELETE' }),

@@ -1,5 +1,7 @@
 import { Button, IconButton, Modal, cx } from '@brxsys/ui-kit'
 import {
+  Bookmark,
+  BookmarkX,
   ChevronDown,
   ChevronRight,
   Ellipsis,
@@ -12,7 +14,7 @@ import {
   Trash2,
 } from '@brxsys/ui-kit/icons'
 import {
-  useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -22,7 +24,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { Folder, Session } from '../api'
-import { formatSessionTime } from './time'
+import { formatExpiry, formatSessionTime, useNow } from './time'
 
 /** What a row stands for; also what's being dragged. */
 export type Item = { kind: 'folder' | 'session'; id: number }
@@ -42,8 +44,10 @@ export type SessionTreeProps = {
   onCreateFolder: (name: string) => void
   onRename: (item: Item, name: string) => void
   onDelete: (item: Item) => void
-  /** Moves an item into a folder, or to the top of the tree (`null`). */
+  /** Moves an item into a folder, or to the top of the tree (`null`). Into a folder saves a session. */
   onMove: (item: Item, folder: number | null) => void
+  /** Saves a session, or makes it temporary again. */
+  onSave: (session: number, saved: boolean) => void
   /** Whether the tree is open as a drawer (narrow frames). Closing it closes its menus too. */
   drawerOpen?: boolean
   id?: string
@@ -66,6 +70,7 @@ export function SessionTree(props: SessionTreeProps) {
   /** Sessions whose subagents are shown under them: none at first. */
   const [unfolded, setUnfolded] = useState<Set<number>>(() => new Set())
   const now = useNow()
+  const headingId = useId()
 
   // The menus are dialogs above the drawer: when the drawer goes (Back, the backdrop), they go
   // with it, so nothing acts on a tree that isn't shown.
@@ -83,7 +88,10 @@ export function SessionTree(props: SessionTreeProps) {
   /** Whether `item` may be dropped into `folder` (null: the top). */
   const canDrop = (item: Item, folder: number | null) => {
     if (item.kind === 'session') {
-      return sessions.find((session) => session.id === item.id)?.folder_id !== folder
+      const session = sessions.find((session) => session.id === item.id)
+      // A temporary one is shown under Recent, not in its folder: putting it there saves it.
+      if (session && session.saved_at === null && folder !== null) return true
+      return session?.folder_id !== folder
     }
     if (folders.find((f) => f.id === item.id)?.parent_id === folder) return false
     // A folder can't go into itself or anything inside it.
@@ -197,6 +205,7 @@ export function SessionTree(props: SessionTreeProps) {
         <Row
           depth={depth}
           className={cx('tree-session', selected && 'tree-session--selected', isSubagent && 'tree-subagent')}
+          title={session.expires_at && !isSubagent ? formatExpiry(session.expires_at, now) : undefined}
           onClick={() => props.onSelect(session.id)}
           leading={
             <>
@@ -246,8 +255,10 @@ export function SessionTree(props: SessionTreeProps) {
             <RowActions
               label={session.title}
               onRename={() => setEditing(item)}
-              // A subagent stays under its parent: it has no folder of its own.
+              // A subagent stays under its parent: it has no folder of its own, and goes with it.
               onMove={isSubagent ? undefined : () => setMoving(item)}
+              saved={isSubagent ? undefined : session.saved_at !== null}
+              onSave={() => props.onSave(session.id, session.saved_at === null)}
               onDelete={() => props.onDelete(item)}
               onMenu={() => setMenu(item)}
             />
@@ -277,6 +288,13 @@ export function SessionTree(props: SessionTreeProps) {
     return !!session && tree.isSubagent(session)
   }
 
+  /** The session an item is, unless it's a folder or a subagent: what can be saved. */
+  const savable = (item: Item) =>
+    item.kind === 'session' && !isSubagentItem(item) ? sessions.find((s) => s.id === item.id) : undefined
+  const menuSession = menu ? savable(menu) : undefined
+
+  const hasSaved = creating || tree.folders.has(null) || tree.sessions.has(null)
+
   /** Runs one of the menu's actions once the menu is closed, so the dialog's focus going back to
    * the "⋯" button doesn't end what the action starts (the rename field takes the focus). */
   const fromMenu = (action: () => void) => () => {
@@ -300,29 +318,48 @@ export function SessionTree(props: SessionTreeProps) {
       <div className="chat-sidebar-divider" />
 
       <ul className="tree" role="tree" aria-label="Sessions">
-        {creating && (
-          <li>
-            <Row
-              depth={0}
-              className="tree-folder"
-              leading={
-                <>
-                  <span className="tree-chevron" />
-                  <span className="tree-icon">
-                    <FolderIcon />
-                  </span>
-                </>
-              }
-              label=""
-              editing
-              onRename={(name) => {
-                setCreating(false)
-                if (name) onCreateFolder(name)
-              }}
-            />
+        {tree.recent.length > 0 && (
+          <li role="none" className="tree-section">
+            <h3 className="tree-heading" id={`${headingId}-recent`}>
+              Recent
+            </h3>
+            <ul role="group" aria-labelledby={`${headingId}-recent`}>
+              {tree.recent.map((session) => renderSession(session, 0))}
+            </ul>
           </li>
         )}
-        {renderLevel(null, 0)}
+        {hasSaved && (
+          <li role="none" className="tree-section">
+            <h3 className="tree-heading" id={`${headingId}-saved`}>
+              Saved
+            </h3>
+            <ul role="group" aria-labelledby={`${headingId}-saved`}>
+              {creating && (
+                <li>
+                  <Row
+                    depth={0}
+                    className="tree-folder"
+                    leading={
+                      <>
+                        <span className="tree-chevron" />
+                        <span className="tree-icon">
+                          <FolderIcon />
+                        </span>
+                      </>
+                    }
+                    label=""
+                    editing
+                    onRename={(name) => {
+                      setCreating(false)
+                      if (name) onCreateFolder(name)
+                    }}
+                  />
+                </li>
+              )}
+              {renderLevel(null, 0)}
+            </ul>
+          </li>
+        )}
         {dragging && draggedParent != null && (
           <li
             className={cx('tree-drop-root', dropTarget === 'root' && 'tree-drop-root--active')}
@@ -333,7 +370,7 @@ export function SessionTree(props: SessionTreeProps) {
         )}
       </ul>
 
-      <p className="chat-sidebar-hint">Drag sessions onto folders.</p>
+      <p className="chat-sidebar-hint">Drag sessions onto folders to keep them.</p>
 
       <Modal
         open={menu !== null}
@@ -350,6 +387,18 @@ export function SessionTree(props: SessionTreeProps) {
                 Rename
               </button>
             </li>
+            {menuSession && (
+              <li>
+                <button
+                  type="button"
+                  className="tree-menu-option"
+                  onClick={fromMenu(() => props.onSave(menuSession.id, menuSession.saved_at === null))}
+                >
+                  {menuSession.saved_at === null ? <Bookmark aria-hidden /> : <BookmarkX aria-hidden />}
+                  {menuSession.saved_at === null ? 'Save' : 'Unsave'}
+                </button>
+              </li>
+            )}
             {!isSubagentItem(menu) && (
               <li>
                 <button type="button" className="tree-menu-option" onClick={fromMenu(() => setMoving(menu))}>
@@ -466,6 +515,8 @@ function RowActions({
   label,
   onRename,
   onMove,
+  saved,
+  onSave,
   onDelete,
   onMenu,
 }: {
@@ -473,12 +524,24 @@ function RowActions({
   onRename: () => void
   /** Left out for what can't move. */
   onMove?: () => void
+  /** Whether the session is saved; left out for what can't be saved (folders, subagents). */
+  saved?: boolean
+  onSave?: () => void
   onDelete: () => void
   onMenu: () => void
 }) {
   return (
     <>
       <span className="tree-actions" onClick={(event) => event.stopPropagation()}>
+        {saved !== undefined && (
+          <IconButton
+            variant="ghost"
+            size="sm"
+            label={saved ? 'Unsave' : 'Save'}
+            icon={saved ? <BookmarkX /> : <Bookmark />}
+            onClick={onSave}
+          />
+        )}
         <IconButton variant="ghost" size="sm" label="Rename" icon={<Pencil />} onClick={onRename} />
         {onMove && <IconButton variant="ghost" size="sm" label="Move to…" icon={<FolderInput />} onClick={onMove} />}
         <IconButton variant="ghost" size="sm" label="Delete" icon={<Trash2 />} onClick={onDelete} />
@@ -535,11 +598,17 @@ function buildTree(folders: Folder[], sessions: Session[]) {
   const isSubagent = (session: Session) => session.parent_id !== null && ids.has(session.parent_id)
   const childSessions = new Map<number | null, Session[]>()
   const subagents = new Map<number, Session[]>()
+  /** The temporary sessions, in the list's order (newest first), whatever their folder. */
+  const recent: Session[] = []
   for (const session of sessions) {
     if (isSubagent(session)) {
       const list = subagents.get(session.parent_id!) ?? []
       list.push(session)
       subagents.set(session.parent_id!, list)
+      continue
+    }
+    if (session.saved_at === null) {
+      recent.push(session)
       continue
     }
     const list = childSessions.get(session.folder_id) ?? []
@@ -582,15 +651,5 @@ function buildTree(folders: Folder[], sessions: Session[]) {
     return list
   }
 
-  return { folders: childFolders, sessions: childSessions, subagents, isSubagent, count, isWithin, flat }
-}
-
-/** The current time, updated every minute, for relative times. */
-function useNow() {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000)
-    return () => window.clearInterval(timer)
-  }, [])
-  return now
+  return { folders: childFolders, sessions: childSessions, recent, subagents, isSubagent, count, isWithin, flat }
 }
