@@ -8,35 +8,36 @@ use brxsys_provider_api::{Effort, MODELS_PATH, Model, ModelList};
 use crate::AppState;
 
 /// Every current model takes all five levels; the defaults are the models' own. The context
-/// windows are the standard ones, in tokens. The hints tell a model choosing between models (e.g.
+/// windows are in tokens: all four have a native 1M window in the pinned CLI, used with the plain
+/// model id (no `[1m]` suffix or beta flag). The hints tell a model choosing between models (e.g.
 /// for a subagent) what each is good for.
 const MODELS: [(&str, &str, Effort, u64, &str); 4] = [
     (
         "claude-opus-5-5",
         "Claude Opus 5.5",
         Effort::Medium,
-        200_000,
+        1_000_000,
         "Strongest; slowest and costliest. For hard reasoning, design and tricky bugs.",
     ),
     (
         "claude-sonnet-5-5",
         "Claude Sonnet 5.5",
         Effort::High,
-        200_000,
+        1_000_000,
         "Strong all-rounder, faster and cheaper than Opus. For most coding and everyday work.",
     ),
     (
         "claude-fable-5-1",
         "Claude Fable 5.1",
         Effort::High,
-        200_000,
+        1_000_000,
         "Made for writing. For stories, prose and text with a voice of its own.",
     ),
     (
         "claude-haiku-5-5",
         "Claude Haiku 5.5",
         Effort::Medium,
-        200_000,
+        1_000_000,
         "Quick and cheap. For simple, well-defined jobs such as lookups, summaries and sorting.",
     ),
 ];
@@ -99,6 +100,13 @@ mod tests {
         let written = serde_json::to_value(&list).unwrap();
         assert!(written["models"][0]["hint"].is_string(), "{written}");
         assert!(list.models.iter().all(|model| model.vision));
+        for model in &list.models {
+            assert_eq!(model.context_window, Some(1_000_000), "{}", model.id);
+        }
+        assert_eq!(
+            written["models"][0]["context_window"], 1_000_000,
+            "{written}"
+        );
         assert!(model_list(false).models.is_empty());
     }
 }
