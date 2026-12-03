@@ -7,6 +7,7 @@ import {
   ConnectionLost,
   type Approvals,
   type ContentBlock,
+  type FileBlock,
   type Folder,
   type ModelChoice,
   type Provider,
@@ -43,7 +44,7 @@ export function ChatPage() {
   const [sessions, setSessions] = useState<Session[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selected, setSelected] = useState<number | null>(readSelected)
-  const [pending, setPending] = useState<{ session: number | null; text: string } | null>(null)
+  const [pending, setPending] = useState<{ session: number | null; text: string; files: FileBlock[] } | null>(null)
   /** What each session's queue holds, as last asked (see `queue.rs`). */
   const [queues, setQueues] = useState<Record<number, Queued[]>>({})
   const [collapsed, setCollapsed] = useState<Set<number>>(readCollapsed)
@@ -330,10 +331,11 @@ export function ChatPage() {
     active !== null && (activeRun ? activeRun.running : (activeSession?.running ?? false))
 
   /** Queues a message (or a compaction) for when the run ends. */
-  const enqueue = (kind: Queued['kind'], text: string): boolean => {
+  const enqueue = (kind: Queued['kind'], text: string, files: FileBlock[] = []): boolean => {
     if (!choice || active === null) return false
     const id = active
-    api.enqueue(id, kind, text, choice).then(({ item, sent }) => {
+    const ids = files.map((file) => file.file_id)
+    api.enqueue(id, kind, text, choice, ids).then(({ item, sent }) => {
       setQueues((current) => ({
         ...current,
         [id]: [...(current[id] ?? []).filter((queued) => queued.id !== item.id), item],
@@ -401,14 +403,19 @@ export function ChatPage() {
   const updateSession = (session: Session) =>
     setSessions((current) => sortSessions((current ?? []).map((s) => (s.id === session.id ? session : s))))
 
-  /** Sends a message, or runs the command it is; false when it can't, keeping it in the composer. */
-  const submit = (text: string): boolean => {
-    const parsed = parseCommand(text)
+  /** Sends a message with its files, or runs the command it is; false when it can't, keeping it
+   * in the composer. */
+  const submit = (text: string, files: FileBlock[]): boolean => {
+    const parsed = files.length > 0 ? null : parseCommand(text)
     // While a call waits for approval, a message answers it rather than waiting its turn.
     const answering = active !== null && !!runs[active]?.running && !!runs[active]?.approval
     if (!parsed) {
-      if (activeBusy && !answering) return enqueue('message', text)
-      void send(text)
+      if (answering && files.length > 0) {
+        fail('Files can’t go with an answer to a call: approve or decline it first')
+        return false
+      }
+      if (activeBusy && !answering) return enqueue('message', text, files)
+      void send(text, files)
       return true
     }
     switch (parsed.command.name) {
@@ -432,12 +439,12 @@ export function ChatPage() {
     return true
   }
 
-  const send = async (text: string) => {
+  const send = async (text: string, files: FileBlock[]) => {
     if (!choice) return
     // While a call waits for approval, a message declines it and says what to do instead.
     const waitingCall = active === null ? null : runs[active]?.approval
     if (active !== null && waitingCall) {
-      setPending({ session: active, text })
+      setPending({ session: active, text, files: [] })
       api.approve(active, waitingCall.id, false, text).catch((err: unknown) => {
         fail(err)
         setPending(null)
@@ -445,19 +452,21 @@ export function ChatPage() {
       return
     }
     let session = active
-    setPending({ session, text })
+    setPending({ session, text, files })
     try {
       if (session === null) {
-        const created = await api.createSession(titleFrom(text), null, choice, draftApprovals)
+        const title = titleFrom(text) || titleFrom(files[0]?.filename ?? '') || 'Attached files'
+        const created = await api.createSession(title, null, choice, draftApprovals)
         setDraftApprovals('normal')
         markLoaded(created.id, [])
         setSessions((current) => sortSessions([created, ...(current ?? [])]))
         session = created.id
         select(session)
-        setPending({ session, text })
+        setPending({ session, text, files })
       }
       const id = session
-      await follow(id, (stream) => api.send(id, text, choice, stream))
+      const ids = files.map((file) => file.file_id)
+      await follow(id, (stream) => api.send(id, text, ids, choice, stream))
     } catch (err) {
       fail(err)
       setPending(null)
@@ -679,7 +688,7 @@ export function ChatPage() {
               loadingOlder={loadingOlder}
               olderError={olderError}
               onLoadOlder={loadOlder}
-              pending={pending && pending.session === active ? pending.text : null}
+              pending={pending && pending.session === active ? pending : null}
               reply={activeRun?.running ? activeRun.reply : null}
               runError={outdated ? null : (activeRun?.error ?? null)}
               running={activeRun?.running ?? false}

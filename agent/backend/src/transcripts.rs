@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::{
+    attachments,
     error::ApiError,
     images,
     sessions::{self, Message},
@@ -76,6 +77,7 @@ fn render(id: i64, title: &str, messages: &[Message]) -> String {
                     cut(&block["input"].to_string())
                 ),
                 Some("image") => images::placeholder(block).unwrap_or_default(),
+                Some("file") => attachments::line(block).unwrap_or_default(),
                 Some("tool_result") => {
                     let text: Vec<String> = block["content"]
                         .as_array()

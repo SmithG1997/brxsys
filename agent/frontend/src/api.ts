@@ -121,6 +121,9 @@ export type TextBlock = {
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
 /** An image a tool gave, in its result: kept in the system's file store (`/api/files/<id>`). */
 export type ImageBlock = { type: 'image'; file_id: string; media_type: string; width: number; height: number }
+/** A file the user attached to a message, after its text: in the system's file store
+ * (`/api/files/<id>`). */
+export type FileBlock = { type: 'file'; file_id: string; filename: string; content_type: string; size: number }
 /** A call of one of the tools packages give the agent, in a reply. */
 export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
 /** What a call gave, in the user message after the reply. */
@@ -136,6 +139,7 @@ export type ContentBlock =
   | ThinkingBlock
   | ToolUseBlock
   | ToolResultBlock
+  | FileBlock
   | { type: 'unknown'; [key: string]: unknown }
 
 /** The tokens a reply took, as its provider reported them. */
@@ -200,6 +204,8 @@ export type Queued = {
   /** A compaction's text is what its summary should focus on, and may be empty. */
   kind: 'message' | 'compact'
   text: string
+  /** The files attached to a message. */
+  files: FileBlock[]
   created_at: string
 }
 
@@ -360,10 +366,17 @@ export const api = {
     if (after !== undefined) query.set('after', String(after))
     return request<MessagePage>(`sessions/${sessionId}/messages?${query}`)
   },
-  /** Sends a message with the model, and follows the run that answers it. */
-  send: async (sessionId: number, text: string, model: ModelChoice, { signal, onActivity }: StreamOptions = {}) =>
+  /** Sends a message with the model, with the files attached (by their ids in the file store),
+   * and follows the run that answers it. */
+  send: async (
+    sessionId: number,
+    text: string,
+    files: string[],
+    model: ModelChoice,
+    { signal, onActivity }: StreamOptions = {},
+  ) =>
     runEvents(
-      await call(`sessions/${sessionId}/messages`, { method: 'POST', json: { text, ...model }, signal }),
+      await call(`sessions/${sessionId}/messages`, { method: 'POST', json: { text, files, ...model }, signal }),
       onActivity,
     ),
   /** Compacts the session with the model, optionally saying what the summary should focus on, and
@@ -397,10 +410,10 @@ export const api = {
   queue: (sessionId: number) => request<Queued[]>(`sessions/${sessionId}/queue`),
   /** Queues a message (or a compaction) to send with the model once the run ends; `sent` says
    * the session had no run, so the queue was sent on at once: the page follows its run. */
-  enqueue: (sessionId: number, kind: Queued['kind'], text: string, model: ModelChoice) =>
+  enqueue: (sessionId: number, kind: Queued['kind'], text: string, model: ModelChoice, files: string[] = []) =>
     request<{ item: Queued; sent: boolean }>(`sessions/${sessionId}/queue`, {
       method: 'POST',
-      json: { kind, text, ...model },
+      json: { kind, text, files, ...model },
     }),
   dequeue: (sessionId: number, item: number) =>
     request<void>(`sessions/${sessionId}/queue/${item}`, { method: 'DELETE' }),

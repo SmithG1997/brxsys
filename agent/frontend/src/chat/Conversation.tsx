@@ -1,5 +1,5 @@
 import { Banner, Button, EmptyState, IconButton, cx } from '@brxsys/ui-kit'
-import { ArrowDown, ChevronRight, Clock, Send, SlidersHorizontal, Sparkle, Square, X } from '@brxsys/ui-kit/icons'
+import { ArrowDown, ChevronRight, Clock, Paperclip, Send, SlidersHorizontal, Sparkle, Square, Upload, X } from '@brxsys/ui-kit/icons'
 import {
   useCallback,
   useContext,
@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent,
   type ReactNode,
 } from 'react'
 import {
@@ -16,11 +17,14 @@ import {
   toolResults,
   type ContentBlock,
   type ContextSize,
+  type FileBlock,
   type Message,
   type Queued,
   type ToolResultBlock,
   type ToolUseBlock,
 } from '../api'
+import { useAttachments } from './attachments'
+import { AttachmentChips, MessageFiles } from './FileChips'
 import { buildPieces, type Piece, type Source } from './chains'
 import { matchCommands } from './commands'
 import { ContextMeter } from './ContextMeter'
@@ -45,8 +49,8 @@ export type ConversationProps = {
   /** null while loading; empty for a new session. */
   messages: Message[] | null
   error: string | null
-  /** The user's message until it's stored. */
-  pending: string | null
+  /** The user's message (its text and files) until it's stored. */
+  pending: { text: string; files: FileBlock[] } | null
   /** The reply as it comes, until it's stored; null when there's no run. */
   reply: ContentBlock[] | null
   /** Why the last run failed. */
@@ -64,8 +68,9 @@ export type ConversationProps = {
   liveResults: Record<string, ToolResultBlock>
   /** The call that runs now; calls of the run without a result and not running wait their turn. */
   current: string | null
-  /** A message or a command; false keeps it in the composer (e.g. a command that can't run). */
-  onSend: (text: string) => boolean
+  /** A message (with the files attached to it) or a command; false keeps it in the composer (e.g.
+   * a command that can't run). */
+  onSend: (text: string, files: FileBlock[]) => boolean
   onStop: () => void
   onAnswer: (call: string, approve: boolean) => void
   /** What the user sent while a run went on, waiting its turn: shown at the end, each of which
@@ -593,8 +598,27 @@ export function Conversation({
     return () => observer.disconnect()
   }, [olderRow, loadOlderIfNear])
 
-  const send = (text: string) => {
-    if (!onSend(text)) return false
+  // Files dropped anywhere on the conversation go to the composer.
+  const attachments = useAttachments()
+  const [dropping, setDropping] = useState(false)
+  const carriesFiles = (event: DragEvent) => !readOnly && event.dataTransfer.types.includes('Files')
+  // Files dropped anywhere else on the page are refused, rather than opened in the page's place.
+  useEffect(() => {
+    const refuse = (event: globalThis.DragEvent) => {
+      if (event.defaultPrevented || !event.dataTransfer?.types.includes('Files')) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'none'
+    }
+    window.addEventListener('dragover', refuse)
+    window.addEventListener('drop', refuse)
+    return () => {
+      window.removeEventListener('dragover', refuse)
+      window.removeEventListener('drop', refuse)
+    }
+  }, [])
+
+  const send = (text: string, files: FileBlock[]) => {
+    if (!onSend(text, files)) return false
     // What's sent shows at the end, wherever the user was reading.
     jump()
     return true
@@ -657,6 +681,8 @@ export function Conversation({
       />
     ) : piece.kind === 'writing' ? (
       <Bubble key={piece.key} role={piece.role} text="" writing />
+    ) : piece.kind === 'files' ? (
+      <MessageFiles key={piece.key} files={piece.files} />
     ) : (
       <BlockView
         key={piece.key}
@@ -670,7 +696,37 @@ export function Conversation({
 
   return (
     <SubagentsContext.Provider value={subagentsContext}>
-    <section className={cx('chat-main', readOnly && 'chat-main--read-only')}>
+    <section
+      className={cx('chat-main', readOnly && 'chat-main--read-only')}
+      onDragEnter={(event) => {
+        if (!carriesFiles(event)) return
+        event.preventDefault()
+        setDropping(true)
+      }}
+      onDragOver={(event) => {
+        if (!carriesFiles(event)) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+        setDropping(true)
+      }}
+      onDragLeave={(event) => {
+        // Only leaving the conversation, not moving between what's in it.
+        if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+        setDropping(false)
+      }}
+      onDrop={(event) => {
+        setDropping(false)
+        if (!carriesFiles(event)) return
+        event.preventDefault()
+        attachments.add(event.dataTransfer.files)
+      }}
+    >
+      {dropping && (
+        <div className="chat-drop" aria-hidden>
+          <Upload />
+          Drop files to attach them
+        </div>
+      )}
       <div
         className="chat-messages"
         ref={scroller}
@@ -723,7 +779,8 @@ export function Conversation({
               is stored, and with it its state: open or closed, what slides. */}
           {[
             ...pieces.filter((piece) => !piece.reply).map(renderPiece),
-            pending !== null && <Bubble key="pending" role="user" text={pending} pending />,
+            pending !== null && <Bubble key="pending" role="user" text={pending.text} pending />,
+            pending !== null && <MessageFiles key="pending-files" files={pending.files} pending />,
             running && compacting && (
               <p key="compacting" className="chat-note chat-compacting" role="status">
                 <span className="bx-spinner" aria-hidden />
@@ -783,6 +840,7 @@ export function Conversation({
           footer
         ) : (
           <Composer
+            attachments={attachments}
             busy={pending !== null}
             running={running}
             answering={approval !== null}
@@ -958,7 +1016,8 @@ function QueuedBubble({ item, onSendNow, onRemove }: { item: Queued; onSendNow: 
   const text = item.kind === 'compact' ? `/compact${item.text ? ` ${item.text}` : ''}` : item.text
   return (
     <div className="chat-queued">
-      <div className="chat-bubble chat-bubble--user chat-bubble--pending chat-bubble--queued">{text}</div>
+      {text && <div className="chat-bubble chat-bubble--user chat-bubble--pending chat-bubble--queued">{text}</div>}
+      <MessageFiles files={item.files ?? []} pending />
       <div className="chat-queued-bar">
         <span className="chat-queued-label">
           <Clock aria-hidden />
@@ -979,6 +1038,7 @@ function QueuedBubble({ item, onSendNow, onRemove }: { item: Queued; onSendNow: 
  * Shift for a new line, Enter starts a new line and the send button sends; commands are picked by
  * tapping them. */
 function Composer({
+  attachments,
   busy,
   running,
   answering,
@@ -989,6 +1049,8 @@ function Composer({
   onToggleSettings,
   context,
 }: {
+  /** The files attached to the message: picked, pasted or dropped. */
+  attachments: ReturnType<typeof useAttachments>
   /** Sending waits. */
   busy: boolean
   /** A reply is on the way: what's sent is queued, and with nothing typed the send button stops
@@ -996,8 +1058,8 @@ function Composer({
   running: boolean
   /** A call waits for approval: what's typed declines it, so the button sends it. */
   answering: boolean
-  /** False keeps the text. */
-  onSend: (text: string) => boolean
+  /** False keeps the text and the files. */
+  onSend: (text: string, files: FileBlock[]) => boolean
   onStop: () => void
   /** Where the text is kept until it's sent: loaded when the composer opens, saved as it's typed. */
   draft?: DraftStore
@@ -1008,6 +1070,12 @@ function Composer({
 }) {
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
+  const files = attachments.items.flatMap((item) => (item.file ? [item.file] : []))
+  const uploading = attachments.items.some((item) => item.status === 'uploading')
+  const failed = attachments.items.some((item) => item.status === 'failed')
+  /** Sending waits for the uploads, and for the failed ones to be removed. */
+  const held = uploading || failed
   const touch = useTouchOnly()
   const menuId = useId()
   /** The command picked in the menu, by its place among the ones that fit. */
@@ -1069,11 +1137,12 @@ function Composer({
 
   const send = () => {
     const message = text.trim()
-    if (!message || busy) return
-    if (!onSend(message)) return
+    if ((!message && files.length === 0) || busy || held) return
+    if (!onSend(message, files)) return
     // Sent: the draft goes at once.
     keep('')
     saveDraft()
+    attachments.clear()
   }
 
   /** Fills in the command, ready for what it takes. */
@@ -1115,6 +1184,7 @@ function Composer({
           ))}
         </ul>
       )}
+      <AttachmentChips items={attachments.items} onRemove={attachments.remove} />
       <Sparkle className="chat-composer-icon" aria-hidden />
       <textarea
         ref={input}
@@ -1137,6 +1207,15 @@ function Composer({
         onChange={(event) => {
           keep(event.target.value)
           setPicked(0)
+        }}
+        onPaste={(event) => {
+          const pasted = event.clipboardData.files
+          // Rich text (from a word processor or a spreadsheet) often comes with a picture of
+          // itself too: it's pasted as text. An image copied from a page has no plain text.
+          const types = event.clipboardData.types
+          if (pasted.length === 0 || (types.includes('text/html') && types.includes('text/plain'))) return
+          event.preventDefault()
+          attachments.add(pasted)
         }}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return
@@ -1169,6 +1248,28 @@ function Composer({
         }}
       />
       <ContextMeter context={context} />
+      <input
+        ref={picker}
+        type="file"
+        multiple
+        hidden
+        onChange={(event) => {
+          attachments.add(event.target.files ?? [])
+          // The same file can be picked again.
+          event.target.value = ''
+        }}
+      />
+      <IconButton
+        variant="ghost"
+        size="sm"
+        className="chat-attach-button"
+        label="Attach files"
+        icon={<Paperclip />}
+        onClick={(event) => {
+          event.stopPropagation()
+          picker.current?.click()
+        }}
+      />
       {settingsOpen !== undefined && (
         <IconButton
           variant="ghost"
@@ -1183,7 +1284,7 @@ function Composer({
           }}
         />
       )}
-      {running && !text.trim() ? (
+      {running && !text.trim() && attachments.items.length === 0 ? (
         <button
           type="button"
           className="chat-send"
@@ -1203,8 +1304,8 @@ function Composer({
           type="submit"
           className="chat-send"
           aria-label="Send"
-          title="Send"
-          disabled={busy || !text.trim()}
+          title={uploading ? 'Waiting for the files to upload' : failed ? 'Remove the files that failed first' : 'Send'}
+          disabled={busy || held || (!text.trim() && files.length === 0)}
           // Tapped without taking the focus from the text, so a phone's keyboard stays open.
           onPointerDown={(event) => event.preventDefault()}
         >

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{Context, Request, Run};
 use crate::{
-    images,
+    attachments, images,
     providers::Providers,
     sessions::{ContextChange, Message},
 };
@@ -57,7 +57,8 @@ const PROMPT: &str = "You write the summary that replaces a conversation between
 brxsys agent, an assistant that works on the user's self-hosted system with tools. The agent goes \
 on from your summary alone: the conversation is gone from its view. Write what it needs to go on \
 as if nothing was lost: what the user wants and asked for, in their words where it matters; what \
-was done and found, with the exact names, paths, commands, URLs, ids and versions; decisions and \
+was done and found, with the exact names, paths, commands, URLs, ids and versions; the files the \
+user attached, each with its file id, as in its `[Attached file: ...]` line; decisions and \
 why; the user's preferences and corrections; what's in progress, what's left, and open questions. \
 Leave out what no longer matters, such as dead ends that taught nothing. Never write out secrets \
 such as passwords, tokens or keys. Answer with only the summary, in Markdown.";
@@ -106,7 +107,8 @@ pub(super) fn due(used: Option<u64>, window: Option<u64>) -> Option<u64> {
 ///   calls summarises too, and those an earlier compaction of the same run kept;
 /// - the messages the run answers: those after its last reply. These aren't summarised.
 ///
-/// Only their text stays.
+/// Only their text stays, with the lines of the files attached to them (see `attachments.rs`),
+/// which aren't clipped.
 pub(super) fn keep(messages: &[Message], window: Option<u64>) -> (usize, Vec<Value>) {
     let new = messages
         .iter()
@@ -121,7 +123,7 @@ pub(super) fn keep(messages: &[Message], window: Option<u64>) -> (usize, Vec<Val
         .iter()
         .rposition(|message| message.role == "assistant" && !calls_tools(message))
         .map_or(0, |reply| reply + 1);
-    let mut kept: Vec<(&str, &str, String)> = Vec::new();
+    let mut kept: Vec<(&str, &str, Written)> = Vec::new();
     // The first message is among the new ones only when nothing is summarised.
     if split > 0
         && let Some(first) = messages
@@ -147,7 +149,7 @@ pub(super) fn keep(messages: &[Message], window: Option<u64>) -> (usize, Vec<Val
                 .filter(|block| block.get(KEPT).is_some_and(|kind| kind != FIRST))
                 .filter_map(|block| block["text"].as_str())
                 .map(|text| text.split_once("\n\n").map_or(text, |(_, text)| text));
-            kept.extend(carried.map(|text| (REQUEST, REQUEST_LABEL, text.to_owned())));
+            kept.extend(carried.map(|text| (REQUEST, REQUEST_LABEL, Written::text(text))));
         } else if index > 0
             && message.role == "user"
             && is_written(message)
@@ -165,15 +167,16 @@ pub(super) fn keep(messages: &[Message], window: Option<u64>) -> (usize, Vec<Val
     let budget = window.unwrap_or(DEFAULT_WINDOW) * KEPT_PERCENT / 100 * CHARS_PER_TOKEN;
     let lengths: Vec<_> = kept
         .iter()
-        .map(|(_, _, text)| text.chars().count())
+        .map(|(_, _, written)| written.text.chars().count())
         .collect();
     let shares = shares(&lengths, usize::try_from(budget).unwrap_or(usize::MAX));
     let kept = kept
         .into_iter()
         .zip(shares)
-        .map(|((kind, label, text), share)| {
-            let text = clip_middle(&text, share);
-            json!({ "type": "text", "text": format!("{label}\n\n{text}"), KEPT: kind })
+        .map(|((kind, label, written), share)| {
+            let parts = [label.to_owned(), clip_middle(&written.text, share), written.files];
+            let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+            json!({ "type": "text", "text": parts.join("\n\n"), KEPT: kind })
         })
         .collect();
     (split, kept)
@@ -202,29 +205,48 @@ fn calls_tools(message: &Message) -> bool {
         .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
 }
 
-/// Whether someone wrote it: text, and no tool results.
+/// Whether someone wrote it: text or attached files, and no tool results.
 fn is_written(message: &Message) -> bool {
     let blocks = message
         .content
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    blocks.iter().any(|block| block["type"] == "text")
+    blocks
+        .iter()
+        .any(|block| block["type"] == "text" || attachments::is_file(block))
         && !blocks.iter().any(|block| block["type"] == "tool_result")
 }
 
-/// The message's text, if it has any.
-fn text_of(message: &Message) -> Option<String> {
-    let text: Vec<_> = message
-        .content
-        .as_array()
-        .into_iter()
-        .flatten()
+/// What someone wrote in a message: its text, and the lines of the files attached to it.
+struct Written {
+    text: String,
+    files: String,
+}
+
+impl Written {
+    fn text(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            files: String::new(),
+        }
+    }
+}
+
+/// The message's text and files, if it has any.
+fn text_of(message: &Message) -> Option<Written> {
+    let blocks = message.content.as_array().map(Vec::as_slice).unwrap_or_default();
+    let text: Vec<_> = blocks
+        .iter()
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .filter(|text| !text.trim().is_empty())
         .collect();
-    (!text.is_empty()).then(|| text.join("\n\n"))
+    let files: Vec<_> = blocks.iter().filter_map(attachments::line).collect();
+    (!text.is_empty() || !files.is_empty()).then(|| Written {
+        text: text.join("\n\n"),
+        files: files.join("\n"),
+    })
 }
 
 /// The conversation from the last compaction's summary on: what the model gets.
@@ -364,6 +386,8 @@ fn transcript(messages: &[Message]) -> String {
                     block["name"].as_str().unwrap_or("a tool"),
                     clip(&block["input"].to_string(), MAX_INPUT)
                 ),
+                // Nor are attached files: the summary keeps their lines, with their ids.
+                Some("file") => format!("User: {}", attachments::line(block).unwrap_or_default()),
                 // Images aren't summarised: they stay in the file store, by id.
                 Some("image") => {
                     let who = if assistant { "Agent" } else { "User" };
@@ -498,6 +522,24 @@ mod tests {
             transcript(&messages),
             "Result: the page\n[image: f1]\n\nUser: [image: f1]"
         );
+    }
+
+    #[test]
+    fn keeps_the_lines_of_attached_files() {
+        let file = json!({ "type": "file", "file_id": "f1", "filename": "a.pdf", "content_type": "application/pdf", "size": 10 });
+        let line = "[Attached file: a.pdf (application/pdf, 10 B), file id f1]";
+        let with_text = message("user", json!([{ "type": "text", "text": "edit this" }, file.clone()]));
+        let only_file = message("user", json!([file]));
+        assert_eq!(
+            transcript(&[with_text.clone(), only_file.clone()]),
+            format!("User: edit this\n\nUser: {line}\n\nUser: {line}")
+        );
+        // A message with only files is new too, and kept with its lines.
+        let (split, kept) = keep(&[with_text, only_file], None);
+        assert_eq!(split, 0);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["text"], format!("{NEW_LABEL}\n\nedit this\n\n{line}"));
+        assert_eq!(kept[1]["text"], format!("{NEW_LABEL}\n\n{line}"));
     }
 
     #[test]

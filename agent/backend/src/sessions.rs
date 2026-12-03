@@ -17,7 +17,7 @@ use sqlx::{FromRow, SqliteExecutor};
 use brxsys_provider_api::{Effort, Usage};
 
 use crate::{
-    AppState,
+    AppState, attachments,
     error::ApiError,
     folders,
     patch::Patch,
@@ -646,7 +646,11 @@ pub async fn load_messages<'e>(db: impl SqliteExecutor<'e>, id: i64) -> Result<V
 
 #[derive(Deserialize)]
 struct SendMessage {
+    #[serde(default)]
     text: String,
+    /// The ids of files in the system's file store the user attached (see `attachments.rs`).
+    #[serde(default)]
+    files: Vec<String>,
     /// What to answer with, as the page shows it; stored on the session.
     #[serde(flatten)]
     model: ModelChoice,
@@ -661,12 +665,27 @@ async fn send(
     Path(id): Path<i64>,
     Json(body): Json<SendMessage>,
 ) -> Result<Response, ApiError> {
-    let events = start_turn(&state, user, id, &body.text, body.model, None).await?;
+    check_message(&body.text, body.files.len())?;
+    ensure_owned(&state.db, user, id).await?;
+    let files = attachments::resolve(state.tools.api(), &body.files).await?;
+    let events = start_turn(&state, user, id, &body.text, files, body.model, None).await?;
     Ok(runs::sse(events).into_response())
 }
 
+/// Refuses a message without text or files, and one with too much text.
+pub fn check_message(text: &str, files: usize) -> Result<(), ApiError> {
+    let text = text.trim();
+    if (text.is_empty() && files == 0) || text.len() > MAX_MESSAGE_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "a message must have text or files, and at most {MAX_MESSAGE_LEN} bytes of text"
+        )));
+    }
+    Ok(())
+}
+
 /// Stores a message of the user's in their session and starts the run that answers it, with the
-/// model given (which the session keeps). The run's events, as [`send`] describes them.
+/// model given (which the session keeps). `files` are the blocks of the files attached to it (see
+/// `attachments::resolve`), stored after the text. The run's events, as [`send`] describes them.
 /// `watchdog` names the package that sends it on the user's behalf, which marks the message as
 /// its for the page.
 pub async fn start_turn(
@@ -674,15 +693,12 @@ pub async fn start_turn(
     user: User,
     id: i64,
     text: &str,
+    files: Vec<Value>,
     model: ModelChoice,
     watchdog: Option<&str>,
 ) -> Result<impl futures_util::Stream<Item = runs::SseItem> + Send + use<>, ApiError> {
+    check_message(text, files.len())?;
     let text = text.trim();
-    if text.is_empty() || text.len() > MAX_MESSAGE_LEN {
-        return Err(ApiError::BadRequest(format!(
-            "a message must be 1-{MAX_MESSAGE_LEN} bytes"
-        )));
-    }
     let model = validate_model(model)?;
     let (Some(provider), Some(model_id)) = (model.provider.clone(), model.model.clone()) else {
         return Err(ApiError::BadRequest("choose a model to send with".into()));
@@ -716,11 +732,15 @@ pub async fn start_turn(
         ..
     } = fetch(&mut *tx, id).await?;
     let earlier = load_messages(&mut *tx, id).await?;
-    let mut block = json!({ "type": "text", "text": text });
-    if let Some(package) = watchdog {
-        block[WATCHDOG] = json!(package);
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        let mut block = json!({ "type": "text", "text": text });
+        if let Some(package) = watchdog {
+            block[WATCHDOG] = json!(package);
+        }
+        content.push(block);
     }
-    let mut content = vec![block];
+    content.extend(files);
     if approvals_in_effect(&earlier) != approvals {
         content.insert(0, approvals_note(&approvals));
     }
