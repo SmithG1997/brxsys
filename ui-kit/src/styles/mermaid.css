@@ -1,0 +1,123 @@
+/* A Mermaid diagram in Markdown: a bar with its actions over the diagram or its source. */
+.bx-mermaid {
+  max-width: 100%;
+  min-width: 0;
+  margin: 0 0 10px;
+}
+
+.bx-mermaid:last-child {
+  margin-bottom: 0;
+}
+
+.bx-mermaid > .bx-code-block {
+  margin: 0;
+}
+
+.bx-mermaid-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--bx-button-height-sm);
+  margin-bottom: 4px;
+}
+
+.bx-mermaid-label {
+  margin-right: auto;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Wide diagrams scroll sideways here instead of widening the text around them. */
+.bx-mermaid-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface);
+  scrollbar-width: thin;
+}
+
+.bx-mermaid-diagram {
+  display: block;
+  margin: 0;
+  padding: 12px;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.bx-mermaid-diagram:focus-visible {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: -2px;
+}
+
+/* Its own size: the surrounding Markdown's image rules (fit the column, borders) don't apply. */
+.bx-mermaid .bx-mermaid-diagram img.bx-mermaid-image {
+  display: block;
+  max-width: none;
+  max-height: none;
+  height: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.bx-mermaid-note {
+  margin: 4px 0 0;
+  color: var(--bx-text-2);
+  font-size: var(--bx-text-small);
+}
+
+/* Content full size over the page, e.g. a diagram. */
+.bx-lightbox {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  border: 0;
+  background: transparent;
+}
+
+.bx-lightbox[open] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bx-lightbox::backdrop {
+  background: rgb(0 0 0 / 0.82);
+}
+
+/* Scrolls when its content is bigger than the screen (a diagram at its own size). */
+.bx-lightbox-content {
+  display: flex;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: auto;
+  padding: 16px;
+  border-radius: var(--bx-radius-card);
+  background: var(--bx-surface);
+  overscroll-behavior: contain;
+}
+
+/* Sized by the code: centred while it fits, scrolled from its start when it doesn't. */
+.bx-lightbox-image {
+  display: block;
+  flex: none;
+  max-width: none;
+  margin: auto;
+}
+
+.bx-lightbox-actions {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  display: flex;
+  gap: 4px;
+}

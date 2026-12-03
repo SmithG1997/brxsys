@@ -1,6 +1,6 @@
-import { IconButton, useToast } from '@brxsys/ui-kit'
+import { IconButton, MermaidBlock, fenceClosed, mermaidSource, useToast } from '@brxsys/ui-kit'
 import { Download, ImageOff, X } from '@brxsys/ui-kit/icons'
-import { useEffect, useRef, useState, type ComponentProps } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ComponentProps } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -203,21 +203,36 @@ function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & {
   )
 }
 
+/** The text being rendered, for the code blocks: whether a reply still being written has closed
+ * a block's fence. In a context, so the components stay the same and nothing remounts per word. */
+const Source = createContext<{ text: string; writing: boolean }>({ text: '', writing: false })
+
+/** A code block; a ```mermaid one is drawn as a diagram once it's complete. */
+function Pre({ node, ...props }: ComponentProps<'pre'> & { node?: unknown }) {
+  const { text, writing } = useContext(Source)
+  const source = mermaidSource(node)
+  if (source !== null) return <MermaidBlock source={source} complete={!writing || fenceClosed(text, node)} />
+  return <pre {...props} className="bx-code-block" />
+}
+
 /** Raw HTML in the text isn't rendered (react-markdown's default), so a reply can't inject markup.
  * react-markdown's default `urlTransform` keeps `/api/files/<id>` and same-origin URLs as they are. */
 const components: Components = {
   a: Link,
   img: Image,
-  pre: ({ node: _node, ...props }) => <pre {...props} className="bx-code-block" />,
+  pre: Pre,
 }
 
-/** A reply's text, as Markdown with GitHub's extensions (tables, task lists, strikethrough). */
-export function Markdown({ text }: { text: string }) {
+/** A reply's text, as Markdown with GitHub's extensions (tables, task lists, strikethrough).
+ * `writing`: the reply is still coming, so its last code block may be unfinished. */
+export function Markdown({ text, writing = false }: { text: string; writing?: boolean }) {
   return (
     <div className="chat-markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
-      </ReactMarkdown>
+      <Source.Provider value={{ text, writing }}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {text}
+        </ReactMarkdown>
+      </Source.Provider>
     </div>
   )
 }

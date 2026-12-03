@@ -1001,7 +1001,7 @@ function Bubble({
           {!text ? (
             <span className="chat-dots" aria-label="Writing" />
           ) : role === 'assistant' ? (
-            <Markdown text={text} />
+            <Markdown text={text} writing={writing} />
           ) : (
             text
           )}

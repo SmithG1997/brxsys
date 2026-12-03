@@ -30,7 +30,8 @@ For Docker builds the project needs the repo root as its context. See `system/.d
   - forms: `Field`, `Input`, `CopyField`, `Select`, `Toggle`, `Checkbox`;
   - layout: `Container`, `PageHeader`, `Card`, `Stat`, `Meter`;
   - lists: `List`, `DescriptionList`, `Table`, `Steps`;
-  - feedback: `Modal`, `Banner`, `EmptyState`, `CodeBlock`, toasts via `ToastProvider` / `useToast`.
+  - feedback: `Modal`, `Banner`, `EmptyState`, `CodeBlock`, toasts via `ToastProvider` / `useToast`;
+  - Markdown: `MermaidBlock` draws a ```` ```mermaid ```` block (with `mermaidSource` / `fenceClosed` to find one in react-markdown's `pre`), `Lightbox` shows content full size. Mermaid is loaded with `import()` on the first diagram, so it stays out of an app's main chunk.
 
 ## Phones and touch screens
 
