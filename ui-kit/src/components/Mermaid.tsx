@@ -1,5 +1,5 @@
-import { Check, Code, Copy, Maximize2, Workflow, X } from 'lucide-react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Check, Code, Copy, Maximize2, Minimize2, Workflow, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { copyText } from '../clipboard'
 import { useTheme, type Theme } from '../theme'
@@ -8,18 +8,34 @@ import { IconButton } from './Button'
 /** What Tab can reach in the lightbox. */
 const FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
 
+/** Keeps an event from reaching React parents. */
+const stop = (event: SyntheticEvent) => event.stopPropagation()
+
 /**
  * Content full size over the page. Built on <dialog>: Escape, a click anywhere but the content or
- * the close button closes it. In a portal, since it's opened from inside text. Tab stays on its
+ * the buttons closes it. In a portal, since it's opened from inside text. Tab stays on its
  * controls: in a package's iframe, the browser would otherwise move focus out to the shell.
+ * `actions` go next to the close button.
  */
-export function Lightbox({ label, onClose, children }: { label: string; onClose: () => void; children: ReactNode }) {
+export function Lightbox({
+  label,
+  onClose,
+  actions,
+  children,
+}: {
+  label: string
+  onClose: () => void
+  actions?: ReactNode
+  children: ReactNode
+}) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const dialog = ref.current
     if (dialog && !dialog.open) dialog.showModal()
   }, [])
   return createPortal(
+    // React events bubble through the portal to the opener's React parents (e.g. a double click
+    // that would open the editor of the text around it): none leave the lightbox.
     <dialog
       ref={ref}
       className="bx-lightbox"
@@ -31,11 +47,22 @@ export function Lightbox({ label, onClose, children }: { label: string; onClose:
       // The browser may close it without a cancel event (e.g. a second Escape in a row): follow it.
       onClose={onClose}
       onClick={(event) => {
-        // React events bubble through the portal to the opener's React parents.
-        event.stopPropagation()
-        if (!(event.target as Element).closest('.bx-lightbox-content')) onClose()
+        stop(event)
+        // The second click of the double click that opened it isn't a click to close it.
+        if (event.detail > 1) return
+        if (!(event.target as Element).closest('.bx-lightbox-content, .bx-lightbox-actions')) onClose()
       }}
+      onDoubleClick={stop}
+      onMouseDown={stop}
+      onMouseUp={stop}
+      onPointerDown={stop}
+      onPointerUp={stop}
+      onTouchStart={stop}
+      onTouchEnd={stop}
+      onContextMenu={stop}
+      onKeyUp={stop}
       onKeyDown={(event) => {
+        stop(event)
         if (event.key !== 'Tab') return
         const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)]
         const at = controls.indexOf(document.activeElement as HTMLElement)
@@ -46,14 +73,74 @@ export function Lightbox({ label, onClose, children }: { label: string; onClose:
       }}
     >
       <div className="bx-lightbox-content">{children}</div>
-      <IconButton className="bx-lightbox-close" label="Close" icon={<X />} onClick={onClose} />
+      <div className="bx-lightbox-actions">
+        {actions}
+        <IconButton className="bx-lightbox-close" label="Close" icon={<X />} onClick={onClose} />
+      </div>
     </dialog>,
     document.body,
   )
 }
 
-/** A drawn diagram, as an SVG image of its own size; or a diagram Mermaid couldn't draw. */
-type Drawn = { url: string; width: number; height: number } | { failed: true }
+/** A drawn diagram, as an SVG image of its own size. */
+type Image = { url: string; width: number; height: number }
+/** A drawn diagram, or a diagram Mermaid couldn't draw. */
+type Drawn = Image | { failed: true }
+
+/** The lightbox's padding and its content's, around the diagram. */
+const LIGHTBOX_INSET = 64
+/** A small diagram is shown at most this much bigger than its own size. */
+const MAX_UPSCALE = 2
+
+/** The window's size, following it. */
+function useViewport() {
+  const [size, setSize] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }))
+  useEffect(() => {
+    const resize = () => setSize({ width: window.innerWidth, height: window.innerHeight })
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
+  return size
+}
+
+/**
+ * A diagram in the lightbox. One that fits the screen is shown fit to it (up to MAX_UPSCALE). A
+ * bigger one is shown at its own size, so its labels can be read, and scrolls; a button switches
+ * it to fit the screen for an overview and back.
+ */
+function FullSizeDiagram({ image, onClose }: { image: Image; onClose: () => void }) {
+  const viewport = useViewport()
+  const fit = Math.min(
+    (viewport.width - LIGHTBOX_INSET) / image.width,
+    (viewport.height - LIGHTBOX_INSET) / image.height,
+    MAX_UPSCALE,
+  )
+  const [fitted, setFitted] = useState(false)
+  const big = fit < 1
+  const scale = big && !fitted ? 1 : Math.max(fit, 0.01)
+  return (
+    <Lightbox
+      label="Diagram"
+      onClose={onClose}
+      actions={
+        big && (
+          <IconButton
+            label={fitted ? 'Actual size' : 'Fit to screen'}
+            icon={fitted ? <Maximize2 /> : <Minimize2 />}
+            onClick={() => setFitted((value) => !value)}
+          />
+        )
+      }
+    >
+      <img
+        className="bx-lightbox-image"
+        src={image.url}
+        alt="Diagram"
+        style={{ width: image.width * scale, height: image.height * scale }}
+      />
+    </Lightbox>
+  )
+}
 
 /** Wait this long after a block settles before drawing it, so typing in a preview doesn't draw
  * every keystroke. */
@@ -149,8 +236,14 @@ function drawCached(source: string, theme: Theme): Promise<Drawn> {
 export function MermaidBlock({ source, complete = true }: { source: string; complete?: boolean }) {
   const [theme] = useTheme()
   const key = cacheKey(source, theme)
-  // The last drawing, kept while the next one is drawn (e.g. after the theme changed).
-  const [last, setLast] = useState<{ key: string; source: string; result: Drawn } | null>(null)
+  // The last drawing, kept while the next one is drawn (after the theme or the source changed), so
+  // the block doesn't fall back to code in between and an open lightbox stays open.
+  const [last, setLast] = useState<{ source: string; result: Drawn } | null>(null)
+  // A drawing found in the cache counts as the last one too (React's way of storing something
+  // from an earlier render: a guarded update while rendering).
+  const cached = complete ? drawn.get(key) : undefined
+  if (cached && (last?.source !== source || last.result !== cached)) setLast({ source, result: cached })
+  const hasDrawn = last !== null
   const [showSource, setShowSource] = useState(false)
   const [copied, setCopied] = useState(false)
   const [open, setOpen] = useState(false)
@@ -160,14 +253,18 @@ export function MermaidBlock({ source, complete = true }: { source: string; comp
   useEffect(() => {
     if (!complete || drawn.has(key)) return
     let live = true
-    const timer = window.setTimeout(() => {
-      drawCached(source, theme).then((result) => live && setLast({ key, source, result }))
-    }, DEBOUNCE_MS)
+    // The first drawing isn't held back: only changes to a drawn block are debounced.
+    const timer = window.setTimeout(
+      () => {
+        drawCached(source, theme).then((result) => live && setLast({ source, result }))
+      },
+      hasDrawn ? DEBOUNCE_MS : 0,
+    )
     return () => {
       live = false
       window.clearTimeout(timer)
     }
-  }, [complete, key, source, theme])
+  }, [complete, key, source, theme, hasDrawn])
 
   useEffect(() => {
     if (!copied) return
@@ -182,8 +279,10 @@ export function MermaidBlock({ source, complete = true }: { source: string; comp
     opener.current?.focus()
   }, [open])
 
-  const cached = drawn.get(key)
-  const result = !complete ? null : (cached ?? (last && last.source === source ? last.result : null))
+  const current = cached ?? (last && last.source === source ? last.result : null)
+  // Until this source is drawn, the previous diagram stays (not a previous failure: its note).
+  const previous = last && 'url' in last.result ? last.result : null
+  const result = !complete ? null : (current ?? previous)
   const image = result && 'url' in result ? result : null
   const failed = result !== null && 'failed' in result
   const diagram = image !== null && !showSource
@@ -197,7 +296,9 @@ export function MermaidBlock({ source, complete = true }: { source: string; comp
 
   return (
     <div className="bx-mermaid">
-      <div className="bx-mermaid-bar">
+      {/* Its buttons and the diagram are clicked on: a double click there isn't one on the text
+          around (e.g. the kanban opens a description's editor on one). */}
+      <div className="bx-mermaid-bar" onDoubleClick={stop}>
         <span className="bx-mermaid-label">Mermaid</span>
         {image && (
           <IconButton
@@ -228,7 +329,7 @@ export function MermaidBlock({ source, complete = true }: { source: string; comp
         )}
       </div>
       {diagram ? (
-        <div className="bx-mermaid-scroll">
+        <div className="bx-mermaid-scroll" onDoubleClick={stop}>
           <button
             ref={opener}
             type="button"
@@ -244,15 +345,13 @@ export function MermaidBlock({ source, complete = true }: { source: string; comp
       )}
       {failed && <p className="bx-mermaid-note">Couldn't render diagram</p>}
       {open && image && (
-        <Lightbox
-          label="Diagram"
+        <FullSizeDiagram
+          image={image}
           onClose={() => {
             refocus.current = true
             setOpen(false)
           }}
-        >
-          <img className="bx-lightbox-image" src={image.url} alt="Diagram" />
-        </Lightbox>
+        />
       )}
     </div>
   )
