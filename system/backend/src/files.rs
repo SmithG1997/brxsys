@@ -1,6 +1,7 @@
 //! The system file store: any authenticated caller (a user, an API token, a package, a package
 //! page) uploads a file with `POST /api/files?filename=<name>` and gets an id; anyone
-//! authenticated downloads it from `/api/files/<id>`. Mostly for images that agents show users.
+//! authenticated downloads it from `/api/files/<id>`, whole or a single byte range (so video can
+//! seek without being downloaded whole). Mostly for images that agents show users.
 //! The bytes are in `$DATA_DIR/files/<id>`, the metadata in the `files` table. Files are kept
 //! forever: there's no delete and no list.
 
@@ -8,7 +9,7 @@ use std::{
     io,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use axum::{
@@ -16,13 +17,14 @@ use axum::{
     body::Body,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
-            CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
-            CONTENT_TYPE, VARY, X_CONTENT_TYPE_OPTIONS,
+            ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+            CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, VARY,
+            X_CONTENT_TYPE_OPTIONS,
         },
     },
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::StreamExt;
@@ -30,7 +32,7 @@ use sea_query::{Expr, ExprTrait, Iden, Query as Sql};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tempfile::NamedTempFile;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::{
@@ -40,7 +42,7 @@ use crate::{
 };
 
 /// The largest file the store takes.
-pub const MAX_SIZE: u64 = 25 * 1024 * 1024;
+pub const MAX_SIZE: u64 = 200 * 1024 * 1024;
 const MAX_FILENAME_LEN: usize = 255;
 const MAX_CONTENT_TYPE_LEN: usize = 255;
 /// Random bytes in an id; hex-encoded, an id is twice as long.
@@ -50,6 +52,9 @@ const ID_BYTES: usize = 16;
 const TEMP_PREFIX: &str = ".upload-";
 /// An upload whose client sends nothing for this long is dropped, with its temp file.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// The read buffer of a download's stream; larger than `ReaderStream`'s default 4 KiB, for big
+/// files.
+const READ_BUFFER: usize = 64 * 1024;
 /// Shown inline; anything else (SVG, HTML, ...) is a download, so it can't run on our origin.
 const INLINE_TYPES: [&str; 5] = [
     "image/png",
@@ -100,7 +105,7 @@ pub fn router() -> Router<Files> {
     Router::new()
         // The body is read as a stream with its own limit, so axum's default limit doesn't apply.
         .route("/", post(upload))
-        .route("/{id}", get(download))
+        .route("/{id}", get(download).head(download))
         .route("/{id}/meta", get(meta))
 }
 
@@ -284,13 +289,17 @@ async fn meta(
     Ok(Json(row.into()))
 }
 
+/// The file, or with a single `Range` the part of it it asks for (`206`). `HEAD` answers the
+/// same headers without the body, and ignores `Range` like any method but `GET` (RFC 9110).
 async fn download(
     _caller: Caller,
     State(files): State<Files>,
     Path(id): Path<String>,
+    method: Method,
+    request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let row = find_valid(&files.db, &id).await?;
-    let file = match tokio::fs::File::open(files.dir.join(&row.id)).await {
+    let mut file = match tokio::fs::File::open(files.dir.join(&row.id)).await {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             tracing::warn!(id = row.id, "a file's bytes are missing");
@@ -298,18 +307,30 @@ async fn download(
         }
         Err(err) => return Err(err.into()),
     };
-    let size = file.metadata().await?.len();
+    let metadata = file.metadata().await?;
+    let size = metadata.len();
+    // From the stored file: its size and modification time, which change only if the bytes do.
+    let modified = metadata.modified()?;
+    let since_epoch = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let etag = format!("\"{size:x}-{:x}\"", since_epoch.as_nanos());
+    let last_modified = httpdate::fmt_http_date(modified);
 
     let disposition = if is_inline(&row.content_type) {
         "inline".to_owned()
     } else {
         attachment_disposition(&row.filename)
     };
-    let content_type = HeaderValue::from_str(&row.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let headers = [
-        (CONTENT_TYPE, content_type),
-        (CONTENT_LENGTH, HeaderValue::from(size)),
+    // On every answer, 206 and 416 included.
+    let mut headers: Vec<(HeaderName, HeaderValue)> = vec![
+        (ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+        (
+            ETAG,
+            HeaderValue::from_str(&etag).map_err(ApiError::internal)?,
+        ),
+        (
+            LAST_MODIFIED,
+            HeaderValue::from_str(&last_modified).map_err(ApiError::internal)?,
+        ),
         (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         (
             CONTENT_SECURITY_POLICY,
@@ -327,7 +348,125 @@ async fn download(
             HeaderValue::from_str(&disposition).map_err(ApiError::internal)?,
         ),
     ];
-    Ok((headers, Body::from_stream(ReaderStream::new(file))).into_response())
+
+    let range = if method == Method::GET && if_range_holds(&request_headers, &etag, &last_modified)
+    {
+        request_headers
+            .get(RANGE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| parse_range(value, size))
+    } else {
+        None
+    };
+    let (status, start, len) = match range {
+        Some(RangeAnswer::Unsatisfiable) => {
+            headers.push((
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).map_err(ApiError::internal)?,
+            ));
+            headers.push((CONTENT_LENGTH, HeaderValue::from(0u64)));
+            let status = StatusCode::RANGE_NOT_SATISFIABLE;
+            return Ok((status, AppendHeaders(headers), Body::empty()).into_response());
+        }
+        Some(RangeAnswer::Part { start, end }) => {
+            headers.push((
+                CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+                    .map_err(ApiError::internal)?,
+            ));
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+        }
+        Some(RangeAnswer::Whole) | None => (StatusCode::OK, 0, size),
+    };
+    let content_type = HeaderValue::from_str(&row.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.push((CONTENT_TYPE, content_type));
+    headers.push((CONTENT_LENGTH, HeaderValue::from(len)));
+
+    if method == Method::HEAD {
+        return Ok((status, AppendHeaders(headers), Body::empty()).into_response());
+    }
+    if start > 0 {
+        file.seek(io::SeekFrom::Start(start)).await?;
+    }
+    let body = Body::from_stream(ReaderStream::with_capacity(file.take(len), READ_BUFFER));
+    Ok((status, AppendHeaders(headers), body).into_response())
+}
+
+/// Whether a `Range` may be used: there's no `If-Range`, or it names the current ETag or
+/// `Last-Modified` exactly. Otherwise the file may have changed, and it's sent whole.
+fn if_range_holds(headers: &HeaderMap, etag: &str, last_modified: &str) -> bool {
+    match headers.get(IF_RANGE) {
+        None => true,
+        Some(value) => value
+            .to_str()
+            .is_ok_and(|value| value.trim() == etag || value.trim() == last_modified),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum RangeAnswer {
+    /// Bytes `start..=end`, within the file.
+    Part { start: u64, end: u64 },
+    /// None of it is in the file: `416`.
+    Unsatisfiable,
+    /// Several ranges, or a header we don't understand: the whole file, as RFC 9110 allows.
+    Whole,
+}
+
+/// A `Range` header (`bytes=a-b`, `bytes=a-` or `bytes=-n`) against a file of `size` bytes.
+fn parse_range(header: &str, size: u64) -> RangeAnswer {
+    let Some((unit, spec)) = header.trim().split_once('=') else {
+        return RangeAnswer::Whole;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return RangeAnswer::Whole;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return RangeAnswer::Whole;
+    };
+    let number = |text: &str| -> Option<u64> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // The last `n` bytes.
+        let Some(suffix) = number(last) else {
+            return RangeAnswer::Whole;
+        };
+        if suffix == 0 {
+            return RangeAnswer::Unsatisfiable;
+        }
+        if size == 0 {
+            // Nothing to send a part of; the empty file is the answer.
+            return RangeAnswer::Whole;
+        }
+        return RangeAnswer::Part {
+            start: size.saturating_sub(suffix),
+            end: size - 1,
+        };
+    }
+    let Some(start) = number(first) else {
+        return RangeAnswer::Whole;
+    };
+    let end = if last.is_empty() {
+        u64::MAX
+    } else {
+        match number(last) {
+            Some(end) if end >= start => end,
+            _ => return RangeAnswer::Whole,
+        }
+    };
+    if start >= size {
+        return RangeAnswer::Unsatisfiable;
+    }
+    RangeAnswer::Part {
+        start,
+        end: Ord::min(end, size - 1),
+    }
 }
 
 /// The file's row; a malformed id is just not found, and never reaches the disk.
@@ -687,46 +826,82 @@ mod tests {
         );
     }
 
+    /// `size` bytes of zeros as a stream of 1 MiB chunks sharing one buffer, so a test of the
+    /// 200 MiB limit doesn't hold the whole body in memory.
+    fn zeros(size: u64) -> Body {
+        static MIB: [u8; 1024 * 1024] = [0; 1024 * 1024];
+        let chunk = bytes::Bytes::from_static(&MIB);
+        let mut left = size;
+        let chunks = std::iter::from_fn(move || {
+            if left == 0 {
+                return None;
+            }
+            let len = Ord::min(left, chunk.len() as u64);
+            left -= len;
+            Some(Ok::<_, io::Error>(chunk.slice(..len as usize)))
+        });
+        Body::from_stream(futures_util::stream::iter(chunks))
+    }
+
     #[tokio::test]
     async fn refuses_files_over_the_limit_and_keeps_nothing() {
         let s = setup().await;
-        let big = vec![0u8; MAX_SIZE as usize + 1];
+        assert_eq!(MAX_SIZE, 200 * 1024 * 1024);
         // Refused on its Content-Length, before reading.
         let request = Request::post("/api/files?filename=big.bin")
             .header(AUTHORIZATION, format!("Bearer {}", s.user))
             .header(CONTENT_LENGTH, (MAX_SIZE + 1).to_string())
             .body(Body::from("small"))
             .unwrap();
-        assert_eq!(send(&s.app, request).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-        let (status, body) = upload_as(&s.app, Some(&s.user), "big.bin", None, big.clone()).await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
-        // Streamed without one, refused once the bytes are counted.
-        let chunks = big
-            .chunks(1024 * 1024)
-            .map(|chunk| Ok::<_, io::Error>(bytes::Bytes::copy_from_slice(chunk)))
-            .collect::<Vec<_>>();
-        let (status, _) = upload_as(
-            &s.app,
-            Some(&s.user),
-            "big.bin",
-            None,
-            Body::from_stream(futures_util::stream::iter(chunks)),
-        )
-        .await;
+        let (status, _, body) = send(&s.app, request).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "files can be at most 200 MB", "{body}");
+        // Streamed without one, refused once the bytes are counted: one byte over.
+        let (status, body) =
+            upload_as(&s.app, Some(&s.user), "big.bin", None, zeros(MAX_SIZE + 1)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
         assert!(stored(&s.dir).is_empty(), "{:?}", stored(&s.dir));
 
         // Exactly the limit is fine.
-        let (status, file) = upload_as(
+        let (status, file) =
+            upload_as(&s.app, Some(&s.user), "max.bin", None, zeros(MAX_SIZE)).await;
+        assert_eq!(status, StatusCode::CREATED, "{file}");
+        assert_eq!(file["size"], MAX_SIZE);
+        let id = file["id"].as_str().unwrap();
+        assert_eq!(std::fs::metadata(s.dir.join(id)).unwrap().len(), MAX_SIZE);
+        // Its last byte, as a range, without reading the rest.
+        let (status, headers, body) = get_range(
             &s.app,
-            Some(&s.user),
-            "max.bin",
+            &s.user,
+            file["url"].as_str().unwrap(),
+            "bytes=-1",
             None,
-            vec![1u8; MAX_SIZE as usize],
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(file["size"], MAX_SIZE);
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, [0]);
+        assert_eq!(
+            headers[CONTENT_RANGE],
+            format!("bytes {}-{}/{MAX_SIZE}", MAX_SIZE - 1, MAX_SIZE - 1).as_str()
+        );
+    }
+
+    /// A GET of `path` with a `Range` header and maybe an `If-Range`.
+    async fn get_range(
+        app: &Router,
+        token: &str,
+        path: &str,
+        range: &str,
+        if_range: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::get(path)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(RANGE, range);
+        if let Some(if_range) = if_range {
+            request = request.header(IF_RANGE, if_range);
+        }
+        send(app, request.body(Body::empty()).unwrap()).await
     }
 
     #[tokio::test]
@@ -925,6 +1100,167 @@ mod tests {
                 named(Some("alice"), Some("agent")),
             ]
         );
+    }
+
+    /// The headers every download answer has, whole, partial or refused.
+    fn assert_common_headers(headers: &HeaderMap) {
+        assert_eq!(headers[ACCEPT_RANGES], "bytes");
+        assert!(headers[ETAG].to_str().unwrap().starts_with('"'));
+        assert!(headers[LAST_MODIFIED].to_str().unwrap().ends_with(" GMT"));
+        assert_eq!(headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(
+            headers[CONTENT_DISPOSITION],
+            "attachment; filename=\"data.bin\"; filename*=UTF-8''data.bin"
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_single_ranges_with_partial_content() {
+        let s = setup().await;
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let (_, file) = upload_as(&s.app, Some(&s.user), "data.bin", None, data.clone()).await;
+        let url = file["url"].as_str().unwrap();
+
+        let (status, headers, body) = get_as(&s.app, Some(&s.user), url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
+        assert_common_headers(&headers);
+        assert!(!headers.contains_key(CONTENT_RANGE));
+        let etag = headers[ETAG].to_str().unwrap().to_owned();
+        let last_modified = headers[LAST_MODIFIED].to_str().unwrap().to_owned();
+
+        for (range, start, end) in [
+            ("bytes=100-199", 100, 199),
+            ("bytes=0-0", 0, 0),
+            ("bytes=990-", 990, 999),
+            ("bytes=-10", 990, 999),
+            // Past the end: up to the end.
+            ("bytes=500-5000", 500, 999),
+            ("bytes=-5000", 0, 999),
+            ("BYTES = 5 - 9", 5, 9),
+        ] {
+            for token in [&s.user, &s.package, &s.scoped] {
+                let (status, headers, body) = get_range(&s.app, token, url, range, None).await;
+                assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
+                assert_eq!(body, &data[start..=end], "{range}");
+                assert_common_headers(&headers);
+                assert_eq!(
+                    headers[CONTENT_RANGE],
+                    format!("bytes {start}-{end}/1000").as_str(),
+                    "{range}"
+                );
+                assert_eq!(
+                    headers[CONTENT_LENGTH],
+                    (end - start + 1).to_string().as_str()
+                );
+                assert_eq!(headers[CONTENT_TYPE], "application/octet-stream");
+            }
+        }
+
+        // Nothing of it in the file.
+        for range in ["bytes=1000-", "bytes=1000-1001", "bytes=-0"] {
+            let (status, headers, body) = get_range(&s.app, &s.user, url, range, None).await;
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+            assert!(body.is_empty());
+            assert_eq!(headers[CONTENT_RANGE], "bytes */1000");
+            assert_common_headers(&headers);
+        }
+
+        // Several ranges or a malformed header: the whole file.
+        for range in [
+            "bytes=0-9,20-29",
+            "bytes=0-9, 990-",
+            "bytes=9-0",
+            "bytes=abc",
+            "bytes=1-2-3",
+            "bytes=-",
+            "items=0-9",
+            "0-9",
+            "bytes=99999999999999999999999-",
+        ] {
+            let (status, headers, body) = get_range(&s.app, &s.user, url, range, None).await;
+            assert_eq!(status, StatusCode::OK, "{range}");
+            assert_eq!(body, data, "{range}");
+            assert!(!headers.contains_key(CONTENT_RANGE));
+            assert_common_headers(&headers);
+        }
+
+        // If-Range: the range only while the file is the one the client has.
+        let (status, _, body) = get_range(&s.app, &s.user, url, "bytes=0-9", Some(&etag)).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, &data[..10]);
+        let (status, _, body) =
+            get_range(&s.app, &s.user, url, "bytes=0-9", Some(&last_modified)).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, &data[..10]);
+        for stale in ["\"0-0\"", "W/\"0-0\"", "Thu, 01 Jan 1970 00:00:00 GMT"] {
+            let (status, headers, body) =
+                get_range(&s.app, &s.user, url, "bytes=0-9", Some(stale)).await;
+            assert_eq!(status, StatusCode::OK, "{stale}");
+            assert_eq!(body, data);
+            assert!(!headers.contains_key(CONTENT_RANGE));
+        }
+        // A stale If-Range doesn't turn an unsatisfiable range into a 416 either.
+        let (status, _, body) =
+            get_range(&s.app, &s.user, url, "bytes=5000-", Some("\"0-0\"")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
+
+        // The ETag stays the same between requests.
+        let (_, headers, _) = get_as(&s.app, Some(&s.user), url).await;
+        assert_eq!(headers[ETAG], etag.as_str());
+    }
+
+    #[tokio::test]
+    async fn head_has_the_headers_without_the_body() {
+        let s = setup().await;
+        let data = vec![7u8; 1000];
+        let (_, file) = upload_as(&s.app, Some(&s.user), "data.bin", None, data).await;
+        let url = file["url"].as_str().unwrap();
+        let (_, get_headers, _) = get_as(&s.app, Some(&s.user), url).await;
+
+        for range in [None, Some("bytes=0-9")] {
+            let mut request =
+                Request::head(url).header(AUTHORIZATION, format!("Bearer {}", s.package));
+            if let Some(range) = range {
+                request = request.header(RANGE, range);
+            }
+            let (status, headers, body) = send(&s.app, request.body(Body::empty()).unwrap()).await;
+            // Range is for GET only.
+            assert_eq!(status, StatusCode::OK, "{range:?}");
+            assert!(body.is_empty());
+            assert_common_headers(&headers);
+            assert_eq!(headers[CONTENT_LENGTH], "1000");
+            assert_eq!(headers[CONTENT_TYPE], "application/octet-stream");
+            assert_eq!(headers[ETAG], get_headers[ETAG]);
+            assert_eq!(headers[LAST_MODIFIED], get_headers[LAST_MODIFIED]);
+        }
+
+        let request = Request::head(url).body(Body::empty()).unwrap();
+        assert_eq!(send(&s.app, request).await.0, StatusCode::UNAUTHORIZED);
+        let request = Request::head("/api/files/0123456789abcdef0123456789abcdef")
+            .header(AUTHORIZATION, format!("Bearer {}", s.user))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&s.app, request).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_has_no_ranges() {
+        let s = setup().await;
+        let (_, file) = upload_as(&s.app, Some(&s.user), "empty.bin", None, "").await;
+        let url = file["url"].as_str().unwrap();
+        let (status, headers, _) = get_range(&s.app, &s.user, url, "bytes=0-", None).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[CONTENT_RANGE], "bytes */0");
+        let (status, headers, body) = get_range(&s.app, &s.user, url, "bytes=-5", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+        assert_eq!(headers[CONTENT_LENGTH], "0");
     }
 
     #[tokio::test]
