@@ -20,6 +20,7 @@ struct Page<'a> {
 /// The pages this app shows in the system: kind, name (settings pages only), path and title.
 const PAGES: &[(&str, Option<&str>, &str, &str)] = &[
     ("page", None, "/", "Demo"),
+    ("page", None, "/modals", "Modals demo"),
     ("settings", Some("preferences"), "/settings", "Preferences"),
 ];
 

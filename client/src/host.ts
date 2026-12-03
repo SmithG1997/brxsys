@@ -68,7 +68,7 @@ export function createFrameHost({ mint }: FrameHostOptions): FrameHost {
 }
 
 /** Whether the window shows a page of `pkg` on this origin; reading another origin's location throws. */
-function showsPackage(frame: Window, pkg: string): boolean {
+export function showsPackage(frame: Window, pkg: string): boolean {
   try {
     return (
       frame.location.origin === window.location.origin &&

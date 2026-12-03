@@ -1,4 +1,5 @@
 import { createFrameHost, type FrameHost } from './host'
+import { openModal, type OpenModalOptions } from './modal'
 import { TOKEN_REQUEST, isTokenResponse, type Grant, type TokenRequest } from './protocol'
 
 export type SessionState =
@@ -22,6 +23,12 @@ export type Session = {
    * pages in this one.
    */
   frameHost: () => FrameHost
+  /**
+   * Asks the shell to open `url` (a page of a package on this origin) in a modal; resolves with the
+   * modal page's result when it closes. Rejects when the shell refuses or there's no shell (the
+   * page isn't embedded): then open the URL some other way, e.g. in a new tab.
+   */
+  openModal: (url: string, options?: OpenModalOptions) => Promise<{ result?: unknown }>
   /** Stops refreshing. */
   close: () => void
 }
@@ -204,6 +211,7 @@ export function createSession({ timeout = 10_000 }: SessionOptions = {}): Sessio
         },
       })
     },
+    openModal,
     close() {
       closed = true
       clearTimeout(timer)

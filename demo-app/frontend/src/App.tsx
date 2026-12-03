@@ -1,5 +1,7 @@
 import { Card, CardHeader, Container, DescriptionList, PageHeader } from '@brxsys/ui-kit'
 import { useEffect, useState, useSyncExternalStore } from 'react'
+import { ModalPage } from './ModalPage'
+import { ModalsDemo } from './ModalsDemo'
 import { session } from './session'
 
 type Me = { user: { id: number; username: string } | null }
@@ -7,8 +9,17 @@ type Me = { user: { id: number; username: string } | null }
 /** The app's settings page (`/settings`), which the system shows in the app's settings. Paths are
  * relative to wherever the app is served, so only the end is checked. */
 const isSettings = () => /\/settings\/?$/.test(window.location.pathname)
+/** The modals demo (`/modals`), and the page it opens in a modal (`/modal`). */
+const isModals = () => /\/modals\/?$/.test(window.location.pathname)
+const isModal = () => /\/modal\/?$/.test(window.location.pathname)
 
 export default function App() {
+  if (isModals()) return <ModalsDemo />
+  if (isModal()) return <ModalPage />
+  return <Home />
+}
+
+function Home() {
   const state = useSyncExternalStore(session.subscribe, session.getState)
   const token = state.status === 'ready' ? state.grant.token : null
   const [me, setMe] = useState<Me | null>(null)

@@ -19,3 +19,42 @@
 .settings {
   padding: 2px 2px 16px;
 }
+
+/* The modals demo (`/modals`). */
+.demo-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.demo-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.demo-outcome {
+  color: var(--bx-text-2);
+  overflow-wrap: anywhere;
+}
+
+/* The page shown in the modal. The shell draws its close button over the top right corner, so the
+   heading leaves room for it. */
+.modal-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+}
+
+.modal-page-title {
+  margin: 0;
+  padding-right: 40px;
+  font-size: 18px;
+}
+
+.modal-page-filler {
+  height: 400px;
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface-2);
+}
