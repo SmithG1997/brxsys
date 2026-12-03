@@ -21,17 +21,19 @@ use tower::ServiceExt;
 
 use crate::{AppState, agent::Agent, automations::Automations, events::Events, scripts::Scripts};
 
-/// What the fake agent saw: the sessions started, in order, and those that stopped without
-/// reporting.
+/// What the fake agent saw: the sessions started, in order, whether each was started saved,
+/// those that stopped without reporting, and those deleted.
 #[derive(Default)]
 struct Seen {
     started: Vec<String>,
+    saved: Vec<bool>,
     idle: HashSet<i64>,
+    deleted: Vec<i64>,
 }
 
 /// An agent package that starts sessions and does nothing in them. Its address.
 async fn fake_agent(seen: Arc<Mutex<Seen>>) -> String {
-    let started = seen.clone();
+    let (started, deleted) = (seen.clone(), seen.clone());
     let app = Router::new()
         .route(
             "/api/automations/sessions",
@@ -39,6 +41,7 @@ async fn fake_agent(seen: Arc<Mutex<Seen>>) -> String {
                 let mut seen = started.lock().unwrap();
                 seen.started
                     .push(body["title"].as_str().unwrap().to_owned());
+                seen.saved.push(body["saved"] == true);
                 axum::Json(json!({ "id": seen.started.len() }))
             }),
         )
@@ -48,7 +51,10 @@ async fn fake_agent(seen: Arc<Mutex<Seen>>) -> String {
                 let running = !seen.lock().unwrap().idle.contains(&id);
                 axum::Json(json!({ "running": running }))
             })
-            .delete(|| async { axum::Json(json!({})) }),
+            .delete(move |Path(id): Path<i64>| async move {
+                deleted.lock().unwrap().deleted.push(id);
+                axum::Json(json!({}))
+            }),
         )
         .route(
             "/api/automations/sessions/{id}/stop",
@@ -851,4 +857,42 @@ async fn a_package_reorder_in_a_pipelines_column_doesnt_flag() {
     let moved = k.move_as(&SANDBOX, task, c.todo).await;
     assert!(moved["flag"].is_null(), "{moved}");
     assert!(k.events_of(task, "task.flagged").await.is_empty());
+}
+
+#[tokio::test]
+async fn step_sessions_are_saved_and_deleted_with_their_task() {
+    let k = Kanban::new().await;
+    let columns = [json!({ "name": "Todo" }), json!({ "name": "Done", "done": true })];
+    let board = k
+        .call(
+            Method::POST,
+            "/boards",
+            json!({ "name": "S", "columns": columns }),
+        )
+        .await;
+    let b = board["id"].as_i64().unwrap();
+    let view = k
+        .call(Method::GET, &format!("/boards/{b}"), Value::Null)
+        .await;
+    let (todo, done) = (
+        view["columns"][0]["id"].as_i64().unwrap(),
+        view["columns"][1]["id"].as_i64().unwrap(),
+    );
+    k.pipeline(todo, &["Triage"], None).await;
+
+    // The agent keeps them, as its cleanup takes only unsaved sessions...
+    let a = k.put(b, todo, "A").await;
+    let c = k.put(b, todo, "C").await;
+    k.assert_running(&["Triage A", "Triage C"]).await;
+    assert_eq!(k.seen.lock().unwrap().saved, [true, true]);
+    let (_, _, session_a) = k.step("Triage", "A").await;
+    let (_, _, session_c) = k.step("Triage", "C").await;
+
+    // ...until the kanban deletes them: when the task is done, or deleted.
+    k.drag(a, done, 0).await;
+    assert_eq!(k.seen.lock().unwrap().deleted, [session_a]);
+    k.call(Method::DELETE, &format!("/tasks/{c}"), Value::Null)
+        .await;
+    k.automate().await;
+    assert_eq!(k.seen.lock().unwrap().deleted, [session_a, session_c]);
 }

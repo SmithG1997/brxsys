@@ -1,5 +1,5 @@
-import { Banner, Button, EmptyState, Modal, cx, useToast } from '@brxsys/ui-kit'
-import { ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
+import { Banner, Button, EmptyState, IconButton, Modal, cx, useToast } from '@brxsys/ui-kit'
+import { Bookmark, BookmarkCheck, ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   api,
@@ -21,6 +21,7 @@ import { APPROVALS_LABELS, rememberChoice, resolveChoice, sessionChoice } from '
 import { SessionTree, type Item } from './SessionTree'
 import { SubagentPanel } from './SubagentPanel'
 import { isOver, liveState, type SubagentsInfo } from './subagentState'
+import { formatExpiry, useNow } from './time'
 import { NO_RESULTS, useSessionRun } from './useSessionRun'
 import './chat.css'
 
@@ -74,6 +75,7 @@ export function ChatPage() {
   const panelEntry = useRef(false)
   const afterPanel = useRef<(() => void) | null>(null)
   const panelClosing = useRef(false)
+  const now = useNow()
 
   const fail = useCallback(
     (err: unknown) => toast({ tone: 'rose', message: err instanceof Error ? err.message : String(err) }),
@@ -554,6 +556,10 @@ export function ChatPage() {
     if (folder !== null && collapsed.has(folder)) toggle(folder)
   }
 
+  /** Saves a session, or makes it temporary again. */
+  const save = (id: number, saved: boolean) =>
+    api.updateSession(id, { saved }).then(updateSession, fail)
+
   const replaceFolder = (folder: Folder) =>
     setFolders((current) => sortFolders((current ?? []).map((f) => (f.id === folder.id ? folder : f))))
 
@@ -606,97 +612,117 @@ export function ChatPage() {
           onRename={rename}
           onDelete={remove}
           onMove={move}
+          onSave={(id, saved) => void save(id, saved)}
         />
       )}
       {drawerOpen && <div className="chat-drawer-backdrop" aria-hidden onClick={() => closeDrawer()} />}
       <div className={cx('chat-card', panelSession && 'chat-card--panel')}>
-        {/* On narrow frames only: opens the sessions drawer, named after the session shown. */}
-        <header className="chat-header">
-          <button
-            ref={drawerButton}
-            type="button"
-            className="chat-header-sessions"
-            aria-label={`Sessions: ${activeSession?.title ?? 'New session'}`}
-            aria-expanded={drawerOpen}
-            aria-controls={drawerId}
-            onClick={openDrawer}
-          >
-            <PanelLeft aria-hidden />
-            <span className="chat-header-title">{activeSession?.title ?? 'New session'}</span>
-            <ChevronDown aria-hidden />
-          </button>
-        </header>
-        {loadError ? (
-          <Banner className="chat-load-error" title="Couldn't load the sessions">
-            {loadError}
-          </Banner>
-        ) : providers === null && providersFailed ? (
-          <Banner className="chat-load-error" title="Couldn't reach the model providers">
-            Trying again…
-          </Banner>
-        ) : folders === null || sessions === null || providers === null ? (
-          <div className="chat-loading">
-            <span className="bx-spinner" aria-label="Loading" />
-          </div>
-        ) : providers.length === 0 || !choice ? (
-          <EmptyState
-            className="chat-empty"
-            icon={<Plug />}
-            title="No model provider"
-            description="Install a provider package, such as Claude Code, and sign it in."
-          />
-        ) : (
-          <Conversation
-            key={active ?? 'new'}
-            messages={messages}
-            error={loadMessagesError}
-            hasMore={hasMore}
-            loadingOlder={loadingOlder}
-            olderError={olderError}
-            onLoadOlder={loadOlder}
-            pending={pending && pending.session === active ? pending.text : null}
-            reply={activeRun?.running ? activeRun.reply : null}
-            runError={outdated ? null : (activeRun?.error ?? null)}
-            running={activeRun?.running ?? false}
-            compacting={!outdated && (activeRun?.compacting ?? false)}
-            compactError={outdated ? null : (activeRun?.compactError ?? null)}
-            approval={activeRun?.running ? activeRun.approval : null}
-            liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
-            current={activeRun?.running ? activeRun.current : null}
-            onSend={submit}
-            onStop={stop}
-            queued={queued}
-            onSendQueuedNow={sendQueuedNow}
-            onRemoveQueued={removeQueued}
-            draft={draftStore}
-            onAnswer={answer}
-            reconnecting={!!activeRun?.reconnecting || unreachable}
-            context={activeSession?.context ?? null}
-            subagents={subagentsInfo}
-            readOnly={activeSession?.parent_id != null}
-            footer={
-              <p className="chat-read-only">
-                A subagent’s session: its parent gives it its work.
-                {parentOfActive && (
-                  <Button size="sm" variant="ghost" onClick={() => select(parentOfActive.id)}>
-                    Open {parentOfActive.title}
-                  </Button>
-                )}
-              </p>
-            }
-            settings={
-              <>
-                <ModelPicker providers={providers} choice={choice} onChoose={choose} />
-                <Dropdown<Approvals>
-                  label="Approvals"
-                  value={approvals}
-                  options={APPROVALS}
-                  onChange={chooseApprovals}
-                />
-              </>
-            }
-          />
-        )}
+        <div className="chat-column">
+          {/* The session's title, when it's saved and whether it will go. On narrow frames always, as
+              its title is the button that opens the sessions drawer. */}
+          <header className={cx('chat-header', !activeSession && 'chat-header--new')}>
+            <button
+              ref={drawerButton}
+              type="button"
+              className="chat-header-sessions"
+              aria-label={`Sessions: ${activeSession?.title ?? 'New session'}`}
+              aria-expanded={drawerOpen}
+              aria-controls={drawerId}
+              onClick={openDrawer}
+            >
+              <PanelLeft aria-hidden />
+              <span className="chat-header-title">{activeSession?.title ?? 'New session'}</span>
+              <ChevronDown aria-hidden />
+            </button>
+            {activeSession && <h2 className="chat-header-name">{activeSession.title}</h2>}
+            <span className="chat-header-spacer" />
+            {activeSession?.expires_at && (
+              <span className="chat-header-expiry">{formatExpiry(activeSession.expires_at, now)}</span>
+            )}
+            {/* A subagent goes with its parent: it isn't saved on its own. */}
+            {activeSession && activeSession.parent_id === null && (
+              <IconButton
+                className={cx('chat-header-save', activeSession.saved_at !== null && 'chat-header-save--saved')}
+                variant="ghost"
+                size="sm"
+                label={activeSession.saved_at === null ? 'Save session' : 'Unsave session'}
+                icon={activeSession.saved_at === null ? <Bookmark /> : <BookmarkCheck />}
+                onClick={() => void save(activeSession.id, activeSession.saved_at === null)}
+              />
+            )}
+          </header>
+          {loadError ? (
+            <Banner className="chat-load-error" title="Couldn't load the sessions">
+              {loadError}
+            </Banner>
+          ) : providers === null && providersFailed ? (
+            <Banner className="chat-load-error" title="Couldn't reach the model providers">
+              Trying again…
+            </Banner>
+          ) : folders === null || sessions === null || providers === null ? (
+            <div className="chat-loading">
+              <span className="bx-spinner" aria-label="Loading" />
+            </div>
+          ) : providers.length === 0 || !choice ? (
+            <EmptyState
+              className="chat-empty"
+              icon={<Plug />}
+              title="No model provider"
+              description="Install a provider package, such as Claude Code, and sign it in."
+            />
+          ) : (
+            <Conversation
+              key={active ?? 'new'}
+              messages={messages}
+              error={loadMessagesError}
+              hasMore={hasMore}
+              loadingOlder={loadingOlder}
+              olderError={olderError}
+              onLoadOlder={loadOlder}
+              pending={pending && pending.session === active ? pending.text : null}
+              reply={activeRun?.running ? activeRun.reply : null}
+              runError={outdated ? null : (activeRun?.error ?? null)}
+              running={activeRun?.running ?? false}
+              compacting={!outdated && (activeRun?.compacting ?? false)}
+              compactError={outdated ? null : (activeRun?.compactError ?? null)}
+              approval={activeRun?.running ? activeRun.approval : null}
+              liveResults={activeRun?.running ? activeRun.results : NO_RESULTS}
+              current={activeRun?.running ? activeRun.current : null}
+              onSend={submit}
+              onStop={stop}
+              queued={queued}
+              onSendQueuedNow={sendQueuedNow}
+              onRemoveQueued={removeQueued}
+              draft={draftStore}
+              onAnswer={answer}
+              reconnecting={!!activeRun?.reconnecting || unreachable}
+              context={activeSession?.context ?? null}
+              subagents={subagentsInfo}
+              readOnly={activeSession?.parent_id != null}
+              footer={
+                <p className="chat-read-only">
+                  A subagent’s session: its parent gives it its work.
+                  {parentOfActive && (
+                    <Button size="sm" variant="ghost" onClick={() => select(parentOfActive.id)}>
+                      Open {parentOfActive.title}
+                    </Button>
+                  )}
+                </p>
+              }
+              settings={
+                <>
+                  <ModelPicker providers={providers} choice={choice} onChoose={choose} />
+                  <Dropdown<Approvals>
+                    label="Approvals"
+                    value={approvals}
+                    options={APPROVALS}
+                    onChange={chooseApprovals}
+                  />
+                </>
+              }
+            />
+          )}
+        </div>
         {panelSession && providers && providers.length > 0 && (
           <SubagentPanel
             session={panelSession}

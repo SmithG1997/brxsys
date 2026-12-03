@@ -1,6 +1,7 @@
-//! The agent's own settings, the same for every user: for now the subagent limits (see
-//! `agents.rs`). Any signed-in user may read and change them, as the system tells packages who
-//! the user is but not whether they're an admin.
+//! The agent's own settings, the same for every user: the subagent limits (see `agents.rs`) and
+//! how long temporary sessions are kept (see `sessions::remove_expired`). Any signed-in user may
+//! read and change them, as the system tells packages who the user is but not whether they're an
+//! admin.
 
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
@@ -9,8 +10,12 @@ use sqlx::{FromRow, SqlitePool};
 
 use crate::{AppState, error::ApiError, user::User};
 
-/// The settings' names, as the API takes them.
-const LIMITS: [&str; 2] = ["max_subagents_per_session", "max_subagents"];
+/// The settings' names, as the API takes them, with the least and the most each may be.
+const FIELDS: [(&str, i64, i64); 3] = [
+    ("max_subagents_per_session", 1, i64::MAX),
+    ("max_subagents", 1, i64::MAX),
+    ("temporary_session_days", 1, 90),
+];
 
 #[derive(Serialize, FromRow, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -18,6 +23,8 @@ pub struct Settings {
     pub max_subagents_per_session: i64,
     /// How many subagents may run at once in all.
     pub max_subagents: i64,
+    /// How many days a session that isn't saved is kept without activity.
+    pub temporary_session_days: i64,
 }
 
 pub fn router() -> Router<AppState> {
@@ -28,7 +35,8 @@ pub fn router() -> Router<AppState> {
 pub async fn load(db: &SqlitePool) -> Result<Settings, ApiError> {
     Ok(
         sqlx::query_as(
-            "SELECT max_subagents_per_session, max_subagents FROM settings WHERE id = 1",
+            "SELECT max_subagents_per_session, max_subagents, temporary_session_days
+             FROM settings WHERE id = 1",
         )
         .fetch_one(db)
         .await?,
@@ -39,8 +47,8 @@ async fn show(_user: User, State(state): State<AppState>) -> Result<Json<Setting
     Ok(Json(load(&state.db).await?))
 }
 
-/// Changes the settings given; the others stay. Each limit is a whole number of at least 1; a bad
-/// value or an unknown field is a 400.
+/// Changes the settings given; the others stay. Each limit is a whole number of at least 1, the
+/// days from 1 to 90; a bad value or an unknown field is a 400.
 async fn update(
     _user: User,
     State(state): State<AppState>,
@@ -51,30 +59,42 @@ async fn update(
             "expected an object of settings".into(),
         ));
     };
-    if let Some(unknown) = fields.keys().find(|key| !LIMITS.contains(&key.as_str())) {
+    if let Some(unknown) = fields
+        .keys()
+        .find(|key| !FIELDS.iter().any(|(name, ..)| name == key))
+    {
         return Err(ApiError::BadRequest(format!(
             "there's no setting called {unknown}"
         )));
     }
-    let limit = |name: &str| match fields.get(name) {
-        None => Ok(None),
-        Some(value) => match value.as_i64() {
-            Some(value) if value >= 1 => Ok(Some(value)),
-            _ => Err(ApiError::BadRequest(format!(
-                "{name} must be a whole number of at least 1"
-            ))),
-        },
+    let value = |name: &str| {
+        let (_, min, max) = FIELDS.iter().find(|(field, ..)| *field == name).unwrap();
+        match fields.get(name) {
+            None => Ok(None),
+            Some(value) => match value.as_i64() {
+                Some(value) if (*min..=*max).contains(&value) => Ok(Some(value)),
+                _ if *max == i64::MAX => Err(ApiError::BadRequest(format!(
+                    "{name} must be a whole number of at least {min}"
+                ))),
+                _ => Err(ApiError::BadRequest(format!(
+                    "{name} must be a whole number from {min} to {max}"
+                ))),
+            },
+        }
     };
-    let per_session = limit("max_subagents_per_session")?;
-    let total = limit("max_subagents")?;
+    let per_session = value("max_subagents_per_session")?;
+    let total = value("max_subagents")?;
+    let days = value("temporary_session_days")?;
     sqlx::query(
         "UPDATE settings SET
              max_subagents_per_session = COALESCE(?, max_subagents_per_session),
-             max_subagents = COALESCE(?, max_subagents)
+             max_subagents = COALESCE(?, max_subagents),
+             temporary_session_days = COALESCE(?, temporary_session_days)
          WHERE id = 1",
     )
     .bind(per_session)
     .bind(total)
+    .bind(days)
     .execute(&state.db)
     .await?;
     Ok(Json(load(&state.db).await?))
@@ -96,13 +116,17 @@ mod tests {
             load(&pool).await.unwrap(),
             Settings {
                 max_subagents_per_session: 3,
-                max_subagents: 6
+                max_subagents: 6,
+                temporary_session_days: 3,
             }
         );
-        sqlx::query("UPDATE settings SET max_subagents_per_session = 1, max_subagents = 9")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE settings SET max_subagents_per_session = 1, max_subagents = 9, \
+             temporary_session_days = 30",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         pool.close().await;
 
         let pool = db::open(&path).await.unwrap();
@@ -110,7 +134,8 @@ mod tests {
             load(&pool).await.unwrap(),
             Settings {
                 max_subagents_per_session: 1,
-                max_subagents: 9
+                max_subagents: 9,
+                temporary_session_days: 30,
             }
         );
         pool.close().await;

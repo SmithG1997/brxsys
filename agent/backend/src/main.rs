@@ -22,7 +22,7 @@ mod tools;
 mod transcripts;
 mod user;
 
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
@@ -57,6 +57,25 @@ impl From<runs::Context> for AppState {
             providers: context.providers,
             tools: context.tools,
             runs: context.runs,
+        }
+    }
+}
+
+/// How often the temporary sessions inactive for too long are deleted.
+const CLEANUP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes the expired temporary sessions at start, then every [`CLEANUP_EVERY`].
+async fn clean_up_sessions(state: AppState) {
+    let mut interval = tokio::time::interval(CLEANUP_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        match sessions::remove_expired(&state).await {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(removed, "deleted temporary sessions inactive for too long")
+            }
+            Err(err) => tracing::error!(?err, "couldn't delete the expired temporary sessions"),
         }
     }
 }
@@ -150,6 +169,7 @@ async fn main() {
         tools: tools::Tools::new(db, system_api, providers, shared, skills),
         runs: Arc::default(),
     };
+    tokio::spawn(clean_up_sessions(state.clone()));
     axum::serve(listener, app(state, static_dir))
         .with_graceful_shutdown(shutdown_signal())
         .await

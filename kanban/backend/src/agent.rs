@@ -133,7 +133,7 @@ impl Agent {
         Ok(Some(response))
     }
 
-    /// Starts a session for the user in their [`FOLDER`], with its first message.
+    /// Starts a saved session for the user in their [`FOLDER`], with its first message.
     pub async fn start(
         &self,
         user: i64,
@@ -151,6 +151,9 @@ impl Agent {
                 "model": model,
                 "approvals": approvals,
                 "folder": FOLDER,
+                // Kept until the kanban deletes it (see `automations::remove_sessions`): the
+                // agent's own cleanup takes only the sessions nobody saved.
+                "saved": true,
             }));
         let response = self
             .send(request)

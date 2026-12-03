@@ -708,7 +708,11 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert_eq!(
             settings,
-            json!({ "max_subagents_per_session": 3, "max_subagents": 6 })
+            json!({
+                "max_subagents_per_session": 3,
+                "max_subagents": 6,
+                "temporary_session_days": 3
+            })
         );
         for bad in [
             json!({ "max_subagents": 0 }),
@@ -729,7 +733,15 @@ mod tests {
         let (code, settings) = agent
             .call("PATCH", "/settings", Some(1), Some(limits.clone()))
             .await;
-        assert_eq!((code, settings), (StatusCode::OK, limits));
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            settings,
+            json!({
+                "max_subagents_per_session": 2,
+                "max_subagents": 3,
+                "temporary_session_days": 3
+            })
+        );
 
         let first = parent(&agent, "hang").await;
         start(&agent, first, "hang").await.unwrap();
@@ -758,7 +770,11 @@ mod tests {
             .await;
         assert_eq!(
             settings,
-            json!({ "max_subagents_per_session": 2, "max_subagents": 10 })
+            json!({
+                "max_subagents_per_session": 2,
+                "max_subagents": 10,
+                "temporary_session_days": 3
+            })
         );
         start(&agent, second, "hang").await.unwrap();
 

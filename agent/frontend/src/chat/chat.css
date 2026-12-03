@@ -32,6 +32,20 @@ body,
   box-shadow: var(--bx-shadow);
 }
 
+/* The conversation with its header above it; a subagent's panel goes beside it. */
+.chat-column {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* In the column, the conversation takes the room under the header and no more. */
+.chat-column > .chat-main {
+  min-height: 0;
+}
+
 .chat-loading {
   display: flex;
   flex: 1;
@@ -68,8 +82,8 @@ body,
 }
 
 .chat-load-error {
-  align-self: flex-start;
-  flex: 1;
+  flex: none;
+  align-self: stretch;
 }
 
 /* Sidebar */
@@ -129,6 +143,21 @@ body,
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior-y: contain;
+}
+
+/* The tree's groups: Recent (temporary sessions) on top, then Saved. */
+.tree-section + .tree-section {
+  margin-top: 14px;
+}
+
+.tree-heading {
+  margin: 0 0 4px;
+  padding: 0 8px;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .tree-row {
@@ -1839,9 +1868,53 @@ body,
   }
 }
 
-/* The conversation's header, on narrow frames only: the button that opens the sessions drawer. */
+/* The conversation's header: the session's title, when it will be deleted unless saved, and the
+   button that saves it. A new session has none, but on narrow frames, where the title is the button
+   that opens the sessions drawer. */
 .chat-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 4px 10px 8px;
+  border-bottom: 1px solid var(--bx-line);
+}
+
+.chat-header--new,
+.chat-header-sessions {
   display: none;
+}
+
+.chat-header-name {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--bx-text-lead);
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chat-header-spacer {
+  flex: 1;
+}
+
+.chat-header-expiry {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-small);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.chat-header-save {
+  flex: none;
+}
+
+.chat-header-save--saved {
+  color: var(--bx-accent-text);
 }
 
 /*
@@ -1871,13 +1944,24 @@ body,
     align-self: stretch;
   }
 
+  /* The expiry note goes on a line of its own under the title, so neither is cut short. */
   .chat-header {
     display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    min-width: 0;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--bx-line);
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding: 0 0 8px;
+  }
+
+  .chat-header-expiry {
+    flex-basis: 100%;
+    order: 1;
+    /* Under the title: the button's padding, icon and gap. */
+    padding-left: 34px;
+    white-space: normal;
+  }
+
+  .chat-header-name {
+    display: none;
   }
 
   .chat-header-sessions {
@@ -1885,7 +1969,8 @@ body,
     align-items: center;
     gap: 8px;
     min-width: 0;
-    max-width: 100%;
+    /* Leaves the save button room on the title's line. */
+    max-width: calc(100% - 48px);
     height: 40px;
     padding: 0 10px;
     border: 0;
