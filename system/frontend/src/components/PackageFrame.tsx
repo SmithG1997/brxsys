@@ -2,6 +2,7 @@ import { createFrameHost, type Grant } from '@brxsys/client'
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { useAuth } from '../auth/AuthContext'
+import { useModalFrames } from '../modals/ModalFramesContext'
 
 /** The frame's URL: its path, query and fragment. Null while it shows nothing yet, or a page of
  * another origin, which it can't read. */
@@ -74,22 +75,31 @@ function whenContent(frame: HTMLIFrameElement, gone: Document | null, onContent:
  * first page, and for every new document after it (when `src` moves it to another page, or the page
  * navigates by itself): it hides again as the old document goes, and shows once the new one has
  * its content, without waiting for its images (its `load`), which a slow one would hold back. A
- * page of another origin can't be looked into, so it shows on `load`.
+ * page of another origin can't be looked into, so it shows on `load`. `onLoadedChange` hears when
+ * it shows and hides, e.g. for a spinner meanwhile.
+ *
+ * Inside the modal host, its page may also open modals (see `ModalHost`).
  */
 export function PackageFrame({
   pkg,
   src,
   title,
   className,
+  name,
   onNavigate,
+  onLoadedChange,
 }: {
   pkg: string
   src: string
   title: string
   className?: string
+  /** The frame's name, which its page sees as `window.name`. */
+  name?: string
   onNavigate?: (url: string) => void
+  onLoadedChange?: (loaded: boolean) => void
 }) {
   const { authFetch } = useAuth()
+  const modalFrames = useModalFrames()
   const iframe = useRef<HTMLIFrameElement>(null)
   // The attribute stays as it was: changing it would load the frame again, and add a history entry.
   const [initialSrc] = useState(src)
@@ -105,6 +115,16 @@ export function PackageFrame({
   useEffect(() => {
     latestOnNavigate.current = onNavigate
   })
+
+  const latestOnLoadedChange = useRef(onLoadedChange)
+  useEffect(() => {
+    latestOnLoadedChange.current = onLoadedChange
+  })
+  useEffect(() => {
+    latestOnLoadedChange.current?.(loaded)
+  }, [loaded])
+
+  useEffect(() => modalFrames?.register(iframe.current!, pkg), [modalFrames, pkg])
 
   useEffect(() => {
     const host = createFrameHost({
@@ -165,6 +185,7 @@ export function PackageFrame({
       className={loaded ? className : `${className ?? ''} frame-loading`.trim()}
       src={initialSrc}
       title={title}
+      name={name}
       onLoad={show}
     />
   )

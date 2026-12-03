@@ -1,9 +1,30 @@
-export { createFrameHost, type FrameHost, type FrameHostOptions } from './host'
+export { createFrameHost, showsPackage, type FrameHost, type FrameHostOptions } from './host'
+export { getModal, openModal, type Modal, type ModalContext, type OpenModalOptions } from './modal'
 export {
+  MODAL_CLOSE,
+  MODAL_CLOSED,
+  MODAL_CONTEXT,
+  MODAL_DATA_MAX_BYTES,
+  MODAL_ERROR,
+  MODAL_FRAME_NAME,
+  MODAL_OPEN,
+  MODAL_OPENED,
+  MODAL_RESIZE,
+  MODAL_SIZES,
+  MODAL_TITLE,
   TOKEN_REQUEST,
   TOKEN_RESPONSE,
+  isModalMessage,
   packageUrl,
   type Grant,
+  type ModalCloseMessage,
+  type ModalContextAnswer,
+  type ModalContextRequest,
+  type ModalOpenAnswer,
+  type ModalOpenRequest,
+  type ModalResizeMessage,
+  type ModalSize,
+  type ModalTitleMessage,
   type TokenRequest,
   type TokenResponse,
 } from './protocol'

@@ -143,13 +143,112 @@ html:has(.shell--full) body {
 /* A package's frame fades in once its page has loaded: before that the browser paints it white,
    which flashes in the dark theme. */
 .package-frame,
-.settings-frame {
+.settings-frame,
+.shell-modal-frame {
   transition: opacity 120ms ease-out;
 }
 
 .frame-loading {
   opacity: 0;
   transition: none;
+}
+
+/* A modal a package page opened (ModalHost): another package's page in a frame filling a <dialog>.
+   The frame and the close button cover the whole box, so a click on the dialog itself is on the
+   backdrop. Small and medium grow to their page's content (--shell-modal-height) up to the
+   viewport; large takes most of it; full all of it. */
+.shell-modal {
+  position: fixed;
+  box-sizing: border-box;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--bx-radius-card);
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  box-shadow: var(--bx-shadow-overlay);
+}
+
+.shell-modal[open] {
+  display: flex;
+  flex-direction: column;
+  animation: bx-modal-in 140ms ease-out;
+}
+
+.shell-modal::backdrop {
+  background: var(--bx-backdrop);
+}
+
+.shell-modal--small {
+  width: 420px;
+  height: var(--shell-modal-height, 240px);
+}
+
+.shell-modal--medium {
+  width: 640px;
+  height: var(--shell-modal-height, 440px);
+}
+
+.shell-modal--large {
+  width: 1040px;
+  height: calc(100vh - 64px);
+  height: calc(100dvh - 64px);
+}
+
+/* The whole viewport, e.g. a lightbox; also every size on phones. */
+.shell-modal--full {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.shell-modal-frame {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.shell-modal-spinner {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+}
+
+/* Always drawn, so a broken page can't trap the user. Over the page's top right corner, which the
+   page leaves free (see the client's README). */
+.shell-modal-close.bx-icon-button {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+
+/* Phones: every size is full-screen. */
+@media (width < 640px) {
+  .shell-modal {
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .shell-modal-close.bx-icon-button {
+    top: max(8px, env(safe-area-inset-top));
+    right: max(8px, env(safe-area-inset-right));
+  }
 }
 
 .home {

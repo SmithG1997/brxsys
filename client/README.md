@@ -37,3 +37,65 @@ const unregister = host.register(iframe, 'weather')
 
 The host answers only iframes registered with it, while they show a page of their package on the
 system's origin.
+
+## Modals
+
+A page can ask the shell to open a page of any package on this system in a modal on top of
+everything, e.g. the file viewer with a file. The shell owns the modal (backdrop, size, focus,
+Escape, phones); the page in it is an ordinary package page with a token of its own package.
+
+```ts
+import { packageUrl } from '@brxsys/client'
+
+try {
+  const { result } = await session.openModal(packageUrl('file_viewer', '/view'), {
+    size: 'full', // 'small' | 'medium' (the default) | 'large' | 'full'
+    data: { files: [...] }, // any JSON, at most 1 MB serialized
+  })
+  // `result` is what the modal page closed with; undefined when the user dismissed it.
+} catch {
+  // The shell refused, or there's no shell (the page isn't embedded): open it in a new tab instead.
+}
+```
+
+- The URL must be a package page on this origin, `/pkg/<package>/<path>` (relative URLs are
+  resolved against the page's). Other origins, `/api/...` and `javascript:` are refused.
+- `full` is the whole viewport (a lightbox). Below 640 px wide every size is full-screen.
+- Modals stack: a page in a modal can open another one on top. Escape closes the top one.
+- The shell closes a modal on Escape in its own document, a click on the backdrop (not for
+  `full`), and a × button it always draws in the top right corner, over the page. **A modal page
+  leaves that corner free** (about 44 × 44 px), also for `full`, where the button sits over the
+  page's own top bar. When the opener page goes (the user navigates the shell, or the opener
+  navigates away), its modals close.
+
+In the page shown in the modal:
+
+```ts
+import { getModal } from '@brxsys/client'
+
+const modal = getModal() // null when the page isn't shown in a modal
+if (modal) {
+  const { opener, data } = await modal.context() // opener: the opening page's package, per the shell
+  modal.setTitle('Photo.jpg') // the dialog's accessible name
+  modal.resize(content.offsetHeight) // small and medium modals grow to the content, up to the viewport
+  modal.close({ chosen: 'a' }) // or close() without a result
+}
+```
+
+`getModal()` also closes the modal on Escape in the page (a keydown in an iframe never reaches the
+shell), unless a handler called `preventDefault()` on it, or a `<dialog>` or popover of the page's
+own is open.
+
+The protocol, in `src/protocol.ts`: messages on the system's origin, posted to `window.parent`.
+
+| Message | From → to | Answer |
+|---|---|---|
+| `brxsys:modal-open` `{ id, url, size?, data? }`, with a `MessagePort` | opener → shell | on the port: `brxsys:modal-opened` `{ id }` or `brxsys:modal-error` `{ id, error }`, later `brxsys:modal-closed` `{ id, result? }` |
+| `brxsys:modal-context` `{ id }`, with a `MessagePort` | modal page → shell | on the port: `brxsys:modal-context` `{ id, opener, data }` or `{ id, error }` |
+| `brxsys:modal-close` `{ result? }` | modal page → shell | none |
+| `brxsys:modal-resize` `{ height }` | modal page → shell | none |
+| `brxsys:modal-title` `{ title }` | modal page → shell | none |
+
+The shell answers only frames it shows itself (the package page, and modals), while they show
+their package, and takes the opener's package from the frame, never from the message. A modal's
+frame is named `brxsys-modal-<n>`, which is how `getModal()` knows it's in one.
