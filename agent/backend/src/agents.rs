@@ -769,6 +769,30 @@ mod tests {
         }
     }
 
+    /// A subagent calls tools past an ordinary session's round limit, up to its own.
+    #[tokio::test]
+    async fn subagents_get_more_rounds() {
+        let agent = Agent::new().await;
+        let parent = parent(&agent, "hang").await;
+        let id = start(&agent, parent, "tools").await.unwrap();
+        let waited = tool(&agent, parent, "wait", json!({ "ids": [id], "timeout_s": 60 }))
+            .await
+            .unwrap();
+        let report = &waited["subagents"][0];
+        assert_eq!(report["status"], "failed", "{report}");
+        assert_eq!(report["error"], "it reached the limit of rounds of tool calls");
+        let rounds = agent
+            .messages(id)
+            .await
+            .iter()
+            .filter(|message| message["content"][0]["type"] == "tool_use")
+            .count();
+        assert_eq!(rounds, 300);
+        agent
+            .call("POST", &format!("/sessions/{parent}/stop"), Some(1), None)
+            .await;
+    }
+
     #[tokio::test]
     async fn subagents_cant_start_subagents() {
         let agent = Agent::new().await;

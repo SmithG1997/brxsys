@@ -634,9 +634,10 @@ pub(crate) mod tests {
             status
         }
 
-        /// The status once the session's run is over.
+        /// The status once the session's run is over; runs into the round limit take a few
+        /// seconds, so it waits up to 20.
         pub(crate) async fn ended(&self, id: i64) -> Value {
-            for _ in 0..500 {
+            for _ in 0..2000 {
                 let status = self.status(id).await;
                 if status["running"] == false {
                     return status;
@@ -700,6 +701,14 @@ pub(crate) mod tests {
 
         assert_eq!(agent.send(id, "tools").await, StatusCode::ACCEPTED);
         assert_eq!(ending(&agent.ended(id).await), (Some("round_limit"), None));
+        // An ordinary session gets 200 rounds; nothing before called tools.
+        let rounds = agent
+            .messages(id)
+            .await
+            .iter()
+            .filter(|message| message["content"][0]["type"] == "tool_use")
+            .count();
+        assert_eq!(rounds, 200);
 
         assert_eq!(agent.send(id, "hang").await, StatusCode::ACCEPTED);
         let running = agent.status(id).await;
