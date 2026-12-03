@@ -1,4 +1,4 @@
-import type { ContentBlock, Message, ThinkingBlock, ToolUseBlock } from '../api'
+import type { ContentBlock, FileBlock, Message, ThinkingBlock, ToolUseBlock } from '../api'
 
 /** Blocks said in one place: a stored message, or the reply as it comes. */
 export type Source = {
@@ -37,6 +37,8 @@ export type Piece = (
     }
   /** The dots of a reply that has said nothing yet. */
   | { kind: 'writing'; role: Message['role'] }
+  /** The files attached to a message, in a row: those of one message together. */
+  | { kind: 'files'; role: Message['role']; files: FileBlock[]; source: string }
   /** Two or more calls in a row, with no visible text between them. */
   | {
       kind: 'chain'
@@ -53,9 +55,10 @@ export type Piece = (
 /**
  * The sources' blocks in order, with consecutive tool calls grouped into chains, across messages
  * (the results between them are skipped). Reasoning doesn't break a chain; any other block that
- * shows (text, a compaction, a watchdog's message, an approvals note) does, and so does a call that
- * shows as a card (`card`). A "chain" of one call stays as its blocks. A chain is keyed by its
- * first call, so it stays the same component while it grows and when the reply is stored.
+ * shows (text, a compaction, a watchdog's message, an approvals note, attached files) does, and
+ * so does a call that shows as a card (`card`). A "chain" of one call stays as its blocks. A chain
+ * is keyed by its first call, so it stays the same component while it grows and when the reply is
+ * stored.
  *
  * `closed`: something comes after the sources (the user's message on its way, a compaction), so
  * a chain at their end is over too.
@@ -123,6 +126,13 @@ export function buildPieces(
       }
       if (block.type === 'thinking' && chain) {
         chain.entries.push({ ...entry, block })
+        return
+      }
+      if (block.type === 'file') {
+        flush(false)
+        const last = pieces.at(-1)
+        if (last?.kind === 'files' && last.source === source.key) last.files.push(block)
+        else pieces.push({ kind: 'files', key, reply, role: source.role, files: [block], source: source.key })
         return
       }
       // Shown nowhere: shown where it was said (`kept`), or a kind of block this page doesn't know.

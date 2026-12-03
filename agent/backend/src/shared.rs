@@ -2,18 +2,19 @@
 //! which outlives them. The model sees them as `shared_<name>`, as if they were a package's, and
 //! writes paths as they are in the agent's container. Paths must stay under `/shared`, through links
 //! too: a link may point elsewhere, but these tools don't follow it there. `share_file` uploads a
-//! file to the system's file store, for showing it to the user in the chat.
+//! file to the system's file store, for showing it to the user in the chat; `save_file` saves one
+//! from it here, e.g. a file the user attached, to work on it.
 
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
 
 use brxsys_tool_api::{ToolDefinition, ToolOutput};
 use regex::{Regex, RegexBuilder};
-use reqwest::{Url, header::CONTENT_TYPE};
+use reqwest::{StatusCode, Url, header::CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,7 +44,9 @@ const SKIPPED_DIR: &str = ".git";
 /// The tool that uploads a file to the system's file store; it needs the system, so the tools
 /// call it apart from the others.
 pub const SHARE_FILE: &str = "share_file";
-/// What the system's file store takes at most.
+/// The tool that saves a file from the system's file store here; the same.
+pub const SAVE_FILE: &str = "save_file";
+/// What `share_file` uploads and `save_file` saves at most.
 const MAX_SHARE_BYTES: u64 = 25 * 1024 * 1024;
 /// The longest file name the system's file store takes, in characters.
 const MAX_SHARE_FILENAME_CHARS: usize = 255;
@@ -175,6 +178,21 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
             &["path"],
         ),
+        tool(
+            SAVE_FILE,
+            &format!(
+                "Save a file from the system's file store (e.g. one the user attached, by its file \
+                 id) to the shared folder, to work on it there: creates its directories, and \
+                 refuses to replace a file that's there unless overwrite is set. At most {} MB.",
+                MAX_SHARE_BYTES / 1024 / 1024
+            ),
+            json!({
+                "id": { "type": "string", "description": "The file's id: the hex after /api/files/." },
+                "path": { "type": "string", "description": "An absolute path under /shared, with the file's name." },
+                "overwrite": { "type": "boolean", "default": false },
+            }),
+            &["id", "path"],
+        ),
     ]
 }
 
@@ -247,6 +265,15 @@ pub struct DeleteInput {
 struct ShareInput {
     path: String,
     filename: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveInput {
+    id: String,
+    path: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 /// What the file store answers for an upload.
@@ -358,6 +385,76 @@ impl Shared {
         Ok((path, filename, bytes))
     }
 
+    /// `save_file`: downloads a file from the system's file store as this package, and writes it
+    /// in the shared folder.
+    pub async fn save_file(&self, api: &SystemApi, input: Value) -> ToolOutput {
+        self.try_save_file(api, input)
+            .await
+            .map_or_else(ToolOutput::error, ToolOutput::text)
+    }
+
+    async fn try_save_file(&self, api: &SystemApi, value: Value) -> Result<String, String> {
+        let input: SaveInput = input(value)?;
+        if input.id.is_empty() || !input.id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(format!("{:?} isn't a file id", input.id));
+        }
+        let SaveInput { id, path, overwrite } = input;
+        // A path naming a directory (`/shared/new/`, `/shared/new/.`) would otherwise save a file
+        // named after it.
+        if path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..") {
+            return Err(format!("{path} names a directory: give the path of a file"));
+        }
+        let shared = self.clone();
+        let target = path.clone();
+        // Checked before downloading, so a call that can't save doesn't download, and again
+        // before writing. Said back as it's saved, `//shared/./x` as `/shared/x`.
+        let path = blocking(move || {
+            let local = shared.save_target(&target, overwrite)?;
+            Ok(shared.shown(&local))
+        })
+        .await?;
+        let bytes = download(api, &id).await?;
+        let shared = self.clone();
+        let len = bytes.len() as u64;
+        let target = path.clone();
+        blocking(move || shared.write_saved(&target, overwrite, &bytes)).await?;
+        Ok(format!("saved file {id} to {path} ({})", size(len)))
+    }
+
+    /// Where `save_file` writes a path: a file that isn't there yet, or one it may replace.
+    fn save_target(&self, path: &str, overwrite: bool) -> Result<PathBuf, String> {
+        let local = self.resolve(path, true)?;
+        match fs::metadata(&local) {
+            Ok(meta) if meta.is_dir() => {
+                Err(format!("{path} is a directory: give the path of a file in it"))
+            }
+            Ok(meta) if !meta.is_file() => Err(format!("{path} isn't a regular file")),
+            Ok(_) if !overwrite => Err(already_there(path)),
+            _ => Ok(local),
+        }
+    }
+
+    fn write_saved(&self, path: &str, overwrite: bool, bytes: &[u8]) -> Result<(), String> {
+        let local = self.save_target(path, overwrite)?;
+        make_parents(&local, path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        // Without overwrite, a file that came meanwhile isn't replaced either.
+        match overwrite {
+            true => options.create(true).truncate(true),
+            false => options.create_new(true),
+        };
+        let mut file = options.open(&local).map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => already_there(path),
+            _ => failed(path, err),
+        })?;
+        file.write_all(bytes).map_err(|err| {
+            // Not left half written (e.g. the disk is full), as if it were saved.
+            let _ = fs::remove_file(&local);
+            failed(path, err)
+        })
+    }
+
     fn run(&self, name: &str, value: Value) -> Result<String, String> {
         match name {
             "list" => self.list(input(value)?),
@@ -414,6 +511,12 @@ impl Shared {
             return Err(format!("{path} leads out of {SHARED} through a link"));
         }
         Ok(local)
+    }
+
+    /// How a path `resolve` gave is shown: from `/shared`, without `.`, `..` or doubled slashes.
+    fn shown(&self, local: &Path) -> String {
+        let rest = local.strip_prefix(&self.root).unwrap_or(Path::new(""));
+        Path::new(SHARED).join(rest).to_string_lossy().into_owned()
     }
 
     /// A path that changes what it names, which mustn't be the shared folder itself.
@@ -686,6 +789,61 @@ async fn upload(
         size(file.size),
         markdown(&file)
     )))
+}
+
+/// Runs file work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| format!("the tool failed: {err}"))?
+}
+
+fn already_there(path: &str) -> String {
+    format!("{path} is already there: set overwrite to replace it")
+}
+
+/// A file's bytes from the system's `GET /api/files/<id>` as this package, up to
+/// [`MAX_SHARE_BYTES`].
+async fn download(api: &SystemApi, id: &str) -> Result<Vec<u8>, String> {
+    let (system, token) = api.system()?;
+    let mut response = api
+        .http
+        .get(format!("{system}/api/files/{id}"))
+        .timeout(SHARE_TIMEOUT)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| format!("couldn't download file {id}: {err}"))?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST {
+        return Err(format!("there's no file {id} in the file store"));
+    }
+    if !status.is_success() {
+        return Err(format!("couldn't download file {id}: the system answered {status}"));
+    }
+    let too_big = || {
+        format!(
+            "file {id} is too big to save: at most {} MB",
+            MAX_SHARE_BYTES / 1024 / 1024
+        )
+    };
+    if response.content_length().is_some_and(|len| len > MAX_SHARE_BYTES) {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("couldn't download file {id}: {err}"))?
+    {
+        if (bytes.len() + chunk.len()) as u64 > MAX_SHARE_BYTES {
+            return Err(too_big());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// An image for those the chat shows, a link for the rest, with the name as the text.
@@ -1156,6 +1314,83 @@ mod tests {
             .share_file(&nowhere, json!({"path": "/shared/report.pdf"}))
             .await;
         assert!(output.is_error && text(&output).starts_with("couldn't upload /shared/report.pdf: "));
+    }
+
+    #[tokio::test]
+    async fn saves_files_from_the_file_store() {
+        let (dir, shared) = shared();
+        let (api, store) = images::tests::fake_system().await;
+        // Ids by their place in the store, from 1.
+        store.lock().unwrap().push(("application/msword".into(), b"report v1".to_vec()));
+        store.lock().unwrap().push(("text/plain".into(), b"v2".to_vec()));
+        let (first, second) = (format!("{:032x}", 1), format!("{:032x}", 2));
+        let save = |input: Value| shared.save_file(&api, input);
+
+        // Directories are made.
+        let output = save(json!({"id": first, "path": "/shared/in/a/report.doc"})).await;
+        assert_eq!(text(&output), format!("saved file {first} to /shared/in/a/report.doc (9 B)"));
+        assert!(!output.is_error);
+        assert_eq!(fs::read(shared.root.join("in/a/report.doc")).unwrap(), b"report v1");
+
+        // There already: kept unless overwrite is set.
+        let again = json!({"id": second, "path": "/shared/in/a/report.doc"});
+        let output = save(again.clone()).await;
+        assert!(output.is_error);
+        assert!(text(&output).contains("is already there: set overwrite"), "{}", text(&output));
+        assert_eq!(fs::read(shared.root.join("in/a/report.doc")).unwrap(), b"report v1");
+        let mut overwrite = again;
+        overwrite["overwrite"] = json!(true);
+        let output = save(overwrite).await;
+        assert!(!output.is_error, "{output:?}");
+        assert_eq!(fs::read(shared.root.join("in/a/report.doc")).unwrap(), b"v2");
+
+        // Said back without doubled slashes or dots.
+        let output = save(json!({"id": first, "path": "//shared/./in/../in/b.doc"})).await;
+        assert_eq!(text(&output), format!("saved file {first} to /shared/in/b.doc (9 B)"));
+
+        // What isn't saved.
+        fs::write(dir.path().join("secret"), "x").unwrap();
+        symlink(dir.path(), shared.root.join("out")).unwrap();
+        symlink(dir.path().join("nothing"), shared.root.join("dangling")).unwrap();
+        let missing = "f".repeat(32);
+        for (input, error) in [
+            (json!({"id": missing, "path": "/shared/x"}), "there's no file"),
+            (json!({"id": "../x", "path": "/shared/x"}), "isn't a file id"),
+            (json!({"id": "", "path": "/shared/x"}), "isn't a file id"),
+            (json!({"id": first, "path": "/etc/x"}), "isn't in /shared"),
+            (json!({"id": first, "path": "/shared/out/secret", "overwrite": true}), "leads out of /shared"),
+            (json!({"id": first, "path": "/shared/in", "overwrite": true}), "is a directory"),
+            (json!({"id": first, "path": "/shared/dangling"}), "link to nothing"),
+            (json!({"id": first, "path": "/shared", "overwrite": true}), "is a directory"),
+            (json!({"id": first, "path": "relative"}), "isn't an absolute path"),
+            (json!({"id": first, "path": "/shared/newdir/"}), "names a directory"),
+            (json!({"id": first, "path": "/shared/newdir/."}), "names a directory"),
+            (json!({"id": first}), "missing field `path`"),
+            (json!({"id": first, "path": "/shared/y", "name": "y"}), "unknown field `name`"),
+        ] {
+            let output = save(input.clone()).await;
+            assert!(output.is_error, "{input}");
+            assert!(text(&output).contains(error), "{input}: {}", text(&output));
+        }
+        assert_eq!(fs::read(dir.path().join("secret")).unwrap(), b"x");
+        assert!(!dir.path().join("nothing").exists());
+        assert!(!shared.root.join("x").exists());
+        assert!(!shared.root.join("newdir").exists());
+
+        // Too big for the tools.
+        let big = vec![0; MAX_SHARE_BYTES as usize + 1];
+        store.lock().unwrap().push(("application/octet-stream".into(), big));
+        let output = save(json!({"id": format!("{:032x}", 3), "path": "/shared/big.bin"})).await;
+        assert!(output.is_error);
+        assert!(text(&output).contains("too big to save: at most 25 MB"), "{}", text(&output));
+        assert!(!shared.root.join("big.bin").exists());
+
+        // No system to download from.
+        let nowhere = SystemApi::at("http://127.0.0.1:9", "secret");
+        let output = shared
+            .save_file(&nowhere, json!({"id": first, "path": "/shared/z"}))
+            .await;
+        assert!(output.is_error && text(&output).starts_with(&format!("couldn't download file {first}: ")));
     }
 
     #[test]

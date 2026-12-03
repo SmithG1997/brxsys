@@ -554,6 +554,211 @@ body,
   border-color: var(--bx-accent);
 }
 
+/* The files attached to the message being written: a row of chips above the text. */
+.chat-composer:has(.chat-attachments) {
+  flex-wrap: wrap;
+  border-radius: 22px;
+}
+
+/* A whole row of the composer, reaching into its left padding. min-width: 0 keeps the chips' long
+ * names from sizing it wider than the composer, so they wrap and ellipsise inside it. */
+.chat-attachments {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 6px;
+  margin: 2px 0 0 -14px;
+  padding: 0;
+  list-style: none;
+  cursor: default;
+}
+
+.chat-attachment {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(260px, 100%);
+  min-width: 0;
+  padding: 6px 4px 6px 10px;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--bx-surface-2);
+  color: var(--bx-text);
+  font-size: var(--bx-text-small);
+  line-height: 16px;
+}
+
+.chat-attachment > svg {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-text-3);
+}
+
+.chat-attachment--failed {
+  background: color-mix(in srgb, var(--bx-rose) 14%, var(--bx-surface));
+}
+
+.chat-attachment--failed > svg,
+.chat-attachment--failed .chat-attachment-detail {
+  color: var(--bx-rose);
+}
+
+.chat-attachment-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-attachment-name,
+.chat-attachment-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-attachment-detail {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
+/* How much of it is uploaded: a bar along the chip's bottom edge. */
+.chat-attachment-progress {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  background: var(--bx-accent);
+  transition: width 0.2s;
+}
+
+.chat-attachment-remove {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--bx-text-3);
+  cursor: pointer;
+}
+
+.chat-attachment-remove:hover,
+.chat-attachment-remove:focus-visible {
+  background: var(--bx-surface-3);
+  color: var(--bx-text);
+}
+
+.chat-attachment-remove svg {
+  width: 14px;
+  height: 14px;
+}
+
+.chat-attach-button {
+  align-self: center;
+}
+
+/* Files dragged over the conversation: where they go when dropped. */
+.chat-main {
+  position: relative;
+}
+
+.chat-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--bx-accent);
+  border-radius: var(--bx-radius-card);
+  background: color-mix(in srgb, var(--bx-surface) 85%, transparent);
+  color: var(--bx-accent-text);
+  font-size: var(--bx-text-lead);
+  pointer-events: none;
+}
+
+/* The files of a message, on its side under its text: images as thumbnails, others as chips. */
+.chat-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  align-self: flex-end;
+  max-width: 70%;
+}
+
+.chat-files--pending {
+  opacity: 0.7;
+}
+
+.chat-file-thumb .chat-image img {
+  max-width: 200px;
+  max-height: 160px;
+}
+
+.chat-file-thumb .chat-image-loading {
+  width: 160px;
+}
+
+.chat-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--bx-surface-3);
+  border-radius: 14px;
+  background: var(--bx-surface);
+  color: var(--bx-text);
+  font-size: var(--bx-text-small);
+  line-height: 16px;
+  text-decoration: none;
+}
+
+.chat-file:hover,
+.chat-file:focus-visible {
+  border-color: var(--bx-accent);
+}
+
+.chat-file[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.chat-file > svg {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--bx-accent);
+}
+
+.chat-file-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-file-size {
+  color: var(--bx-text-3);
+  font-size: var(--bx-text-tiny);
+}
+
 .chat-composer-icon {
   flex-shrink: 0;
   width: 15px;
@@ -2148,10 +2353,18 @@ body,
   }
 }
 
+/* Narrow phones: with the attach, settings and send buttons in its row, the text keeps more room. */
+@media (width < 400px) {
+  .chat-composer {
+    gap: 4px;
+  }
+}
+
 /* Touch screens: the composer's buttons are at least 40px to tap. */
 @media (pointer: coarse) {
   .chat-send,
-  .chat-composer .chat-settings-button {
+  .chat-composer .chat-settings-button,
+  .chat-composer .chat-attach-button {
     width: 40px;
     height: 40px;
   }

@@ -16,10 +16,13 @@ use reqwest::{StatusCode, Url, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::system_api::SystemApi;
+use crate::{attachments, system_api::SystemApi};
 
 /// How many images of one tool result the model gets; the rest are left out with a note.
 pub const MAX_IMAGES: usize = 5;
+/// How many of the images the user attached the model gets in a request: the newest ones; the
+/// older ones are left out with a note.
+pub const MAX_ATTACHED_IMAGES: usize = 20;
 /// The largest image file taken from a tool, before it's decoded.
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The longest edge an image keeps, in pixels: bigger ones are scaled down to it, which is about
@@ -96,8 +99,13 @@ pub fn prepare(mime_type: &str, data: &str) -> Result<Prepared, String> {
     let bytes = STANDARD
         .decode(data.trim())
         .map_err(|_| "its data isn't valid base64".to_owned())?;
+    prepare_bytes(bytes)
+}
+
+/// [`prepare`] for an image's bytes, whatever type it said it was.
+pub fn prepare_bytes(bytes: Vec<u8>) -> Result<Prepared, String> {
     if bytes.len() > MAX_BYTES {
-        return Err(too_big());
+        return Err(format!("it's over {} MB", MAX_BYTES / 1024 / 1024));
     }
     // What the bytes are, whatever the tool said: the model refuses a mismatch.
     let (format, media_type) = match image::guess_format(&bytes) {
@@ -210,6 +218,10 @@ pub struct Loader<'a> {
     vision: bool,
     /// Base64 data by file id, `None` for a file the store doesn't have.
     loaded: HashMap<String, Option<String>>,
+    /// What attached images became, by file id: prepared once each.
+    attached: HashMap<String, Value>,
+    /// How many attached images, from the oldest, are left out (see [`Self::count_attached`]).
+    skipped: usize,
 }
 
 impl<'a> Loader<'a> {
@@ -218,12 +230,38 @@ impl<'a> Loader<'a> {
             api,
             vision,
             loaded: HashMap::new(),
+            attached: HashMap::new(),
+            skipped: 0,
         }
     }
 
+    /// Takes the number of images attached to the messages about to be resolved, oldest first:
+    /// all but the newest [`MAX_ATTACHED_IMAGES`] are left out.
+    pub fn count_attached(&mut self, images: usize) {
+        self.skipped = images.saturating_sub(MAX_ATTACHED_IMAGES);
+    }
+
     /// Replaces the stored images in a stored message's content, and in its tool results'.
-    /// Image blocks of the provider API's shape (with `data`) stay as they are.
+    /// Image blocks of the provider API's shape (with `data`) stay as they are. An attached file
+    /// becomes a line on it, followed by the image for a PNG, JPEG, GIF or WebP (see
+    /// [`Self::attached_image`]).
     pub async fn resolve(&mut self, content: &mut Value) {
+        if let Some(blocks) = content.as_array_mut()
+            && blocks.iter().any(attachments::is_file)
+        {
+            let mut resolved = Vec::with_capacity(blocks.len());
+            for block in blocks.drain(..) {
+                let Some(line) = attachments::line(&block) else {
+                    resolved.push(block);
+                    continue;
+                };
+                resolved.push(json!({ "type": "text", "text": line }));
+                if let Some(image) = self.attached_image(&block).await {
+                    resolved.push(image);
+                }
+            }
+            *blocks = resolved;
+        }
         for block in content.as_array_mut().into_iter().flatten() {
             if block["type"] != "tool_result" {
                 self.resolve_block(block).await;
@@ -265,6 +303,54 @@ impl<'a> Loader<'a> {
                 image.file_id
             )),
         };
+    }
+
+    /// What the model gets after an attached file's line when it's an image (by its content type):
+    /// the image from the file store, made to fit as a tool's would be ([`prepare_bytes`]), or a
+    /// note on why it can't have it. `None` for other files, and for a model that can't see images.
+    async fn attached_image(&mut self, block: &Value) -> Option<Value> {
+        if !self.vision || !attachments::is_image(block) {
+            return None;
+        }
+        let id = block["file_id"].as_str().unwrap_or_default().to_owned();
+        let note = |why: String| {
+            json!({ "type": "text", "text": format!("[image of file {id}: {why}]") })
+        };
+        if self.skipped > 0 {
+            self.skipped -= 1;
+            return Some(note(format!(
+                "not shown, as only the newest {MAX_ATTACHED_IMAGES} attached images are; \
+                 files_view shows it"
+            )));
+        }
+        if block["size"].as_u64().is_some_and(|size| size > MAX_BYTES as u64) {
+            return Some(note(format!(
+                "not shown, as it's over {} MB",
+                MAX_BYTES / 1024 / 1024
+            )));
+        }
+        if let Some(prepared) = self.attached.get(&id) {
+            return Some(prepared.clone());
+        }
+        let image = {
+            match download(self.api, &id).await {
+                Ok(Some(bytes)) => {
+                    match tokio::task::spawn_blocking(move || prepare_bytes(bytes)).await {
+                        Ok(Ok(image)) => json!({
+                            "type": "image",
+                            "media_type": image.media_type,
+                            "data": STANDARD.encode(&image.bytes),
+                        }),
+                        Ok(Err(why)) => note(format!("not shown, as {why}")),
+                        Err(err) => note(format!("not shown, as it couldn't be read: {err}")),
+                    }
+                }
+                Ok(None) => note("its file is gone from the file store".into()),
+                Err(err) => note(format!("it couldn't be loaded from the file store: {err}")),
+            }
+        };
+        self.attached.insert(id, image.clone());
+        Some(image)
     }
 
     /// The file's bytes, base64-encoded; `None` when the store doesn't have it.

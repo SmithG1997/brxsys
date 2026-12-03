@@ -286,6 +286,9 @@ impl Tools {
             Source::Own(Own::Shared) if entry.definition.name == shared::SHARE_FILE => {
                 return self.shared.share_file(&self.api, input).await;
             }
+            Source::Own(Own::Shared) if entry.definition.name == shared::SAVE_FILE => {
+                return self.shared.save_file(&self.api, input).await;
+            }
             Source::Own(Own::Shared) => {
                 return self.shared.call(&entry.definition.name, input).await;
             }

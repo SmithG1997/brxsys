@@ -50,7 +50,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::{
-    AppState,
+    AppState, attachments,
     images::{Block, Loader},
     providers::Providers,
     sessions::{self, ContextChange, ContextSize, Message},
@@ -73,6 +73,12 @@ shared_share_file, which answers with the id and the Markdown. Upload a file in 
 --data-binary @shot.png -H 'Content-Type: image/png' -H \"Authorization: Bearer $BRX_API_KEY\" \
 \"$BRX_URL/api/files?filename=shot.png\"`, which answers with its id, as with the other brx APIs \
 never printing the key.
+
+Files the user attaches to a message arrive as file ids, in `[Attached file: ...]` lines (images \
+you also see). files_view looks at one. To work on one, get it where it can be edited: \
+shared_save_file saves it to /shared, and in a VM `curl -H \"Authorization: Bearer $BRX_API_KEY\" \
+-o <name> \"$BRX_URL/api/files/<id>\"` downloads it (never printing the key). A changed file goes \
+back with shared_share_file or a curl upload as above: link it in your reply.
 
 The calls in one reply run one after another, in the order you write them, so a later call can \
 use what an earlier one did.
@@ -1140,7 +1146,14 @@ async fn provider_messages(
     images: &mut Loader<'_>,
 ) -> Result<Vec<ProviderMessage>, serde_json::Error> {
     let mut messages: Vec<ProviderMessage> = Vec::new();
-    for message in compact::since_compaction(stored) {
+    let since = compact::since_compaction(stored);
+    let attached = since
+        .iter()
+        .flat_map(|message| message.content.as_array().into_iter().flatten())
+        .filter(|block| attachments::is_image(block))
+        .count();
+    images.count_attached(attached);
+    for message in since {
         let mut content = message.content.clone();
         images.resolve(&mut content).await;
         let message: ProviderMessage =
@@ -1276,6 +1289,68 @@ mod tests {
                 text: "[image: image/png, 30x20; this model can't see images]".into()
             }
         );
+    }
+
+    /// Attached files become lines, and images also images, for a model with vision.
+    #[tokio::test]
+    async fn gives_the_model_attached_files() {
+        use crate::automations::tests::{DOCX, PNG, fake_system};
+        let api = SystemApi::at(&fake_system().await, "t");
+        let file = |id: &str, name: &str, content_type: &str, size: u64| {
+            json!({"type": "file", "file_id": id, "filename": name, "content_type": content_type, "size": size})
+        };
+        let stored: Vec<Message> = serde_json::from_value(json!([
+            {"id": 1, "role": "user", "content": [
+                {"type": "text", "text": "look"},
+                file(DOCX, "report.docx", "application/msword", 2048),
+                file(PNG, "shot.png", "image/png", 100),
+                file("ffff", "gone.png", "image/png", 100),
+                file(PNG, "huge.png", "image/png", images::MAX_BYTES as u64 + 1),
+            ], "created_at": ""},
+        ]))
+        .unwrap();
+
+        let messages = provider_messages(&stored, &mut Loader::new(&api, true)).await.unwrap();
+        let content = &messages[0].content;
+        assert_eq!(content.len(), 8, "{content:?}");
+        let text = |block: &ContentBlock| match block {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text(&content[0]), "look");
+        assert_eq!(
+            text(&content[1]),
+            format!("[Attached file: report.docx (application/msword, 2.0 KB), file id {DOCX}]")
+        );
+        assert!(text(&content[2]).starts_with("[Attached file: shot.png (image/png, 100 B)"));
+        // Prepared like a tool's image.
+        let ContentBlock::Image { media_type, data } = &content[3] else {
+            panic!("{content:?}")
+        };
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((image.width(), image.height(), media_type.as_str()), (40, 30, "image/png"));
+        assert_eq!(text(&content[5]), "[image of file ffff: its file is gone from the file store]");
+        assert_eq!(text(&content[7]), format!("[image of file {PNG}: not shown, as it's over 10 MB]"));
+
+        // Lines only for a model that can't see images.
+        let messages = provider_messages(&stored, &mut Loader::new(&api, false)).await.unwrap();
+        assert_eq!(messages[0].content.len(), 5);
+        assert!(messages[0].content.iter().all(|block| matches!(block, ContentBlock::Text { .. })));
+
+        // Only the newest attached images.
+        let many: Vec<Value> = (0..=images::MAX_ATTACHED_IMAGES)
+            .map(|_| file(PNG, "s.png", "image/png", 100))
+            .collect();
+        let stored: Vec<Message> = serde_json::from_value(json!([
+            {"id": 1, "role": "user", "content": many, "created_at": ""},
+        ]))
+        .unwrap();
+        let messages = provider_messages(&stored, &mut Loader::new(&api, true)).await.unwrap();
+        let content = &messages[0].content;
+        assert!(text(&content[1]).contains("only the newest 20 attached images"), "{content:?}");
+        let images = content.iter().filter(|block| matches!(block, ContentBlock::Image { .. }));
+        assert_eq!(images.count(), images::MAX_ATTACHED_IMAGES);
     }
 
     #[test]

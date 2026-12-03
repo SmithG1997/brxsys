@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AppState,
+    AppState, attachments,
     error::ApiError,
     folders,
     providers::Provider,
@@ -136,8 +136,9 @@ async fn start(
         body.saved,
     )
     .await?;
+    let text = &body.text;
     let events =
-        sessions::start_turn(&state, user, session.id, &body.text, model.clone(), None).await;
+        sessions::start_turn(&state, user, session.id, text, Vec::new(), model.clone(), None).await;
     let events = match events {
         Ok(events) => events,
         Err(err) => {
@@ -265,7 +266,11 @@ async fn status(
 struct Message {
     /// The system's id of the user whose session it is.
     user: i64,
+    #[serde(default)]
     text: String,
+    /// Ids of files in the system's file store attached to it, as with the user's own messages.
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// Sends a message to the session as the user, marked as the calling package's, and starts the
@@ -278,6 +283,7 @@ async fn send(
     Json(body): Json<Message>,
 ) -> Result<StatusCode, ApiError> {
     let user = caller.acting_as(body.user)?;
+    sessions::check_message(&body.text, body.files.len())?;
     let model = sessions::model_of(&state.db, user, id).await?;
     if model.provider.is_none() || model.model.is_none() {
         return Err(ApiError::Conflict(
@@ -286,7 +292,9 @@ async fn send(
     }
     // A call with a user's token (a dev setup) names no package.
     let package = caller.package.as_deref().unwrap_or_default();
-    let events = sessions::start_turn(&state, user, id, &body.text, model, Some(package)).await?;
+    let files = attachments::resolve(state.tools.api(), &body.files).await?;
+    let events = sessions::start_turn(&state, user, id, &body.text, files, model, Some(package))
+        .await?;
     tokio::spawn(events.for_each(|_| async {}));
     tracing::info!(
         session = id,
@@ -332,9 +340,11 @@ pub(crate) mod tests {
     use axum::{
         body::{Body, to_bytes},
         http::Request,
+        response::IntoResponse,
     };
     use brxsys_provider_api::{
-        Event, MessagesRequest, Model, ModelList, Role, StopReason, Usage, sse::encode,
+        ContentBlock, Event, MessagesRequest, Model, ModelList, Role, StopReason, Usage,
+        sse::encode,
     };
     use futures_util::stream;
     use serde_json::{Value, json};
@@ -354,9 +364,33 @@ pub(crate) mod tests {
     /// user's last line, so the conversation goes on with it; for `count, no summary` it fails.
     /// For subagents: `sleep <ms>` answers `slept` after that long, `list tools` names the tools
     /// it has, `approve` calls a tool that asks for approval, then says `approved`, and `long
-    /// report` writes 30000 characters.
+    /// report` writes 30000 characters. A line `describe` answers with what the last user message's
+    /// blocks are. Its file store has two files, [`DOCX`] and [`PNG`].
     pub(crate) async fn fake_system() -> String {
         let fake = Router::new()
+            .route(
+                "/api/files/{id}/meta",
+                get(|Path(id): Path<String>| async move {
+                    match fake_file(&id) {
+                        Some((filename, content_type, bytes)) => Json(json!({
+                            "id": id, "filename": filename, "content_type": content_type,
+                            "size": bytes.len(), "created_at": "2026-12-03T00:00:00Z",
+                            "url": format!("/api/files/{id}"),
+                        }))
+                        .into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/files/{id}",
+                get(|Path(id): Path<String>| async move {
+                    match fake_file(&id) {
+                        Some((_, _, bytes)) => bytes.into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }),
+            )
             .route(
                 "/api/packages",
                 get(|Query(query): Query<HashMap<String, String>>| async move {
@@ -455,7 +489,26 @@ pub(crate) mod tests {
                             },
                         ]
                     };
+                    // What the last user message's blocks are, one line each.
+                    let described = || {
+                        let last = request.messages.last().map(|m| m.content.as_slice());
+                        let lines: Vec<String> = last
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|block| match block {
+                                ContentBlock::Text { text } => format!("text: {text}"),
+                                ContentBlock::Image { media_type, .. } => {
+                                    format!("image: {media_type}")
+                                }
+                                _ => "other".into(),
+                            })
+                            .collect();
+                        lines.join("\n")
+                    };
                     let events = match last {
+                        _ if said.lines().any(|line| line == "describe") && !summarizing => {
+                            end(described())
+                        }
                         _ if last.starts_with("sleep ") && !summarizing => end("slept".into()),
                         "list tools" if !summarizing => end(tool_names()),
                         "long report" if !summarizing => end("x".repeat(30_000)),
@@ -564,6 +617,28 @@ pub(crate) mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, fake).await });
         url
+    }
+
+    /// Files the fake system's file store has: a document and a PNG.
+    pub(crate) const DOCX: &str = "d0c0d0c0d0c0d0c0d0c0d0c0d0c0d0c0";
+    pub(crate) const PNG: &str = "00000000000000000000000000000abc";
+
+    /// A file of the fake store: its name, content type and bytes.
+    fn fake_file(id: &str) -> Option<(&'static str, &'static str, Vec<u8>)> {
+        use base64::Engine;
+        match id {
+            DOCX => Some((
+                "report.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                vec![b'x'; 34 * 1024],
+            )),
+            PNG => {
+                let data = crate::images::tests::png_data(40, 30, false);
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+                Some(("shot.png", "image/png", bytes))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) struct Agent {

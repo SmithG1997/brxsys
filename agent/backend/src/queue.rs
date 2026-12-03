@@ -14,10 +14,11 @@ use axum::{
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::FromRow;
 
 use crate::{
-    AppState,
+    AppState, attachments,
     error::ApiError,
     sessions::{self, MAX_MESSAGE_LEN, ModelChoice},
     user::User,
@@ -35,7 +36,23 @@ pub struct Queued {
     /// `message`, or `compact` with what the summary should focus on as its text (may be empty).
     kind: String,
     text: String,
+    /// The blocks of the files attached to a message.
+    #[sqlx(try_from = "String")]
+    files: Files,
     created_at: String,
+}
+
+/// File blocks, kept as JSON.
+#[derive(Serialize, Debug, Default)]
+#[serde(transparent)]
+struct Files(Vec<Value>);
+
+impl TryFrom<String> for Files {
+    type Error = serde_json::Error;
+
+    fn try_from(json: String) -> Result<Self, Self::Error> {
+        serde_json::from_str(&json).map(Self)
+    }
 }
 
 /// A queued message with what's needed to send it.
@@ -45,6 +62,8 @@ struct Item {
     session_id: i64,
     kind: String,
     text: String,
+    #[sqlx(try_from = "String")]
+    files: Files,
     #[sqlx(flatten)]
     model: ModelChoice,
     user_id: i64,
@@ -68,7 +87,8 @@ async fn list(
 
 async fn load(db: &sqlx::SqlitePool, session: i64) -> Result<Vec<Queued>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT id, kind, text, created_at FROM queued_messages WHERE session_id = ? ORDER BY id",
+        "SELECT id, kind, text, files, created_at FROM queued_messages WHERE session_id = ?
+         ORDER BY id",
     )
     .bind(session)
     .fetch_all(db)
@@ -82,6 +102,9 @@ struct Add {
     kind: Option<String>,
     #[serde(default)]
     text: String,
+    /// The ids of the files attached to a message, in the file store.
+    #[serde(default)]
+    files: Vec<String>,
     /// What to send it with, as the page shows it when it's queued.
     #[serde(flatten)]
     model: ModelChoice,
@@ -107,17 +130,16 @@ async fn add(
     let kind = body.kind.as_deref().unwrap_or("message");
     let text = body.text.trim();
     match kind {
-        "message" if text.is_empty() || text.len() > MAX_MESSAGE_LEN => {
-            return Err(ApiError::BadRequest(format!(
-                "a message must be 1-{MAX_MESSAGE_LEN} bytes"
-            )));
+        "message" => sessions::check_message(text, body.files.len())?,
+        "compact" if !body.files.is_empty() => {
+            return Err(ApiError::BadRequest("a compaction takes no files".into()));
         }
         "compact" if text.len() > MAX_MESSAGE_LEN => {
             return Err(ApiError::BadRequest(format!(
                 "instructions must be at most {MAX_MESSAGE_LEN} bytes"
             )));
         }
-        "message" | "compact" => {}
+        "compact" => {}
         _ => {
             return Err(ApiError::BadRequest(
                 "invalid kind: must be message or compact".into(),
@@ -128,16 +150,25 @@ async fn add(
     let (Some(provider), Some(model_id)) = (&model.provider, &model.model) else {
         return Err(ApiError::BadRequest("choose a model to send with".into()));
     };
+    // Checked now, so that what's queued can be sent.
+    let files = if body.files.is_empty() {
+        Vec::new()
+    } else {
+        sessions::ensure_owned(&state.db, user, id).await?;
+        attachments::resolve(state.tools.api(), &body.files).await?
+    };
+    let files = Value::Array(files).to_string();
 
     let mut tx = state.db.begin().await?;
     // Writing first, so the transaction holds the write lock from the start (see `start_turn`).
     let item: Option<Queued> = sqlx::query_as(
-        "INSERT INTO queued_messages (session_id, kind, text, provider, model, effort)
-         SELECT id, ?, ?, ?, ?, ? FROM sessions WHERE id = ? AND user_id = ?
-         RETURNING id, kind, text, created_at",
+        "INSERT INTO queued_messages (session_id, kind, text, files, provider, model, effort)
+         SELECT id, ?, ?, ?, ?, ?, ? FROM sessions WHERE id = ? AND user_id = ?
+         RETURNING id, kind, text, files, created_at",
     )
     .bind(kind)
     .bind(text)
+    .bind(files)
     .bind(provider)
     .bind(model_id)
     .bind(&model.effort)
@@ -260,7 +291,8 @@ pub fn drain(state: &AppState, session: i64) -> BoxFuture<'_, Option<i64>> {
 /// The session's queued message `item`, or its first one.
 async fn fetch(db: &sqlx::SqlitePool, session: i64, item: Option<i64>) -> Result<Option<Item>, ApiError> {
     Ok(sqlx::query_as(
-        "SELECT q.id, q.session_id, q.kind, q.text, q.provider, q.model, q.effort, s.user_id
+        "SELECT q.id, q.session_id, q.kind, q.text, q.files, q.provider, q.model, q.effort,
+                s.user_id
          FROM queued_messages q JOIN sessions s ON s.id = q.session_id
          WHERE q.session_id = ? AND (? IS NULL OR q.id = ?) ORDER BY q.id LIMIT 1",
     )
@@ -279,7 +311,9 @@ async fn start(state: &AppState, item: &Item) -> Result<(), ApiError> {
         let text = Some(item.text.as_str()).filter(|text| !text.is_empty());
         drop(sessions::start_compact(state, user, session, text, item.model.clone()).await?);
     } else {
-        drop(sessions::start_turn(state, user, session, &item.text, item.model.clone(), None).await?);
+        let files = item.files.0.clone();
+        let model = item.model.clone();
+        drop(sessions::start_turn(state, user, session, &item.text, files, model, None).await?);
     }
     Ok(())
 }
