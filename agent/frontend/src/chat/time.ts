@@ -24,11 +24,15 @@ export function formatSessionTime(iso: string, now: number): string {
 /** When a temporary session goes, for the page: `Deleted in 2 days unless saved`. Rounded up, to
  * whole days, or hours on its last day. */
 export function formatExpiry(iso: string, now: number): string {
-  const left = new Date(iso).getTime() - now
+  // `now` from `useNow` can be up to a minute old, and a session touched since then would round up
+  // a day too many (`4 days` for a setting of 3), so never earlier than the clock.
+  const left = new Date(iso).getTime() - Math.max(now, Date.now())
   const hour = 60 * MINUTE
-  // Over a day (an hour) left rounds up to at least two.
-  if (left > DAY) return `Deleted in ${Math.ceil(left / DAY)} days unless saved`
-  if (left > hour) return `Deleted in ${Math.ceil(left / hour)} hours unless saved`
+  // Rounded up with a minute's slack, for a server clock a little ahead of this one. Over a day (an
+  // hour) left gives at least two.
+  const upTo = (unit: number) => Math.max(2, Math.ceil((left - MINUTE) / unit))
+  if (left > DAY) return `Deleted in ${upTo(DAY)} days unless saved`
+  if (left > hour) return `Deleted in ${upTo(hour)} hours unless saved`
   return left > 0 ? 'Deleted within the hour unless saved' : 'Deleted soon unless saved'
 }
 

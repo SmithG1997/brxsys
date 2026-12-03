@@ -40,10 +40,14 @@ const WATCHDOG: &str = "watchdog";
 const RUNNING: &str = "running";
 
 /// A session's last activity: its last message, reply or compaction (`updated_at`), or the start
-/// or end of its last run, whichever came later. A temporary session's clock runs from it.
+/// or end of its last run, whichever came later, its subagents' included (they go with it, so a
+/// subagent at work keeps its parent). A temporary session's clock runs from it.
 macro_rules! last_active {
     () => {
-        "max(updated_at, COALESCE(last_end_at, updated_at))"
+        "max(sessions.updated_at, COALESCE(sessions.last_end_at, sessions.updated_at),
+             COALESCE((SELECT max(max(sub.updated_at, COALESCE(sub.last_end_at, sub.updated_at)))
+                       FROM sessions AS sub WHERE sub.parent_id = sessions.id),
+                      sessions.updated_at))"
     };
 }
 
@@ -1629,6 +1633,24 @@ mod tests {
             assert_eq!(agent.send(busy_subagent, "hang").await, StatusCode::ACCEPTED);
             wait_until(&agent, busy_subagent, "running").await;
             age(&agent, busy_parent, 4.0).await;
+            // A parent whose subagent was at work lately: its clock runs from the subagent's.
+            let worked_parent = id(&create(&agent, title("worked parent")).await);
+            let worked_subagent = subagent(&agent, worked_parent).await;
+            age(&agent, worked_parent, 4.0).await;
+            age(&agent, worked_subagent, 1.0).await;
+            let parent = listed(&agent, worked_parent).await;
+            let child = listed(&agent, worked_subagent).await;
+            let expires = parent["expires_at"].as_str().unwrap();
+            assert!(expires > parent["updated_at"].as_str().unwrap(), "{parent}");
+            assert!(expires > child["updated_at"].as_str().unwrap(), "{parent} {child}");
+            let kept_until: String = sqlx::query_scalar(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+3 days') FROM sessions WHERE id = ?",
+            )
+            .bind(worked_subagent)
+            .fetch_one(&agent.db)
+            .await
+            .unwrap();
+            assert_eq!(expires, kept_until);
 
             assert_eq!(remove_expired(&agent.state).await.unwrap(), 1);
             assert_eq!(listed(&agent, expired).await, Value::Null);
@@ -1643,6 +1665,8 @@ mod tests {
                 waiting,
                 busy_parent,
                 busy_subagent,
+                worked_parent,
+                worked_subagent,
             ] {
                 assert_ne!(listed(&agent, kept).await, Value::Null, "{kept}");
             }
