@@ -90,6 +90,13 @@ export const MODAL_DATA_MAX_BYTES = 1024 * 1024
 /** The `name` of a modal's iframe starts with this: how a page knows it's shown in a modal. */
 export const MODAL_FRAME_NAME = 'brxsys-modal'
 
+/**
+ * Set to `true` on a modal page's `window` by `getModal()`, which then closes the modal on Escape
+ * itself. In a modal page without it (one not using the client, or a server's error page) the
+ * shell, which reaches same-origin frames, handles Escape instead.
+ */
+export const MODAL_ESCAPE_HANDLED = '__brxsysModalEscape'
+
 export type ModalOpenRequest = {
   type: typeof MODAL_OPEN
   id: string

@@ -76,7 +76,8 @@ function whenContent(frame: HTMLIFrameElement, gone: Document | null, onContent:
  * navigates by itself): it hides again as the old document goes, and shows once the new one has
  * its content, without waiting for its images (its `load`), which a slow one would hold back. A
  * page of another origin can't be looked into, so it shows on `load`. `onLoadedChange` hears when
- * it shows and hides, e.g. for a spinner meanwhile.
+ * it shows and hides, e.g. for a spinner meanwhile, and `onDocument` gets each new document of the
+package's it shows (not those of another origin), once it has its content.
  *
  * Inside the modal host, its page may also open modals (see `ModalHost`).
  */
@@ -88,6 +89,7 @@ export function PackageFrame({
   name,
   onNavigate,
   onLoadedChange,
+  onDocument,
 }: {
   pkg: string
   src: string
@@ -97,6 +99,7 @@ export function PackageFrame({
   name?: string
   onNavigate?: (url: string) => void
   onLoadedChange?: (loaded: boolean) => void
+  onDocument?: (win: Window) => void
 }) {
   const { authFetch } = useAuth()
   const modalFrames = useModalFrames()
@@ -117,8 +120,10 @@ export function PackageFrame({
   })
 
   const latestOnLoadedChange = useRef(onLoadedChange)
+  const latestOnDocument = useRef(onDocument)
   useEffect(() => {
     latestOnLoadedChange.current = onLoadedChange
+    latestOnDocument.current = onDocument
   })
   useEffect(() => {
     latestOnLoadedChange.current?.(loaded)
@@ -167,6 +172,7 @@ export function PackageFrame({
       stopWaiting.current = whenContent(frame, doc, show)
     })
     report()
+    latestOnDocument.current?.(win)
   }
 
   useEffect(() => {

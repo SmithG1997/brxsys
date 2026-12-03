@@ -2,7 +2,9 @@ import {
   MODAL_CLOSE,
   MODAL_CLOSED,
   MODAL_CONTEXT,
+  MODAL_DATA_MAX_BYTES,
   MODAL_ERROR,
+  MODAL_ESCAPE_HANDLED,
   MODAL_FRAME_NAME,
   MODAL_OPEN,
   MODAL_OPENED,
@@ -34,7 +36,10 @@ export type ModalContext = {
 export type Modal = {
   /** What the modal was opened with. */
   context: () => Promise<ModalContext>
-  /** Closes the modal; the opener's `openModal` resolves with `result`. */
+  /**
+   * Closes the modal; the opener's `openModal` resolves with `result`. Throws when `result` isn't
+   * JSON or is over 1 MB as JSON (the shell would refuse it), and the modal stays open.
+   */
   close: (result?: unknown) => void
   /** Tells the shell how tall the content is: `small` and `medium` modals grow to it. */
   resize: (height: number) => void
@@ -114,9 +119,14 @@ export function getModal(): Modal | null {
   let context: Promise<ModalContext> | null = null
   const close = (result?: unknown) => {
     const message: ModalCloseMessage = { type: MODAL_CLOSE }
-    if (result !== undefined) message.result = result
+    if (result !== undefined) {
+      checkResult(result)
+      message.result = result
+    }
     post(message)
   }
+  // Escape is this page's to handle now, not the shell's.
+  Object.assign(window, { [MODAL_ESCAPE_HANDLED]: true })
   window.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.isComposing) return
     // Escape closes the page's own dialog or popover first: the browser does that after the event.
@@ -142,6 +152,20 @@ export function getModal(): Modal | null {
       post({ type: MODAL_TITLE, title: String(title) })
     },
   })
+}
+
+/** Throws unless `result` is JSON of at most `MODAL_DATA_MAX_BYTES`, as the shell wants it. */
+function checkResult(result: unknown) {
+  let json: string | undefined
+  try {
+    json = JSON.stringify(result)
+  } catch {
+    json = undefined
+  }
+  if (json === undefined) throw new TypeError('the modal result must be JSON')
+  if (new TextEncoder().encode(json).length > MODAL_DATA_MAX_BYTES) {
+    throw new RangeError(`the modal result is over ${MODAL_DATA_MAX_BYTES / 1024 / 1024} MB as JSON`)
+  }
 }
 
 /** Asks the shell for the modal's context, on a port of its own like the token request. */

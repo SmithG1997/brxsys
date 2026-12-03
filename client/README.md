@@ -58,15 +58,17 @@ try {
 }
 ```
 
-- The URL must be a package page on this origin, `/pkg/<package>/<path>` (relative URLs are
-  resolved against the page's). Other origins, `/api/...` and `javascript:` are refused.
+- The URL must be a page of an installed package on this origin, `/pkg/<package>/<path>`
+  (relative URLs are resolved against the page's). Other origins, `/api/...`, `javascript:` and
+  packages that aren't installed are refused.
 - `full` is the whole viewport (a lightbox). Below 640 px wide every size is full-screen.
 - Modals stack: a page in a modal can open another one on top. Escape closes the top one.
 - The shell closes a modal on Escape in its own document, a click on the backdrop (not for
   `full`), and a × button it always draws in the top right corner, over the page. **A modal page
   leaves that corner free** (about 44 × 44 px), also for `full`, where the button sits over the
   page's own top bar. When the opener page goes (the user navigates the shell, or the opener
-  navigates away), its modals close.
+  navigates away), its modals close. On close, focus goes back to the element in the opener page
+  that had it when the page asked.
 
 In the page shown in the modal:
 
@@ -84,7 +86,10 @@ if (modal) {
 
 `getModal()` also closes the modal on Escape in the page (a keydown in an iframe never reaches the
 shell), unless a handler called `preventDefault()` on it, or a `<dialog>` or popover of the page's
-own is open.
+own is open. In a modal page that doesn't call `getModal()`, the shell does the same itself; while
+the page loads, focus stays on the × so Escape works then too. `close(result)` throws when `result`
+isn't JSON or is over 1 MB as JSON, and the modal stays open. Small and medium modals are at least
+120 px high, whatever `resize` says.
 
 The protocol, in `src/protocol.ts`: messages on the system's origin, posted to `window.parent`.
 

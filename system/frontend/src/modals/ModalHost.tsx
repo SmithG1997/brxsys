@@ -2,6 +2,7 @@ import {
   MODAL_CLOSED,
   MODAL_CONTEXT,
   MODAL_ERROR,
+  MODAL_ESCAPE_HANDLED,
   MODAL_FRAME_NAME,
   MODAL_OPENED,
   isModalMessage,
@@ -12,7 +13,9 @@ import {
 } from '@brxsys/client'
 import { IconButton, cx } from '@brxsys/ui-kit'
 import { X } from '@brxsys/ui-kit/icons'
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { ApiError } from '../api'
+import { useAuth } from '../auth/AuthContext'
 import { PackageFrame } from '../components/PackageFrame'
 import { checkModalMessage } from './messages'
 import { ModalFramesContext, type ModalFrames } from './ModalFramesContext'
@@ -28,6 +31,8 @@ type OpenModal = {
   /** The frame that asked, and the document in it that did: the modal closes when either goes. */
   opener: HTMLIFrameElement
   openerWindow: Window
+  /** What had focus in the opener's document when it asked: focus goes back there. */
+  openerFocus: Element | null
   /** The opener's package, as the shell knows the frame. */
   openerPkg: string
   pkg: string
@@ -48,14 +53,20 @@ const frameName = (key: number) => `${MODAL_FRAME_NAME}-${key}`
  * Mounted once around the shell.
  */
 export function ModalHost({ children }: { children: ReactNode }) {
+  const { authFetch } = useAuth()
+  const latestAuthFetch = useRef(authFetch)
+  useEffect(() => {
+    latestAuthFetch.current = authFetch
+  })
   const frames = useRef(new Map<HTMLIFrameElement, string>())
   // The source of truth, changed outside React's updates (the answers go out right away); `modals`
   // is its copy for rendering.
   const stack = useRef<OpenModal[]>([])
   const [modals, setModals] = useState<OpenModal[]>([])
   const nextKey = useRef(1)
-  // Where focus goes once the closed modals are gone: the frame that opened the last one closed.
-  const focusAfter = useRef<HTMLIFrameElement | null>(null)
+  // Where focus goes once the closed modals are gone: the frame that opened the last one closed, and
+  // the element in it that had focus when it asked.
+  const focusAfter = useRef<{ frame: HTMLIFrameElement; element: Element | null } | null>(null)
 
   const host = useMemo(() => {
     const update = () => setModals([...stack.current])
@@ -84,11 +95,22 @@ export function ModalHost({ children }: { children: ReactNode }) {
         modal.port.close()
       }
       stack.current = stack.current.filter((modal) => !closing.has(modal))
-      focusAfter.current = lowest.opener
+      focusAfter.current = { frame: lowest.opener, element: lowest.openerFocus }
       update()
     }
 
-    const onMessage = (event: MessageEvent) => {
+    /** Whether `pkg` is installed: a modal of a package that isn't would only show an error page. */
+    const packageExists = async (pkg: string): Promise<true | string> => {
+      try {
+        await latestAuthFetch.current(`/api/packages/${encodeURIComponent(pkg)}`)
+        return true
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return `there is no package ${pkg}`
+        return `couldn't check the package ${pkg}: ${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+
+    const onMessage = async (event: MessageEvent) => {
       if (event.origin !== window.location.origin || !isModalMessage(event.data)) return
       const source = event.source as Window | null
       const iframe = [...frames.current.keys()].find((frame) => frame.contentWindow === source)
@@ -113,12 +135,26 @@ export function ModalHost({ children }: { children: ReactNode }) {
       if (message.kind === 'open') {
         if (!port) return
         if (stack.current.length >= MAX_MODALS) return refuse(id, `at most ${MAX_MODALS} modals can be open`)
+        let openerFocus: Element | null = null
+        try {
+          openerFocus = source.document.activeElement
+        } catch {
+          // Not readable: focus goes back to the frame only.
+        }
+        const exists = await packageExists(message.pkg)
+        if (exists !== true) return refuse(id, exists)
+        // The opener may have gone while the shell checked.
+        if (frames.current.get(iframe) !== pkg || !showsPackage(source, pkg)) {
+          return refuse(id, `the frame isn't showing ${pkg}`)
+        }
+        if (stack.current.length >= MAX_MODALS) return refuse(id, `at most ${MAX_MODALS} modals can be open`)
         const modal: OpenModal = {
           key: nextKey.current++,
           id: message.id,
           port,
           opener: iframe,
           openerWindow: source,
+          openerFocus,
           openerPkg: pkg,
           pkg: message.pkg,
           url: message.url,
@@ -182,16 +218,24 @@ export function ModalHost({ children }: { children: ReactNode }) {
   }, [])
 
   useLayoutEffect(() => {
-    window.addEventListener('message', host.onMessage)
-    return () => window.removeEventListener('message', host.onMessage)
+    const onMessage = (event: MessageEvent) => void host.onMessage(event)
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
   }, [host])
 
-  // Back to the frame that opened the closed modal, once it's gone: a removed dialog doesn't give
-  // focus back by itself.
+  // Back to the frame that opened the closed modal, once it's gone (a removed dialog doesn't give
+  // focus back by itself), and in it to the control that opened it, as a native dialog would.
   useLayoutEffect(() => {
-    const frame = focusAfter.current
+    const target = focusAfter.current
     focusAfter.current = null
-    if (frame?.isConnected) frame.focus()
+    if (!target?.frame.isConnected) return
+    target.frame.focus()
+    const element = target.element as HTMLElement | null
+    try {
+      if (element?.isConnected && element.ownerDocument === target.frame.contentDocument) element.focus?.()
+    } catch {
+      // The frame moved to a page it can't read.
+    }
   }, [modals])
 
   return (
@@ -214,10 +258,33 @@ function ModalDialog({ modal, onDismiss }: { modal: OpenModal; onDismiss: () => 
   const [loaded, setLoaded] = useState(false)
   const { size, height } = modal
   const label = modal.title || modal.pkg
+  const closeButton = () => dialog.current?.querySelector<HTMLButtonElement>('.shell-modal-close') ?? null
 
   useLayoutEffect(() => {
-    if (!dialog.current?.open) dialog.current?.showModal()
+    if (dialog.current?.open) return
+    dialog.current?.showModal()
+    // Focus on the × rather than the frame, until the page is there: keys pressed in a frame never
+    // reach the shell, so Escape in a frame still loading (or one that failed to) would do nothing.
+    dialog.current?.querySelector<HTMLButtonElement>('.shell-modal-close')?.focus()
   }, [])
+
+  // Each page the frame shows: focus goes into it if it was still on the ×, and Escape in it closes
+  // the modal, unless the page's `getModal()` does that (see `MODAL_ESCAPE_HANDLED`).
+  const onDocument = (win: Window) => {
+    win.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.isComposing) return
+      if ((win as unknown as Record<string, unknown>)[MODAL_ESCAPE_HANDLED] === true) return
+      // Escape closes the page's own dialog or popover first, as `getModal()` has it.
+      if (win.document.querySelector('dialog[open], :popover-open')) return
+      setTimeout(() => {
+        if (!event.defaultPrevented) onDismiss()
+      })
+    })
+    const active = document.activeElement
+    if (active === closeButton() || active === dialog.current) {
+      dialog.current?.querySelector('iframe')?.focus()
+    }
+  }
 
   // Small and medium modals grow to their page's content, up to the viewport (the stylesheet caps it).
   const style =
@@ -251,6 +318,7 @@ function ModalDialog({ modal, onDismiss }: { modal: OpenModal; onDismiss: () => 
         title={label}
         name={frameName(modal.key)}
         onLoadedChange={setLoaded}
+        onDocument={onDocument}
       />
       <IconButton
         className="shell-modal-close"

@@ -182,6 +182,12 @@ html:has(.shell--full) body {
   background: var(--bx-backdrop);
 }
 
+/* A page that says it's 0 px high (e.g. it measured before layout) still gets a usable box. */
+.shell-modal--small,
+.shell-modal--medium {
+  min-height: 120px;
+}
+
 .shell-modal--small {
   width: 420px;
   height: var(--shell-modal-height, 240px);
