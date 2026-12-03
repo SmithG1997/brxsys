@@ -1,0 +1,281 @@
+/* App-specific layout. Tokens, base styles and components come from @brxsys/ui-kit. */
+
+.loading {
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+.not-found {
+  padding-top: 80px;
+}
+
+/* The create form, in the environment core's modal: the modal has the margins and the title. A
+   little room is kept for the focus rings, which the iframe would cut off at its edges. */
+.create-form {
+  display: grid;
+  gap: 16px;
+  padding: 4px;
+}
+
+.create-form-note {
+  margin: 0;
+}
+
+.create-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* A machine's page fills the system's frame: the terminal takes what's left of it. */
+.machine-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100vh;
+  height: 100dvh;
+  padding-top: 24px;
+  padding-bottom: 24px;
+}
+
+/* A name can be 63 characters without a break: the not-found page wraps it anywhere instead of
+   widening the page, and the breadcrumbs cut it short. Names that fit look the same. */
+.machine-page .not-found .bx-empty-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.machine-page .bx-breadcrumbs li {
+  min-width: 0;
+}
+
+.machine-page .bx-breadcrumbs [aria-current] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.machine-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.terminal {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--bx-radius-card);
+  background: #14141b;
+}
+
+.terminal-screen {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px;
+}
+
+.terminal-ended {
+  position: absolute;
+  inset: auto 12px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--bx-radius-control);
+  background: var(--bx-surface);
+  box-shadow: var(--bx-shadow-overlay);
+  color: var(--bx-ink-text);
+  font-size: var(--bx-text-small);
+}
+
+/* The keys phone keyboards lack, in a row under the terminal (so above the keyboard). It scrolls sideways when it doesn't fit. */
+.extra-keys {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  border-top: 1px solid #2a2a38;
+}
+
+.extra-key {
+  flex: 1 0 auto;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: #262633;
+  color: #e6e6ef;
+  font-family: var(--bx-font-mono);
+  font-size: 15px;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+.extra-key:active {
+  background: #3b3b52;
+}
+
+.extra-key[aria-pressed='true'] {
+  background: var(--bx-accent);
+  color: #fff;
+}
+
+/* Host and port side by side. */
+.create-form-where {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 120px;
+  gap: 12px;
+}
+
+/* The host key to accept, in the create form. */
+.host-key {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--bx-line);
+  border-radius: var(--bx-radius-control);
+}
+
+.host-key-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.host-key-head svg {
+  width: 16px;
+  height: 16px;
+}
+
+.host-key-fingerprint {
+  font-family: var(--bx-font-mono);
+  font-size: var(--bx-text-small);
+  overflow-wrap: anywhere;
+}
+
+.private-key {
+  font-family: var(--bx-font-mono);
+  font-size: var(--bx-text-small);
+}
+
+/* A file picker that looks like a small button. */
+.key-file {
+  justify-self: start;
+  margin-top: -8px;
+}
+
+.key-file input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.key-file:focus-within .bx-button {
+  outline: 2px solid var(--bx-accent);
+  outline-offset: 2px;
+}
+
+.key-file .bx-button {
+  cursor: pointer;
+}
+
+.machine-cards {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+  overflow-y: auto;
+}
+
+.banner-text,
+.access-note {
+  margin: 0;
+}
+
+.access-note {
+  margin-top: 12px;
+}
+
+.key-change {
+  margin-top: 8px;
+}
+
+/* Fingerprints and paths are long words. */
+.machine-cards .bx-dl,
+.key-change {
+  overflow-wrap: anywhere;
+}
+
+/* Phones. After the rules above, which they change. */
+@media (width < 640px) {
+  .create-form-where {
+    grid-template-columns: minmax(0, 1fr) 96px;
+  }
+
+  .machine-page {
+    gap: 12px;
+    padding-top: 16px;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+
+  /* The header stacks here: as a wrapping flex container its line would be as wide as its widest
+     item, not the page. */
+  .machine-page .bx-page-header {
+    flex-wrap: nowrap;
+  }
+
+  /* The controls wrap into rows that fill the width, so each one is seen and reachable. */
+  .machine-page .bx-page-header-actions .bx-button {
+    flex: 1 0 auto;
+    padding: 0 12px;
+  }
+
+  .machine-tabs {
+    flex-shrink: 0;
+    max-width: calc(100% + 8px);
+    margin: -4px;
+    padding: 4px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .machine-tabs .bx-nav-item {
+    flex-shrink: 0;
+    padding: 0 12px;
+  }
+
+  .terminal-screen {
+    padding: 6px 4px 6px 8px;
+  }
+}
+
+/* Short touch screens (a phone in landscape, or with the keyboard open) on the terminal: the header
+   keeps just the breadcrumbs, the rest of the room is its. */
+@media (height < 500px) and (pointer: coarse), (height < 500px) and (width < 640px) {
+  .machine-page--live {
+    gap: 8px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .machine-page--live .bx-page-header .bx-lead,
+  .machine-page--live .bx-page-header-actions {
+    display: none;
+  }
+}
