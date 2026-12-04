@@ -48,7 +48,7 @@ Escape, phones); the page in it is an ordinary package page with a token of its 
 import { packageUrl } from '@brxsys/client'
 
 try {
-  const { result } = await session.openModal(packageUrl('file_viewer', '/view'), {
+  const { result } = await session.openModal(packageUrl('file-viewer', '/view'), {
     size: 'full', // 'small' | 'medium' (the default) | 'large' | 'full'
     data: { files: [...] }, // any JSON, at most 1 MB serialized
   })
@@ -104,3 +104,28 @@ The protocol, in `src/protocol.ts`: messages on the system's origin, posted to `
 The shell answers only frames it shows itself (the package page, and modals), while they show
 their package, and takes the opener's package from the frame, never from the message. A modal's
 frame is named `brxsys-modal-<n>`, which is how `getModal()` knows it's in one.
+
+## Previewing files
+
+`previewFiles` shows files in the file viewer package (any package whose manifest has the label
+`"brxsys.file-viewer": "1"`; found through the system's package list, `GET
+/api/packages?label=brxsys.file-viewer=1`, which a package page's token may read):
+
+```ts
+import { previewFiles } from '@brxsys/client'
+
+button.onclick = () =>
+  void previewFiles(session, [
+    { src: '/api/files/3f2a…', name: 'photo.jpg', contentType: 'image/jpeg', size: 182_311 },
+    { src: '/pkg/kanban/api/attachments/12', name: 'notes.pdf' },
+  ], 0)
+```
+
+- A file's `src` is a path on the system's origin, and only `/api/files/<id>` (the system file
+  store) and `/pkg/<package>/<path>` (a package's own file URL, fetched as the user) are shown;
+  the viewer refuses anything else. `contentType` and `size` are optional.
+- It opens `/pkg/<viewer>/view` in a `full` modal with `{ files, index }` as its data, and
+  resolves when it closes. Without a shell (the page isn't embedded) it opens the viewer's full
+  page for the file in a new tab (`/pages/<viewer>/view?src=…&name=…&type=…`, also
+  `fileViewerPage`); without a viewer installed it downloads the file. Call it from a click, so
+  the browser allows the new tab.

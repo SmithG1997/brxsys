@@ -1,5 +1,6 @@
 export { createFrameHost, showsPackage, type FrameHost, type FrameHostOptions } from './host'
 export { getModal, openModal, type Modal, type ModalContext, type OpenModalOptions } from './modal'
+export { FILE_VIEWER_LABEL, fileViewerPage, findFileViewer, previewFiles, type PreviewFile } from './preview'
 export {
   MODAL_CLOSE,
   MODAL_CLOSED,

@@ -3,6 +3,7 @@ packages:
   - client
   - system/frontend
   - demo-app/frontend
+  - file-viewer/frontend
   - kanban/frontend
   - agent/frontend
   - provider-claude-code/frontend
