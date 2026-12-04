@@ -740,6 +740,58 @@ mod tests {
             .ok(Method::GET, &format!("/tasks/{t}"), Value::Null)
             .await;
         assert_eq!(detail["attachments"].as_array().unwrap().len(), 1);
+
+        // Without a file name or with a task id that isn't one: JSON errors like the rest.
+        let unnamed = raw(
+            &api,
+            Method::POST,
+            &format!("/tasks/{t}/attachments"),
+            &[],
+            Body::from("x"),
+        )
+        .await;
+        assert_eq!(unnamed.status(), StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&body_of(unnamed).await).unwrap();
+        assert!(error["error"].as_str().unwrap().contains("filename"));
+        let odd = raw(
+            &api,
+            Method::POST,
+            "/tasks/x/attachments?filename=a",
+            &[],
+            Body::from("x"),
+        )
+        .await;
+        assert_eq!(odd.status(), StatusCode::NOT_FOUND);
+        let error: Value = serde_json::from_slice(&body_of(odd).await).unwrap();
+        assert_eq!(error["error"], "not found");
+    }
+
+    #[tokio::test]
+    async fn parallel_uploads_wait_for_each_other() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let uploads = (0..16).map(|i| {
+            let path = format!("/tasks/{t}/attachments?filename=s{i}.txt");
+            let api = &api;
+            async move {
+                raw(
+                    api,
+                    Method::POST,
+                    &path,
+                    &[],
+                    Body::from(vec![b'x'; 64 * 1024]),
+                )
+                .await
+                .status()
+            }
+        });
+        let statuses = futures_util::future::join_all(uploads).await;
+        assert!(
+            statuses.iter().all(|status| *status == StatusCode::CREATED),
+            "{statuses:?}"
+        );
+        assert_eq!(stored(&api).len(), 16);
     }
 
     #[tokio::test]

@@ -2864,12 +2864,15 @@ body,
   }
 }
 
-/* Touch screens have no hover: the rows' remove buttons and a comment's actions always show. */
+/* Touch screens have no hover: the rows' remove buttons and a comment's actions always show.
+   In the row's flow, but `relative` so the kit's 40px tap area (`::before`) stays on the button
+   and doesn't land on the middle of the row. */
 @media (hover: none), (pointer: coarse) {
   .subtask .row-remove,
   .dep .row-remove,
   .file .row-remove {
-    position: static;
+    position: relative;
+    right: auto;
     flex: none;
     margin-left: 2px;
     background: none;

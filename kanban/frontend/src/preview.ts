@@ -20,13 +20,25 @@ export function previewFile(file: Attachment): PreviewFile {
   return { src: attachmentSrc(file.id), name: file.filename, contentType: file.content_type, size: file.size }
 }
 
+/** The preview being opened or shown, so a double click doesn't stack a second viewer on it. */
+let opening: Promise<void> | null = null
+
 /**
  * Opens the attachment `id` in the file viewer (a shell modal), with `files` to go through with
  * ←/→. One that isn't among them (e.g. another task's) opens alone, under `name`. The viewer
- * streams the file: nothing is fetched here. Call it from a click.
+ * streams the file: nothing is fetched here. Call it from a click. While a preview is opening or
+ * open, another call does nothing and gets that one's promise.
  */
 export function openAttachment(files: Attachment[], id: number, name?: string): Promise<void> {
+  if (opening) return opening
   const index = files.findIndex((file) => file.id === id)
-  if (index >= 0) return previewFiles(session, files.map(previewFile), index)
-  return previewFiles(session, [{ src: attachmentSrc(id), name: name?.trim() || `file ${id}` }])
+  const shown =
+    index >= 0
+      ? previewFiles(session, files.map(previewFile), index)
+      : previewFiles(session, [{ src: attachmentSrc(id), name: name?.trim() || `file ${id}` }])
+  const current = shown.finally(() => {
+    if (opening === current) opening = null
+  })
+  opening = current
+  return current
 }

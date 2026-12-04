@@ -17,7 +17,10 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
@@ -146,11 +149,15 @@ struct UploadQuery {
 async fn upload(
     user: User,
     State(state): State<AppState>,
-    Path(task_id): Path<i64>,
-    Query(query): Query<UploadQuery>,
+    task_id: Result<Path<i64>, PathRejection>,
+    query: Result<Query<UploadQuery>, QueryRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<Attachment>), ApiError> {
+    // As JSON errors like the rest of this API, not axum's plain-text ones.
+    let Path(task_id) = task_id.map_err(|_| ApiError::NotFound)?;
+    let Query(query) = query
+        .map_err(|_| ApiError::BadRequest("the file name (`?filename=`) is missing".into()))?;
     // Only the name: no directories from the uploader's machine.
     let filename = query
         .filename
@@ -253,18 +260,22 @@ async fn store(
         size,
     } = upload;
     let mut change = Change::begin(&state, &user).await?;
-    let task = tasks::find(change.conn(), task_id).await?;
+    // The write first, only if the task is still there: a transaction that reads first can't take
+    // the write lock while another upload holds it (SQLite gives up at once instead of waiting
+    // out the busy timeout), so parallel uploads would fail with "database is locked".
     let attachment: Attachment = sqlx::query_as(
         "INSERT INTO attachments (task_id, filename, content_type, size, uploaded_by)
-         VALUES (?, ?, ?, ?, ?) RETURNING *",
+         SELECT id, ?, ?, ?, ? FROM tasks WHERE id = ? RETURNING *",
     )
-    .bind(task_id)
     .bind(&filename)
     .bind(&content_type)
     .bind(size)
     .bind(change.actor.clone())
-    .fetch_one(change.conn())
-    .await?;
+    .bind(task_id)
+    .fetch_optional(change.conn())
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let task = tasks::find(change.conn(), task_id).await?;
     change
         .record(NewEvent {
             board_id: Some(task.board_id),
@@ -443,7 +454,8 @@ fn parse_range(header: &str, size: u64) -> RangeAnswer {
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        text.parse().ok()
+        // Too big for a u64 is past the end of any file.
+        Some(text.parse().unwrap_or(u64::MAX))
     };
     let (first, last) = (first.trim(), last.trim());
     if first.is_empty() {
@@ -532,6 +544,18 @@ mod tests {
         assert_eq!(parse_range("bytes=-10", 100), Part { start: 90, end: 99 });
         assert_eq!(parse_range("bytes=-500", 100), Part { start: 0, end: 99 });
         assert_eq!(parse_range("bytes=100-", 100), Unsatisfiable);
+        assert_eq!(
+            parse_range("bytes=99999999999999999999999-", 100),
+            Unsatisfiable
+        );
+        assert_eq!(
+            parse_range("bytes=10-99999999999999999999999", 100),
+            Part { start: 10, end: 99 }
+        );
+        assert_eq!(
+            parse_range("bytes=-99999999999999999999999", 100),
+            Part { start: 0, end: 99 }
+        );
         assert_eq!(parse_range("bytes=-0", 100), Unsatisfiable);
         assert_eq!(parse_range("bytes=0-1,5-6", 100), Whole);
         assert_eq!(parse_range("bytes=5-1", 100), Whole);
