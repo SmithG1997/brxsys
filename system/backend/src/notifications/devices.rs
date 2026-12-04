@@ -26,7 +26,7 @@ const P256DH_LEN: usize = 65;
 const AUTH_LEN: usize = 16;
 
 #[derive(Iden)]
-enum PushDevices {
+pub(super) enum PushDevices {
     Table,
     Id,
     UserId,

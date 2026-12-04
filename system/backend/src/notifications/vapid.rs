@@ -2,8 +2,15 @@
 //! push services accept only messages signed with its private key. It's generated on first start
 //! and kept in the DB. It never changes on its own: a new key breaks every registered device.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    SecretKey,
+    ecdsa::{Signature, SigningKey, signature::Signer},
+    elliptic_curve::sec1::ToEncodedPoint,
+};
+use serde_json::json;
 use sqlx::SqlitePool;
 
 use crate::settings;
@@ -11,7 +18,15 @@ use crate::settings;
 /// The private key's setting: the raw 32-byte P-256 scalar.
 const SETTING: &str = "vapid_private_key";
 
+/// Who sends, in the JWT's `sub` claim: push services may contact it about problems. There's no
+/// public URL or address configured for the system, so it's a neutral placeholder.
+const SUBJECT: &str = "mailto:brxsys@example.com";
+
+/// How long a signed JWT is valid; push services refuse more than 24 h.
+const JWT_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+
 pub struct Vapid {
+    key: SigningKey,
     /// The public key as an uncompressed SEC1 point, base64url without padding: the form
     /// `pushManager.subscribe` takes as `applicationServerKey`.
     public_key: String,
@@ -26,12 +41,30 @@ impl Vapid {
         let key = SecretKey::from_slice(&secret)
             .map_err(|_| format!("the stored {SETTING} is not a P-256 private key"))?;
         Ok(Self {
+            key: SigningKey::from(&key),
             public_key: URL_SAFE_NO_PAD.encode(key.public_key().to_encoded_point(false)),
         })
     }
 
     pub fn public_key(&self) -> &str {
         &self.public_key
+    }
+
+    /// The `Authorization` header for a push to `endpoint` (RFC 8292): a JWT for the endpoint's
+    /// origin, signed with ES256, and the public key it verifies with.
+    pub fn authorization(&self, endpoint: &reqwest::Url) -> String {
+        let audience = endpoint.origin().ascii_serialization();
+        let expires = (SystemTime::now() + JWT_LIFETIME)
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is before 1970")
+            .as_secs();
+        let header = URL_SAFE_NO_PAD.encode(json!({ "typ": "JWT", "alg": "ES256" }).to_string());
+        let claims = URL_SAFE_NO_PAD
+            .encode(json!({ "aud": audience, "exp": expires, "sub": SUBJECT }).to_string());
+        let signing_input = format!("{header}.{claims}");
+        let signature: Signature = self.key.sign(signing_input.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        format!("vapid t={signing_input}.{signature}, k={}", self.public_key)
     }
 }
 

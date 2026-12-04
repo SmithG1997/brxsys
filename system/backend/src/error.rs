@@ -18,6 +18,8 @@ pub enum ApiError {
     Conflict(String),
     /// The request body is over a limit.
     TooLarge(String),
+    /// Over a rate limit.
+    TooManyRequests(String),
     /// The package requests permissions the caller didn't grant.
     PermissionsRequired(Vec<String>),
     Internal(String),
@@ -68,6 +70,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None),
             Self::Conflict(message) => (StatusCode::CONFLICT, message, None),
             Self::TooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message, None),
+            Self::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message, None),
             Self::PermissionsRequired(permissions) => (
                 StatusCode::FORBIDDEN,
                 "the package requests permissions that were not granted".into(),
