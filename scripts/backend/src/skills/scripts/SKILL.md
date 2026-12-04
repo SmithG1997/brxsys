@@ -2,18 +2,41 @@
 
 A script is a folder `/shared/scripts/<name>/` in the shared folder with a `script.yml` and the
 files it needs. Each run is a fresh Docker container of its own, started by the `{{package}}`
-package. There are no tools to write scripts: write and edit the files with your shared-folder
-tools, then use the `{{package}}_*` tools to check, run and schedule them:
+package. Write and edit the files with your shared-folder tools; check, run and schedule them
+through the package's HTTP API, at `/pkg/{{package}}/api/...`:
 
-| Tool | What it does |
-|---|---|
-| `{{package}}_list` | The scripts, with their parameters, or what's wrong with each `script.yml`. |
-| `{{package}}_run` | Runs one `{name, params?, wait_s?}` and waits (60 s by default, 300 at most); returns its status, exit code and the last 20 KB of output, or its run id if it's still going. |
-| `{{package}}_runs` | `{id}`: one run with its output. `{name?, limit?}`: the latest runs. |
-| `{{package}}_stop` | Stops a run `{id}`. |
-| `{{package}}_schedules`, `{{package}}_schedule`, `{{package}}_schedule_update`, `{{package}}_unschedule` | Cron schedules: list, create, change (also `enabled`), delete. |
+- **From the agent:** the `brx_request` tool, with `package` `{{package}}`, the `method`, the
+  `path` from the table below (e.g. `/api/scripts`) and a JSON `body` where it takes one. It acts
+  as the user you're working for: runs and schedules are theirs, with their name.
+- **From a VM or a script:** `curl -H "Authorization: Bearer $BRX_API_KEY"
+  "$BRX_URL/pkg/{{package}}/api/..."` (`-H 'Content-Type: application/json' -d '{...}'` for a
+  body). This acts as the calling package (e.g. `sandbox`), not as the user: its runs have no
+  `BRX_USER_ID`, so they can't act for the user (see "Acting as the user"), and its schedules
+  run as that package. Use `brx_request` when the run should be the user's.
 
-Runs started by these tools run as the user you're working for.
+## The API
+
+Errors answer `{"error": "why"}` with 400 (bad input, e.g. params the schema refuses, a bad cron
+expression), 404 (no such script to run, run or schedule) or 409 (stopping a run that has ended).
+
+| Call | Body | Answer |
+|---|---|---|
+| `GET /api/scripts` | | The scripts: `name`, `description`, `image` or `build`, `command`, `parameters` (JSON Schema), `timeout_s`, `last_run`, `next_run_at`; a broken one has just its `error`. |
+| `POST /api/scripts/<name>/runs` | `{"params"?: {...}, "wait_s"?: 0-60}` | 201 and the run. With `wait_s` (0 by default, 60 at most) it answers when the run ends or the time is up; if it's still `queued` or `running` then, poll `GET /api/runs/<id>`. |
+| `GET /api/runs?script=<name>&limit=<n>` | | The latest runs, newest first, without output (`limit` 50 by default, 1 to 500; `script` optional). |
+| `GET /api/runs/<id>` | | One run with its `output` (the live output while it's going on). |
+| `POST /api/runs/<id>/stop` | | Stops a queued or running run, waits up to 15 s for it to end, answers the run. |
+| `GET /api/schedules` | | Every schedule, with `next_run_at`, `last_run` and `last_skipped_at`. |
+| `POST /api/schedules` | `{"script", "cron", "timezone"?, "params"?, "enabled"?, "note"?}` | 201 and the schedule. |
+| `GET /api/schedules/<id>` | | One schedule. |
+| `PATCH /api/schedules/<id>` | any of `script`, `cron`, `timezone`, `params`, `enabled`, `note` | The schedule, changed. |
+| `DELETE /api/schedules/<id>` | | 204; its runs stay. |
+
+A run has `id`, `script`, `status` (`queued`, `running`, `succeeded`, `failed`, `timed_out`,
+`stopped`), `params`, `exit_code`, `error`, `output`, `output_truncated`, `user_id`, `username`,
+`source`, `created_at`, `started_at`, `ended_at`. The `output` is the end of it, up to 1 MB:
+`brx_request` cuts long answers short, so make a script print little, and from a VM or a script
+read just its end with `... | jq -r .output | tail -c 20000`.
 
 ## The folder
 
@@ -26,7 +49,7 @@ Runs started by these tools run as the user you're working for.
 
 The name is the folder's: lowercase `a-z`, `0-9` and `-`, at most 64 characters. Nothing is
 stored elsewhere: the folder is read at every run, so an edit counts at once. A folder without a
-valid `script.yml` shows up in `{{package}}_list` with its error and can't run.
+valid `script.yml` shows up in `GET /api/scripts` with its error and can't run.
 
 ## script.yml
 
@@ -181,23 +204,24 @@ changes the folder and the next one rebuilds the image.
   `script.yml` is broken; the error says why, and the output has the pull or build log.
 
 At most 4 runs go on at once; the others wait as `queued`. A run's output is stdout and stderr
-together, of which the last 1 MB is kept (the tools show the last 20 KB). Runs are kept for 30
+together, of which the last 1 MB is kept. Runs are kept for 30
 days, and each script's last 50 longer. Print what you'd want to know when a run fails; don't
 print secrets.
 
 ## Testing a script
 
-1. Write the folder, then `{{package}}_list`: the script must be there without an `error`.
-2. `{{package}}_run` with `params` and a `wait_s` long enough (the first run pulls or builds the
-   image, which can take a minute or more). Read the status and output.
-3. If it's still running, `{{package}}_runs {"id": ...}` later, or `{{package}}_stop`.
-4. Fix, and run again until it does what it should, before scheduling it.
+1. Write the folder, then `GET /api/scripts`: the script must be there without an `error`.
+2. `POST /api/scripts/<name>/runs` with `{"params": {...}, "wait_s": 60}`. The first run pulls or
+   builds the image, which can take a minute or more: if the answer is still `queued` or
+   `running`, `GET /api/runs/<id>` again a little later (or `POST /api/runs/<id>/stop`). Read the
+   `status`, `exit_code`, `error` and `output`.
+3. Fix, and run again until it does what it should, before scheduling it.
 
 ## Scheduling
 
-`{{package}}_schedule {"name": "hello", "cron": "0 * * * *", "timezone": "Europe/Budapest",
-"params": {...}, "note": "why"}` runs it on a cron expression of 5 fields (minute, hour, day of
-month, month, day of week), read in the time zone (UTC by default):
+`POST /api/schedules` with `{"script": "hello", "cron": "0 * * * *", "timezone":
+"Europe/Budapest", "params": {...}, "note": "why"}` runs it on a cron expression of 5 fields
+(minute, hour, day of month, month, day of week), read in the time zone (UTC by default):
 
 | Cron | When |
 |---|---|
@@ -207,17 +231,19 @@ month, month, day of week), read in the time zone (UTC by default):
 | `0 9 * * 1-5` | weekdays at 9:00 |
 | `0 0 1 * *` | the first of every month at midnight |
 
-- The params are checked when the schedule is made; its runs run as the user who made it.
+- The script and params are checked when the schedule is made; its runs run as whoever made it
+  (the user, through `brx_request`).
 - A time that comes while the schedule's last run is still going on is skipped, and times missed
   while the package was down aren't made up.
-- `{{package}}_schedules` shows each one's next time and last run: check that it's what you
-  meant. `{{package}}_schedule_update {"id": ..., "enabled": false}` pauses one (or changes its
-  cron, time zone, params, note or script); `{{package}}_unschedule {"id": ...}` deletes it (its
-  runs stay).
+- `GET /api/schedules` shows each one's `next_run_at` and `last_run`: check that it's what you
+  meant. `PATCH /api/schedules/<id>` with `{"enabled": false}` pauses one (or changes its cron,
+  time zone, params, note or script); `DELETE /api/schedules/<id>` deletes it (its runs stay).
 - If its script is deleted or changed so the params no longer fit, its runs fail with the reason
   and the schedule stays: fix the script or the schedule.
 
 ## As a step of a kanban automation
 
-Using a script as a step of a kanban pipeline comes later; until then, a script can call the
-kanban's API as above.
+A script can be a `script` step of a kanban column's pipeline: the kanban's `pipelines` skill
+says how. Such a run is the user's who moved the task, has the `source` `kanban`, gets
+`KANBAN_TASK_ID`, `KANBAN_RUN_ID` and `KANBAN_STEP_ID` in its environment, and goes on along
+success when it exits 0. It can call the kanban's API as above.

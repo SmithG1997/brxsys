@@ -5,7 +5,6 @@
   "port": 8080,
   "permissions": ["docker_host_access"],
   "labels": {
-    "brxsys.ai-tools": "1",
     "brxsys.ai-skills": "1"
   }
 }

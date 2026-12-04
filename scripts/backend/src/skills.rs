@@ -1,8 +1,8 @@
 //! The package's skills for the agent (the skills API, see `brxsys-tool-api`): how to write,
 //! test and schedule a script. They're served with the frontmatter made from the listing, and
-//! with the package's name where it's installed in place of `{{package}}`, so the tool names in
-//! them are right (e.g. `dev_scripts_run` through a dev tunnel). Skills aren't secret: anyone may
-//! read them.
+//! with the package's name where it's installed in place of `{{package}}`, so the API paths in
+//! them are right (e.g. `/pkg/dev_scripts/api/...` through a dev tunnel). The package has no tools:
+//! the skill has the agent call its HTTP API. Skills aren't secret: anyone may read them.
 
 use axum::{
     Json, Router,
@@ -24,13 +24,15 @@ struct Shipped {
 
 const SKILLS: &[Shipped] = &[Shipped {
     name: "scripts",
-    description: "Writing, testing and scheduling scripts: small programs (Python, shell, \
-                  anything in a Docker image) in /shared/scripts/<name>/ with a script.yml, run \
-                  in a container of their own with the scripts tools, by hand or on a cron \
-                  schedule (every hour, every day at 9, ...). The script.yml fields, image or \
-                  build, parameters, the env for calling brxsys packages as the user, the shared \
-                  folder, exit codes, output and limits. Use when asked to write, run or \
-                  schedule a script, a cron job or a recurring or automated task.",
+    description: "Writing, testing, running and scheduling scripts: small programs (Python, \
+                  shell, anything in a Docker image) in /shared/scripts/<name>/ with a \
+                  script.yml, run in a container of their own through the scripts package's \
+                  HTTP API (brx_request or curl), by hand or on a cron schedule (every hour, \
+                  every day at 9, ...). The API's calls for runs, their output and schedules, the \
+                  script.yml fields, image or build, parameters, the env for calling brxsys \
+                  packages as the user, the shared folder, exit codes, output and limits. Use \
+                  when asked to write, run or schedule a script, a cron job or a recurring or \
+                  automated task.",
     body: include_str!("skills/scripts/SKILL.md"),
 }];
 
@@ -103,7 +105,19 @@ mod tests {
             assert!(!text.contains("{{package}}"), "{}", skill.name);
         }
         let (_, scripts) = served("scripts", SKILL_FILE).await;
-        assert!(scripts.contains(&format!("`{}_run`", package())));
+        let package = package();
+        assert!(scripts.contains(&format!("`package` `{package}`")));
+        assert!(scripts.contains(&format!("$BRX_URL/pkg/{package}/api/")));
+        for call in [
+            "`GET /api/scripts`",
+            "`POST /api/scripts/<name>/runs`",
+            "`GET /api/runs/<id>`",
+            "`POST /api/schedules`",
+            "`DELETE /api/schedules/<id>`",
+        ] {
+            assert!(scripts.contains(call), "{call}");
+        }
+        assert!(!scripts.contains(&format!("{package}_run")));
         assert!(scripts.contains("every hour"));
         assert_eq!(served("scripts", "nope.md").await.0, StatusCode::NOT_FOUND);
         assert_eq!(served("nope", SKILL_FILE).await.0, StatusCode::NOT_FOUND);
@@ -115,5 +129,7 @@ mod tests {
         assert_eq!(skills.len(), SKILLS.len());
         assert_eq!(skills[0].name, "scripts");
         assert!(skills[0].description.contains("schedule"));
+        assert!(skills[0].description.contains("run"));
+        assert!(skills[0].description.contains("every hour"));
     }
 }

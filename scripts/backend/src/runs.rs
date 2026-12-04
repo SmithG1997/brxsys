@@ -404,13 +404,6 @@ pub struct Run {
     pub ended_at: Option<String>,
 }
 
-impl Run {
-    /// Whether it has ended: its status won't change any more.
-    pub fn ended(&self) -> bool {
-        !matches!(self.status.as_str(), "queued" | "running")
-    }
-}
-
 impl Row {
     fn into_run(self, with_output: bool) -> Run {
         Run {
