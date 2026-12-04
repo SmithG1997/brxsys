@@ -43,6 +43,7 @@ mod tests {
         body::{Body, to_bytes},
         http::{Method, Request, StatusCode},
     };
+    use futures_util::StreamExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -54,7 +55,7 @@ mod tests {
 
     struct Api {
         app: axum::Router,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl Api {
@@ -74,7 +75,7 @@ mod tests {
             };
             Self {
                 app: super::router(state),
-                _dir: dir,
+                dir,
             }
         }
 
@@ -484,6 +485,313 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Sends `request` as alice, with the headers given.
+    async fn raw(
+        api: &Api,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Body,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-brxsys-user", "1")
+            .header("x-brxsys-username", "alice");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        api.app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn body_of(response: axum::response::Response) -> Vec<u8> {
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// The names in the attachments dir: stored files and any temp files left behind.
+    fn stored(api: &Api) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(api.dir.path().join("attachments"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn attachments_are_served_in_ranges() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let bytes: Vec<u8> = (0..100u8).collect();
+        let response = raw(
+            &api,
+            Method::POST,
+            &format!("/tasks/{t}/attachments?filename=clip.mp4"),
+            &[("content-type", "video/mp4")],
+            Body::from(bytes.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(&body_of(response).await).unwrap();
+        assert_eq!(created["size"], 100);
+        let url = format!("/attachments/{}", created["id"]);
+
+        // Whole: with what a client needs to ask for parts.
+        let whole = raw(&api, Method::GET, &url, &[], Body::empty()).await;
+        assert_eq!(whole.status(), StatusCode::OK);
+        let headers = whole.headers().clone();
+        assert_eq!(headers["accept-ranges"], "bytes");
+        assert_eq!(headers["content-length"], "100");
+        assert_eq!(headers["content-type"], "video/mp4");
+        assert!(
+            headers["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment")
+        );
+        let etag = headers["etag"].to_str().unwrap().to_owned();
+        let last_modified = headers["last-modified"].to_str().unwrap().to_owned();
+        assert_eq!(body_of(whole).await, bytes);
+
+        // A part, the end, and the last bytes.
+        for (range, start, end) in [
+            ("bytes=10-19", 10, 19),
+            ("bytes=95-", 95, 99),
+            ("bytes=-3", 97, 99),
+            ("bytes=90-1000", 90, 99),
+        ] {
+            let part = raw(&api, Method::GET, &url, &[("range", range)], Body::empty()).await;
+            assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(
+                part.headers()["content-range"],
+                format!("bytes {start}-{end}/100").as_str()
+            );
+            assert_eq!(
+                part.headers()["content-length"],
+                (end - start + 1).to_string().as_str()
+            );
+            assert_eq!(part.headers()["etag"], etag.as_str());
+            assert_eq!(body_of(part).await, bytes[start..=end]);
+        }
+
+        // Past the end: 416, saying how large it is.
+        let past = raw(
+            &api,
+            Method::GET,
+            &url,
+            &[("range", "bytes=100-")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()["content-range"], "bytes */100");
+        assert_eq!(past.headers()["accept-ranges"], "bytes");
+        assert!(body_of(past).await.is_empty());
+
+        // Several ranges, or nonsense: the whole file.
+        for range in ["bytes=0-1,5-6", "bytes=5-1", "lines=1-2"] {
+            let whole = raw(&api, Method::GET, &url, &[("range", range)], Body::empty()).await;
+            assert_eq!(whole.status(), StatusCode::OK, "{range}");
+            assert_eq!(body_of(whole).await, bytes);
+        }
+
+        // If-Range: the part while the file is the same, the whole file otherwise.
+        for validator in [etag.as_str(), last_modified.as_str()] {
+            let part = raw(
+                &api,
+                Method::GET,
+                &url,
+                &[("range", "bytes=0-4"), ("if-range", validator)],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT, "{validator}");
+        }
+        let changed = raw(
+            &api,
+            Method::GET,
+            &url,
+            &[("range", "bytes=0-4"), ("if-range", "\"other\"")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(body_of(changed).await, bytes);
+
+        // HEAD: the headers without the body, and no part.
+        let head = raw(
+            &api,
+            Method::HEAD,
+            &url,
+            &[("range", "bytes=0-4")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["content-length"], "100");
+        assert_eq!(head.headers()["etag"], etag.as_str());
+        assert!(body_of(head).await.is_empty());
+
+        // A missing one.
+        let missing = raw(&api, Method::HEAD, "/attachments/999", &[], Body::empty()).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn packages_acting_for_a_user_read_attachments() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let response = raw(
+            &api,
+            Method::POST,
+            &format!("/tasks/{t}/attachments?filename=a.txt"),
+            &[("content-type", "text/plain")],
+            Body::from("hello world"),
+        )
+        .await;
+        let created: Value = serde_json::from_slice(&body_of(response).await).unwrap();
+        let url = format!("/attachments/{}", created["id"]);
+        // The viewer's page with its own token, and its backend for the user (`brxsys-for-user`).
+        for marks in [
+            &[("x-brxsys-source-pkg", "file-viewer")][..],
+            &[
+                ("x-brxsys-source-pkg", "file-viewer"),
+                ("x-brxsys-for-user", "1"),
+            ][..],
+        ] {
+            let mut headers = marks.to_vec();
+            headers.push(("range", "bytes=6-"));
+            let part = raw(&api, Method::GET, &url, &headers, Body::empty()).await;
+            assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(body_of(part).await, b"world");
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_stream_up_to_200_mb() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let path = format!("/tasks/{t}/attachments?filename=big.bin");
+        let chunk = axum::body::Bytes::from(vec![7u8; 1024 * 1024]);
+        let chunks = |count: usize| {
+            Body::from_stream(futures_util::stream::iter(
+                std::iter::repeat_n(chunk.clone(), count).map(Ok::<_, std::io::Error>),
+            ))
+        };
+
+        // Larger than the old 25 MB limit, streamed without a length.
+        let response = raw(&api, Method::POST, &path, &[], chunks(30)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(&body_of(response).await).unwrap();
+        assert_eq!(created["size"], 30 * 1024 * 1024);
+        assert_eq!(created["content_type"], "application/octet-stream");
+        assert_eq!(stored(&api), [created["id"].to_string()]);
+
+        // Over 200 MiB: said up front, or found while streaming. Nothing is kept.
+        let too_large = (200 * 1024 * 1024 + 1).to_string();
+        let declared = raw(
+            &api,
+            Method::POST,
+            &path,
+            &[("content-length", too_large.as_str())],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(declared.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let response = raw(&api, Method::POST, &path, &[], chunks(201)).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let error: Value = serde_json::from_slice(&body_of(response).await).unwrap();
+        assert_eq!(error["error"], "files can be at most 200 MB");
+        assert_eq!(stored(&api), [created["id"].to_string()]);
+
+        // Empty, a missing task, a stalled client: refused, nothing left behind.
+        let empty = raw(&api, Method::POST, &path, &[], Body::empty()).await;
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        let missing = raw(
+            &api,
+            Method::POST,
+            "/tasks/999/attachments?filename=a.bin",
+            &[],
+            Body::from("x"),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let stalled = futures_util::stream::iter([Ok::<_, std::io::Error>(chunk.clone())])
+            .chain(futures_util::stream::pending());
+        let response = raw(&api, Method::POST, &path, &[], Body::from_stream(stalled)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored(&api), [created["id"].to_string()]);
+        let detail = api
+            .ok(Method::GET, &format!("/tasks/{t}"), Value::Null)
+            .await;
+        assert_eq!(detail["attachments"].as_array().unwrap().len(), 1);
+
+        // Without a file name or with a task id that isn't one: JSON errors like the rest.
+        let unnamed = raw(
+            &api,
+            Method::POST,
+            &format!("/tasks/{t}/attachments"),
+            &[],
+            Body::from("x"),
+        )
+        .await;
+        assert_eq!(unnamed.status(), StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&body_of(unnamed).await).unwrap();
+        assert!(error["error"].as_str().unwrap().contains("filename"));
+        let odd = raw(
+            &api,
+            Method::POST,
+            "/tasks/x/attachments?filename=a",
+            &[],
+            Body::from("x"),
+        )
+        .await;
+        assert_eq!(odd.status(), StatusCode::NOT_FOUND);
+        let error: Value = serde_json::from_slice(&body_of(odd).await).unwrap();
+        assert_eq!(error["error"], "not found");
+    }
+
+    #[tokio::test]
+    async fn parallel_uploads_wait_for_each_other() {
+        let api = Api::new().await;
+        let (b, _) = board(&api, "Dev", None).await;
+        let t = task(&api, b, "t", json!({})).await;
+        let uploads = (0..16).map(|i| {
+            let path = format!("/tasks/{t}/attachments?filename=s{i}.txt");
+            let api = &api;
+            async move {
+                raw(
+                    api,
+                    Method::POST,
+                    &path,
+                    &[],
+                    Body::from(vec![b'x'; 64 * 1024]),
+                )
+                .await
+                .status()
+            }
+        });
+        let statuses = futures_util::future::join_all(uploads).await;
+        assert!(
+            statuses.iter().all(|status| *status == StatusCode::CREATED),
+            "{statuses:?}"
+        );
+        assert_eq!(stored(&api).len(), 16);
     }
 
     #[tokio::test]

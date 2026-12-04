@@ -306,11 +306,13 @@ export const api = {
 
   /** Uploads a file to a task; the result's id is linked as `api/attachments/<id>`. */
   upload: (taskId: number, file: File) =>
-    request<Attachment>(`tasks/${taskId}/attachments?filename=${encodeURIComponent(file.name || 'pasted')}`, {
-      method: 'POST',
-      headers: { 'content-type': file.type || 'application/octet-stream' },
-      body: file,
-    }),
+    file.size > MAX_UPLOAD_BYTES
+      ? Promise.reject(tooLarge(file))
+      : request<Attachment>(`tasks/${taskId}/attachments?filename=${encodeURIComponent(file.name || 'pasted')}`, {
+          method: 'POST',
+          headers: { 'content-type': file.type || 'application/octet-stream' },
+          body: file,
+        }),
   deleteAttachment: (id: number) => del(`attachments/${id}`),
 
   runs: (taskId: number) => request<Run[]>(`tasks/${taskId}/runs`),
@@ -329,8 +331,17 @@ export const api = {
   taskEvents: (taskId: number) => request<BoardEvent[]>(`events?task_id=${taskId}&limit=200`),
 }
 
+/** The largest file a task takes, as the backend's `MAX_SIZE`: 200 MiB. */
+export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+/** Said before uploading a file the backend would refuse anyway. */
+function tooLarge(file: File) {
+  return new Error(`“${file.name || 'The file'}” is too large: files can be at most ${MAX_UPLOAD_BYTES / 1024 / 1024} MB.`)
+}
+
 /** Uploads a file to a task like `api.upload`, telling how far it got (0 to 1) as it goes. */
 export async function uploadWithProgress(taskId: number, file: File, onProgress: (done: number) => void): Promise<Attachment> {
+  if (file.size > MAX_UPLOAD_BYTES) throw tooLarge(file)
   const token = await session.token()
   return new Promise((resolve, reject) => {
     // fetch can't tell upload progress; XMLHttpRequest can.
