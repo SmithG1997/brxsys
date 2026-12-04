@@ -3,18 +3,25 @@
 //! writes paths as they are in the agent's container. Paths must stay under `/shared`, through links
 //! too: a link may point elsewhere, but these tools don't follow it there. `share_file` uploads a
 //! file to the system's file store, for showing it to the user in the chat; `save_file` saves one
-//! from it here, e.g. a file the user attached, to work on it.
+//! from it here, e.g. a file the user attached, to work on it. Both stream the file, as it may be
+//! as big as the file store takes (200 MB).
 
 use std::{
     fs,
-    io::{self, Read, Write},
+    io,
     path::{Component, Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use brxsys_tool_api::{ToolDefinition, ToolOutput};
+use futures_util::Stream;
 use regex::{Regex, RegexBuilder};
-use reqwest::{StatusCode, Url, header::CONTENT_TYPE};
+use reqwest::{
+    Body, StatusCode, Url,
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,12 +53,16 @@ const SKIPPED_DIR: &str = ".git";
 pub const SHARE_FILE: &str = "share_file";
 /// The tool that saves a file from the system's file store here; the same.
 pub const SAVE_FILE: &str = "save_file";
-/// What `share_file` uploads and `save_file` saves at most.
-const MAX_SHARE_BYTES: u64 = 25 * 1024 * 1024;
+/// What `share_file` uploads and `save_file` saves at most: what the file store takes.
+const MAX_SHARE_BYTES: u64 = 200 * 1024 * 1024;
 /// The longest file name the system's file store takes, in characters.
 const MAX_SHARE_FILENAME_CHARS: usize = 255;
-/// An upload that takes longer is given up.
-const SHARE_TIMEOUT: Duration = Duration::from_secs(120);
+/// An upload or download that takes longer in all is given up.
+const SHARE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A download that sends nothing for this long is given up.
+const SAVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a file an upload reads at a time.
+const SHARE_CHUNK_BYTES: usize = 256 * 1024;
 /// What the chat shows as images, as the system serves them inline; other files are links.
 const IMAGE_TYPES: [&str; 5] = [
     "image/png",
@@ -320,14 +331,15 @@ impl Shared {
             Err(err) => return ToolOutput::error(format!("the tool failed: {err}")),
         };
         let result = match read {
-            Ok((path, filename, bytes)) => upload(api, &path, &filename, bytes).await,
+            Ok((path, filename, file, len)) => upload(api, &path, &filename, file, len).await,
             Err(err) => Err(err),
         };
         result.unwrap_or_else(ToolOutput::error)
     }
 
-    /// The path, the name to give it and the bytes of the file `share_file` uploads.
-    fn read_shared(&self, value: Value) -> Result<(String, String, Vec<u8>), String> {
+    /// The path, the name to give it, the opened file and its size, of the file `share_file`
+    /// uploads.
+    fn read_shared(&self, value: Value) -> Result<(String, String, fs::File, u64), String> {
         let input: ShareInput = input(value)?;
         let path = input.path;
         let local = self.resolve(&path, true)?;
@@ -368,21 +380,14 @@ impl Shared {
         }
         let file = fs::File::open(&local).map_err(|err| failed(&path, err))?;
         // It may have been replaced since.
-        if !file.metadata().map_err(|err| failed(&path, err))?.is_file() {
+        let meta = file.metadata().map_err(|err| failed(&path, err))?;
+        if !meta.is_file() {
             return Err(not_a_file());
         }
-        // It may have grown since: read no more than one byte over the limit.
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_SHARE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|err| failed(&path, err))?;
-        if bytes.len() as u64 > MAX_SHARE_BYTES {
-            return Err(format!(
-                "{path} is too big to share: the file store takes at most {} MB",
-                MAX_SHARE_BYTES / 1024 / 1024
-            ));
+        if meta.len() > MAX_SHARE_BYTES {
+            return Err(too_big(meta.len()));
         }
-        Ok((path, filename, bytes))
+        Ok((path, filename, file, meta.len()))
     }
 
     /// `save_file`: downloads a file from the system's file store as this package, and writes it
@@ -413,11 +418,16 @@ impl Shared {
             Ok(shared.shown(&local))
         })
         .await?;
-        let bytes = download(api, &id).await?;
+        let response = download(api, &id).await?;
+        // Streamed to a temporary file next to it, which takes its place once it's all there: a
+        // download that breaks off (or a call that's stopped) leaves nothing half saved.
         let shared = self.clone();
-        let len = bytes.len() as u64;
         let target = path.clone();
-        blocking(move || shared.write_saved(&target, overwrite, &bytes)).await?;
+        let (temp, file) = blocking(move || shared.save_temp(&target, overwrite)).await?;
+        let len = write_download(response, tokio::fs::File::from_std(file), &id, &path).await?;
+        let shared = self.clone();
+        let target = path.clone();
+        blocking(move || shared.finish_save(&target, overwrite, temp)).await?;
         Ok(format!("saved file {id} to {path} ({})", size(len)))
     }
 
@@ -434,25 +444,68 @@ impl Shared {
         }
     }
 
-    fn write_saved(&self, path: &str, overwrite: bool, bytes: &[u8]) -> Result<(), String> {
+    /// Where `save_file` writes a path in the end: the file a link there leads to (a link stays
+    /// one, as when it was written through), or the path itself.
+    fn save_destination(&self, path: &str, overwrite: bool) -> Result<PathBuf, String> {
         let local = self.save_target(path, overwrite)?;
-        make_parents(&local, path)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true);
-        // Without overwrite, a file that came meanwhile isn't replaced either.
-        match overwrite {
-            true => options.create(true).truncate(true),
-            false => options.create_new(true),
-        };
-        let mut file = options.open(&local).map_err(|err| match err.kind() {
-            io::ErrorKind::AlreadyExists => already_there(path),
-            _ => failed(path, err),
-        })?;
-        file.write_all(bytes).map_err(|err| {
-            // Not left half written (e.g. the disk is full), as if it were saved.
-            let _ = fs::remove_file(&local);
-            failed(path, err)
-        })
+        Ok(fs::canonicalize(&local).unwrap_or(local))
+    }
+
+    /// A new, hidden temporary file in the directory `save_file` saves `path` in (made if need
+    /// be), for the download, so it can be renamed into place.
+    fn save_temp(&self, path: &str, overwrite: bool) -> Result<(TempFile, fs::File), String> {
+        let destination = self.save_destination(path, overwrite)?;
+        make_parents(&destination, path)?;
+        let dir = destination.parent().unwrap_or(&self.root);
+        let name = destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(
+            ".{name}.{}-{nanos}-{count}.part",
+            std::process::id()
+        ));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|err| failed(path, err))?;
+        Ok((TempFile(Some(temp)), file))
+    }
+
+    /// Puts a downloaded file in its place. Without overwrite, a file that came meanwhile isn't
+    /// replaced either.
+    fn finish_save(&self, path: &str, overwrite: bool, mut temp: TempFile) -> Result<(), String> {
+        let destination = self.save_destination(path, overwrite)?;
+        let from = temp.0.clone().unwrap_or_default();
+        if overwrite {
+            fs::rename(&from, &destination).map_err(|err| failed(path, err))?;
+            temp.0 = None;
+        } else {
+            // A hard link is made only where nothing is; where the file system has none, a
+            // rename after checking again.
+            match fs::hard_link(&from, &destination) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(already_there(path));
+                }
+                Err(_) if fs::symlink_metadata(&destination).is_ok() => {
+                    return Err(already_there(path));
+                }
+                Err(_) => {
+                    fs::rename(&from, &destination).map_err(|err| failed(path, err))?;
+                    temp.0 = None;
+                }
+            }
+        }
+        // Linked: the temporary name is removed here.
+        drop(temp);
+        Ok(())
     }
 
     fn run(&self, name: &str, value: Value) -> Result<String, String> {
@@ -748,13 +801,45 @@ impl Shared {
     }
 }
 
-/// Uploads a file's bytes to the system's `POST /api/files` as this package (from `path`, for the
-/// answer), with the content type its name says.
+/// A temporary file of `save_file`'s, removed when it's dropped unless taken (`None`): also when
+/// the call is stopped midway.
+struct TempFile(Option<PathBuf>);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// A file's bytes as a stream of chunks, so an upload doesn't read it whole into memory. One that
+/// grows over [`MAX_SHARE_BYTES`] while it's read breaks off with an error.
+fn file_chunks(file: tokio::fs::File) -> impl Stream<Item = io::Result<Vec<u8>>> + Send + 'static {
+    futures_util::stream::try_unfold((file, 0u64), |(mut file, sent)| async move {
+        let mut chunk = vec![0; SHARE_CHUNK_BYTES];
+        let read = file.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let sent = sent + read as u64;
+        if sent > MAX_SHARE_BYTES {
+            return Err(io::Error::other("the file grew over the limit"));
+        }
+        chunk.truncate(read);
+        Ok(Some((chunk, (file, sent))))
+    })
+}
+
+/// Uploads a file to the system's `POST /api/files` as this package (from `path`, for the
+/// answer), with the content type its name says, streaming it from the file. Its length is sent
+/// too, so the system can refuse it at once, and a file that changes size meanwhile fails.
 async fn upload(
     api: &SystemApi,
     path: &str,
     filename: &str,
-    bytes: Vec<u8>,
+    file: fs::File,
+    len: u64,
 ) -> Result<ToolOutput, String> {
     let (system, token) = api.system()?;
     let mut url = Url::parse(&format!("{system}/api/files"))
@@ -766,7 +851,8 @@ async fn upload(
         .timeout(SHARE_TIMEOUT)
         .bearer_auth(token)
         .header(CONTENT_TYPE, guess_content_type(filename))
-        .body(bytes)
+        .header(CONTENT_LENGTH, len)
+        .body(Body::wrap_stream(file_chunks(tokio::fs::File::from_std(file))))
         .send()
         .await
         .map_err(|err| format!("couldn't upload {path}: {err}"))?;
@@ -804,11 +890,11 @@ fn already_there(path: &str) -> String {
     format!("{path} is already there: set overwrite to replace it")
 }
 
-/// A file's bytes from the system's `GET /api/files/<id>` as this package, up to
-/// [`MAX_SHARE_BYTES`].
-async fn download(api: &SystemApi, id: &str) -> Result<Vec<u8>, String> {
+/// The system's answer to `GET /api/files/<id>` as this package, for a file it says is at most
+/// [`MAX_SHARE_BYTES`]; [`write_download`] takes its bytes.
+async fn download(api: &SystemApi, id: &str) -> Result<reqwest::Response, String> {
     let (system, token) = api.system()?;
-    let mut response = api
+    let response = api
         .http
         .get(format!("{system}/api/files/{id}"))
         .timeout(SHARE_TIMEOUT)
@@ -823,27 +909,44 @@ async fn download(api: &SystemApi, id: &str) -> Result<Vec<u8>, String> {
     if !status.is_success() {
         return Err(format!("couldn't download file {id}: the system answered {status}"));
     }
-    let too_big = || {
-        format!(
-            "file {id} is too big to save: at most {} MB",
-            MAX_SHARE_BYTES / 1024 / 1024
-        )
-    };
     if response.content_length().is_some_and(|len| len > MAX_SHARE_BYTES) {
-        return Err(too_big());
+        return Err(too_big_to_save(id));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("couldn't download file {id}: {err}"))?
-    {
-        if (bytes.len() + chunk.len()) as u64 > MAX_SHARE_BYTES {
-            return Err(too_big());
+    Ok(response)
+}
+
+fn too_big_to_save(id: &str) -> String {
+    format!(
+        "file {id} is too big to save: at most {} MB",
+        MAX_SHARE_BYTES / 1024 / 1024
+    )
+}
+
+/// Writes a download's bytes to `file` as they come, up to [`MAX_SHARE_BYTES`], and says how many
+/// there were. A download that stalls for [`SAVE_IDLE_TIMEOUT`] is given up.
+async fn write_download(
+    mut response: reqwest::Response,
+    mut file: tokio::fs::File,
+    id: &str,
+    path: &str,
+) -> Result<u64, String> {
+    let mut len = 0u64;
+    loop {
+        let chunk = tokio::time::timeout(SAVE_IDLE_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| format!("couldn't download file {id}: it stalled"))?
+            .map_err(|err| format!("couldn't download file {id}: {err}"))?;
+        let Some(chunk) = chunk else { break };
+        len += chunk.len() as u64;
+        if len > MAX_SHARE_BYTES {
+            return Err(too_big_to_save(id));
         }
-        bytes.extend_from_slice(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| failed(path, err))?;
     }
-    Ok(bytes)
+    file.flush().await.map_err(|err| failed(path, err))?;
+    Ok(len)
 }
 
 /// An image for those the chat shows, a link for the rest, with the name as the text.
@@ -1167,25 +1270,32 @@ mod tests {
         assert!(shared.run("list", json!({"path": "/shared/p"})).unwrap_err().contains("doesn't exist"));
     }
 
-    /// A file store that keeps what it got (query, content type, token, size) and answers like the
-    /// system's; `filename=full.png` gets its 413.
+    /// A file store that keeps what it got (query, content type, token, declared and counted
+    /// size) and answers like the system's; `filename=full.png` gets its 413. It counts the body
+    /// as it streams in, without keeping it.
     async fn file_store() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
         use axum::{
             Json, Router,
-            body::Bytes,
+            body::Body,
             extract::RawQuery,
             http::{HeaderMap, StatusCode},
             response::IntoResponse,
             routing::post,
         };
+        use futures_util::StreamExt;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = std::sync::Arc::clone(&seen);
         let app = Router::new().route(
             "/api/files",
-            post(move |query: RawQuery, headers: HeaderMap, body: Bytes| {
+            post(move |query: RawQuery, headers: HeaderMap, body: Body| {
                 let log = std::sync::Arc::clone(&log);
                 async move {
                     let header = |name: &str| headers[name].to_str().unwrap().to_owned();
+                    let mut stream = body.into_data_stream();
+                    let mut size = 0;
+                    while let Some(chunk) = stream.next().await {
+                        size += chunk.unwrap().len();
+                    }
                     let query = query.0.unwrap_or_default();
                     let filename = Url::parse(&format!("http://x/?{query}"))
                         .unwrap()
@@ -1198,16 +1308,17 @@ mod tests {
                         "filename": filename,
                         "content_type": header("content-type"),
                         "auth": header("authorization"),
-                        "size": body.len(),
+                        "length": header("content-length"),
+                        "size": size,
                     }));
                     if filename == "full.png" {
-                        let error = json!({"error": "files can be at most 25 MB"});
+                        let error = json!({"error": "files can be at most 200 MB"});
                         return (StatusCode::PAYLOAD_TOO_LARGE, Json(error)).into_response();
                     }
                     let id = "0123456789abcdef0123456789abcdef";
                     let file = json!({
                         "id": id, "filename": filename, "content_type": header("content-type"),
-                        "size": body.len(), "created_at": "2026-11-15T00:00:00Z",
+                        "size": size, "created_at": "2026-11-15T00:00:00Z",
                         "url": format!("/api/files/{id}"),
                     });
                     (StatusCode::CREATED, Json(file)).into_response()
@@ -1252,6 +1363,7 @@ mod tests {
         assert_eq!(got["filename"], "page.PNG");
         assert_eq!(got["content_type"], "image/png");
         assert_eq!(got["auth"], "Bearer secret");
+        assert_eq!(got["length"], "9");
         assert_eq!(got["size"], 9);
 
         // Another name, encoded in the query and escaped in the Markdown; not an image: a link.
@@ -1273,8 +1385,20 @@ mod tests {
         assert!(output.is_error);
         assert_eq!(
             text(&output),
-            "couldn't upload /shared/report.pdf: files can be at most 25 MB"
+            "couldn't upload /shared/report.pdf: files can be at most 200 MB"
         );
+
+        // A big one (sparse, so it takes no disk) is streamed whole.
+        let video = fs::File::create(shared.root.join("video.mp4")).unwrap();
+        video.set_len(150 * 1024 * 1024).unwrap();
+        let output = shared
+            .share_file(&api, json!({"path": "/shared/video.mp4"}))
+            .await;
+        assert!(!output.is_error, "{output:?}");
+        assert!(text(&output).contains("(application/octet-stream, 150.0 MB)"), "{}", text(&output));
+        let got = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(got["length"], (150 * 1024 * 1024).to_string());
+        assert_eq!(got["size"], 150 * 1024 * 1024);
 
         // What never reaches the system.
         seen.lock().unwrap().clear();
@@ -1296,7 +1420,7 @@ mod tests {
             (json!({"path": "/shared"}), "is a directory"),
             (json!({"path": "/shared/out.png"}), "leads out of /shared"),
             (json!({"path": "/etc/passwd"}), "isn't in /shared"),
-            (json!({"path": "/shared/big.bin"}), "too big to share (25.0 MB)"),
+            (json!({"path": "/shared/big.bin"}), "too big to share (200.0 MB)"),
             (json!({"path": "/shared/report.pdf", "name": "x"}), "unknown field `name`"),
             (json!({"path": "/shared/fifo"}), "isn't a regular file"),
             (json!({"path": "/shared/socket"}), "isn't a regular file"),
@@ -1377,13 +1501,25 @@ mod tests {
         assert!(!shared.root.join("x").exists());
         assert!(!shared.root.join("newdir").exists());
 
-        // Too big for the tools.
-        let big = vec![0; MAX_SHARE_BYTES as usize + 1];
-        store.lock().unwrap().push(("application/octet-stream".into(), big));
-        let output = save(json!({"id": format!("{:032x}", 3), "path": "/shared/big.bin"})).await;
-        assert!(output.is_error);
-        assert!(text(&output).contains("too big to save: at most 25 MB"), "{}", text(&output));
-        assert!(!shared.root.join("big.bin").exists());
+        // Nothing temporary is left behind.
+        let names = |dir: &str| {
+            let mut names: Vec<String> = fs::read_dir(shared.root.join(dir))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("in"), ["a", "b.doc"]);
+        assert_eq!(names("in/a"), ["report.doc"]);
+
+        // Through a link in the shared folder, the file it leads to is replaced, the link stays.
+        symlink(shared.root.join("in/b.doc"), shared.root.join("link.doc")).unwrap();
+        let output = save(json!({"id": second, "path": "/shared/link.doc", "overwrite": true})).await;
+        assert!(!output.is_error, "{output:?}");
+        assert!(shared.root.join("link.doc").is_symlink());
+        assert_eq!(fs::read(shared.root.join("in/b.doc")).unwrap(), b"v2");
+        assert_eq!(names("in"), ["a", "b.doc"]);
 
         // No system to download from.
         let nowhere = SystemApi::at("http://127.0.0.1:9", "secret");
@@ -1391,6 +1527,78 @@ mod tests {
             .save_file(&nowhere, json!({"id": first, "path": "/shared/z"}))
             .await;
         assert!(output.is_error && text(&output).starts_with(&format!("couldn't download file {first}: ")));
+    }
+
+    /// A file store whose files are zeros streamed in chunks, `<size>` bytes for the id
+    /// `<size in hex>`: with their length (as the system sends it), or without it when the id
+    /// ends in `0000` (so only counting can tell it's too big).
+    async fn zeros_store() -> SystemApi {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            extract::Path,
+            http::header,
+            response::IntoResponse,
+            routing::get,
+        };
+        let app = Router::new().route(
+            "/api/files/{id}",
+            get(|Path(id): Path<String>| async move {
+                let size = u64::from_str_radix(&id, 16).unwrap();
+                let chunk = Bytes::from(vec![0; 1024 * 1024]);
+                let chunks = (0..size.div_ceil(1024 * 1024)).map(move |n| {
+                    let len = (size - n * 1024 * 1024).min(1024 * 1024) as usize;
+                    Ok::<_, std::io::Error>(chunk.slice(..len))
+                });
+                let body = Body::from_stream(futures_util::stream::iter(chunks));
+                if id.ends_with("0000") {
+                    body.into_response()
+                } else {
+                    ([(header::CONTENT_LENGTH, size.to_string())], body).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        SystemApi::at(&url, "bxp_test")
+    }
+
+    #[tokio::test]
+    async fn saves_big_files_streamed_up_to_the_limit() {
+        let (_dir, shared) = shared();
+        let api = zeros_store().await;
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(&shared.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let big = format!("{:x}", 150 * 1024 * 1024 + 1);
+        let output = shared
+            .save_file(&api, json!({"id": big, "path": "/shared/video.mp4"}))
+            .await;
+        assert!(!output.is_error, "{output:?}");
+        assert_eq!(text(&output), format!("saved file {big} to /shared/video.mp4 (150.0 MB)"));
+        let saved = fs::metadata(shared.root.join("video.mp4")).unwrap();
+        assert_eq!(saved.len(), 150 * 1024 * 1024 + 1);
+        assert_eq!(names(), ["video.mp4"]);
+
+        // Over the limit: refused on its length, or once it's counted; nothing is left.
+        let declared = format!("{:x}", MAX_SHARE_BYTES + 1);
+        let undeclared = format!("{:x}", MAX_SHARE_BYTES + 0x10000);
+        assert!(undeclared.ends_with("0000"));
+        for id in [declared, undeclared] {
+            let output = shared
+                .save_file(&api, json!({"id": id, "path": "/shared/big.bin"}))
+                .await;
+            assert!(output.is_error, "{id}");
+            assert_eq!(text(&output), format!("file {id} is too big to save: at most 200 MB"));
+            assert_eq!(names(), ["video.mp4"]);
+        }
     }
 
     #[test]

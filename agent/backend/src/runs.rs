@@ -79,7 +79,8 @@ Files the user attaches to a message arrive as file ids, in `[Attached file: ...
 you also see). files_view looks at one. To work on one, get it where it can be edited: \
 shared_save_file saves it to /shared, and in a VM `curl -H \"Authorization: Bearer $BRX_API_KEY\" \
 -o <name> \"$BRX_URL/api/files/<id>\"` downloads it (never printing the key). A changed file goes \
-back with shared_share_file or a curl upload as above: link it in your reply.
+back with shared_share_file or a curl upload as above: link it in your reply. The file store \
+takes files up to 200 MB; the chat opens a linked file (a video, a PDF, a document) in a viewer.
 
 The calls in one reply run one after another, in the order you write them, so a later call can \
 use what an earlier one did.
