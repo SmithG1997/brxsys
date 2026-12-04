@@ -2,6 +2,7 @@ import { useAuth } from './auth/AuthContext'
 import { AppShell } from './components/AppShell'
 import { Redirect } from './components/Redirect'
 import { ModalHost } from './modals/ModalHost'
+import { NotificationsProvider } from './notifications/NotificationsProvider'
 import { PagesProvider } from './package-pages/PagesProvider'
 import { parsePageRoute } from './package-pages/routes'
 import { HomePage } from './pages/HomePage'
@@ -51,18 +52,20 @@ function App() {
       const fill = 'page' in (parsePackageSettingsPath(url)?.view ?? {})
       return (
         <PagesProvider>
-          <ModalHost>
-            {page === null ? (
-              <AppShell fill={fill}>
-                <Page path={path} url={url} />
-              </AppShell>
-            ) : (
-              <AppShell fullBleed>
-                {/* Keyed by package, so another package gets a frame of its own. */}
-                <PackagePage key={page.pkg} pkg={page.pkg} path={page.path} />
-              </AppShell>
-            )}
-          </ModalHost>
+          <NotificationsProvider>
+            <ModalHost>
+              {page === null ? (
+                <AppShell fill={fill}>
+                  <Page path={path} url={url} />
+                </AppShell>
+              ) : (
+                <AppShell fullBleed>
+                  {/* Keyed by package, so another package gets a frame of its own. */}
+                  <PackagePage key={page.pkg} pkg={page.pkg} path={page.path} />
+                </AppShell>
+              )}
+            </ModalHost>
+          </NotificationsProvider>
         </PagesProvider>
       )
     }

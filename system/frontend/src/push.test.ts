@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import workerSource from '../public/sw.js?raw'
-import { base64UrlToBytes, navigateMessageUrl, sameKey } from './push'
+import { base64UrlToBytes, isNotificationMessage, navigateMessageUrl, sameKey } from './push'
 
 describe('navigateMessageUrl', () => {
   it('takes paths on this origin', () => {
@@ -25,6 +25,15 @@ describe('navigateMessageUrl', () => {
       { type: 'brxsys:navigate', url: 'javascript:alert(1)' },
     ]) {
       expect(navigateMessageUrl(data)).toBeNull()
+    }
+  })
+})
+
+describe('isNotificationMessage', () => {
+  it('knows the push-arrived message', () => {
+    expect(isNotificationMessage({ type: 'brxsys:notification' })).toBe(true)
+    for (const data of [null, 'brxsys:notification', { type: 'brxsys:navigate', url: '/' }, {}]) {
+      expect(isNotificationMessage(data)).toBe(false)
     }
   })
 })
@@ -140,6 +149,30 @@ describe('sw.js', () => {
       ['brxsys', { body: 'not json', icon: '/icon-192.png', data: { url: null } }],
       ['brxsys', { icon: '/icon-192.png', data: { url: null } }],
     ])
+  })
+
+  it('tells the open shell windows that a push arrived', async () => {
+    const frame = client('/pkg/agent/', { frameType: 'nested' })
+    const own = client('/pkg/kanban/')
+    const shells = [client('/'), client('/pages/agent/#3')]
+    const { self, dispatch } = loadWorker({ clients: [frame, own, ...shells] })
+    await dispatch('push', { data: pushData({ title: 'Done' }) })
+    expect(self.registration.showNotification).toHaveBeenCalled()
+    for (const shell of shells) {
+      expect(shell.postMessage).toHaveBeenCalledWith({ type: 'brxsys:notification' })
+    }
+    expect(frame.postMessage).not.toHaveBeenCalled()
+    expect(own.postMessage).not.toHaveBeenCalled()
+  })
+
+  it("still shows the notification when the windows can't be listed", async () => {
+    const { self, dispatch } = loadWorker()
+    self.clients.matchAll.mockImplementation(() => Promise.reject(new Error('gone')))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await dispatch('push', { data: pushData({ title: 'Done' }) })
+    expect(self.registration.showNotification).toHaveBeenCalled()
+    expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
   })
 
   const click = (url: string | null) => ({

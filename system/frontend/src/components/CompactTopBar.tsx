@@ -2,6 +2,7 @@ import { Avatar, BrandMark, Container, IconButton, Nav, NavItem, useTheme } from
 import { LogOut, Menu, Moon, Settings, Sun, X } from '@brxsys/ui-kit/icons'
 import { useEffect, useId, useRef, useState } from 'react'
 import { useAuth } from '../auth/AuthContext'
+import { NotificationBell } from '../notifications/NotificationBell'
 import type { Page } from '../package-pages/PagesContext'
 import { registeredPageRoute } from '../package-pages/routes'
 import { navigate } from '../router'
@@ -28,9 +29,10 @@ if (loadBackPending) {
 }
 
 /**
- * The phone top bar: the current page's title and a menu button. The menu is a drawer with the
- * pinned pages, Settings, the theme and Sign out. Built on a modal <dialog>, so focus stays in it
- * and Escape closes it; while it's open it has a history entry of its own, so back closes it too.
+ * The phone top bar: the current page's title, the notification bell and a menu button. The menu
+ * is a drawer with the pinned pages, Settings, the theme and Sign out. Built on a modal <dialog>,
+ * so focus stays in it and Escape closes it; while it's open it has a history entry of its own, so
+ * back closes it too.
  */
 export function CompactTopBar({
   pinned,
@@ -112,6 +114,7 @@ export function CompactTopBar({
     <Container className="topbar topbar--compact">
       <BrandMark size={28} />
       <span className="topbar-title">{title}</span>
+      <NotificationBell sheet />
       <IconButton
         ref={buttonRef}
         variant="ghost"

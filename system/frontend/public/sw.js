@@ -5,6 +5,8 @@
 // - page → worker `{ type: 'brxsys:token', token }`: the signed-in user's token (or null), kept in
 //   IndexedDB so a renewed subscription can be registered again without an open page.
 // - worker → page `{ type: 'brxsys:navigate', url }`: a tapped notification's in-app URL.
+// - worker → page `{ type: 'brxsys:notification' }`: a push arrived, so the notification center
+//   can refresh without waiting for its next poll.
 
 const ICON = '/icon-192.png'
 const DB_NAME = 'brxsys-sw'
@@ -49,8 +51,20 @@ self.addEventListener('push', (event) => {
     options.tag = payload.tag
     options.renotify = true
   }
-  event.waitUntil(self.registration.showNotification(title, options))
+  event.waitUntil(
+    Promise.all([self.registration.showNotification(title, options), announce()]),
+  )
 })
+
+/** Tells the open shell windows that a notification arrived. */
+async function announce() {
+  try {
+    for (const client of await shellWindows()) client.postMessage({ type: 'brxsys:notification' })
+  } catch (err) {
+    // Showing the notification matters more: the windows still poll.
+    console.warn('brxsys: telling the open windows about a push failed', err)
+  }
+}
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
@@ -80,17 +94,21 @@ async function openUrl(url) {
     return self.clients.openWindow(target.href)
   }
   const path = target.pathname + target.search + target.hash
-  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-  // The shell's own windows: not package iframes, nor a package opened on its own under /pkg/.
-  const shells = windows.filter(
-    (client) =>
-      client.frameType !== 'nested' && !new URL(client.url).pathname.startsWith('/pkg/'),
-  )
+  const shells = await shellWindows()
   const client = shells.find((client) => client.focused) ?? shells[0]
   if (!client) return self.clients.openWindow(path)
   const focused = await client.focus().catch(() => client)
   // Without a URL the notification only brings brxsys to the front.
   if (url) (focused ?? client).postMessage({ type: 'brxsys:navigate', url: path })
+}
+
+/** The shell's own windows: not package iframes, nor a package opened on its own under /pkg/. */
+async function shellWindows() {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+  return windows.filter(
+    (client) =>
+      client.frameType !== 'nested' && !new URL(client.url).pathname.startsWith('/pkg/'),
+  )
 }
 
 /**

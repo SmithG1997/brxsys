@@ -2,6 +2,7 @@ import { Avatar, Brand, Container, IconButton, Nav, NavItem, cx, useTheme } from
 import { LogOut, Moon, Settings, Sun } from '@brxsys/ui-kit/icons'
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useAuth } from '../auth/AuthContext'
+import { NotificationBell } from '../notifications/NotificationBell'
 import { usePages, type Page } from '../package-pages/PagesContext'
 import { registeredPageRoute } from '../package-pages/routes'
 import { navigate, usePath } from '../router'
@@ -98,6 +99,7 @@ export function AppShell({
             ))}
           </Nav>
           <div className="topbar-end">
+            <NotificationBell />
             <IconButton
               variant="ghost"
               label={theme === 'dark' ? 'Light theme' : 'Dark theme'}
