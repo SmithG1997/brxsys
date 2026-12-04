@@ -1,8 +1,10 @@
 //! Web Push notifications: the system's VAPID key, the devices (browsers) users register to get
-//! notifications on, and sending notifications to them. Each signed-in user sees and manages only
-//! their own devices; any caller may notify any user.
+//! notifications on, sending notifications to them, and the history of what each user was sent.
+//! Each signed-in user sees and manages only their own devices and notifications; any caller may
+//! notify any user.
 
 mod devices;
+mod history;
 mod push;
 mod send;
 mod vapid;
@@ -12,13 +14,14 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     extract::State,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
 
 use crate::auth::{AuthState, AuthUser, Jwt};
 
+pub use history::sweep_periodically;
 pub use vapid::Vapid;
 
 /// The notifications API's state.
@@ -71,7 +74,12 @@ impl AuthState for Notifications {
 
 pub fn router() -> Router<Notifications> {
     Router::new()
-        .route("/", post(send::send))
+        .route(
+            "/",
+            post(send::send).get(history::list).delete(history::clear),
+        )
+        .route("/seen", post(history::seen))
+        .route("/{id}", delete(history::remove))
         .route("/vapid-key", get(vapid_key))
         .route("/devices", get(devices::list).post(devices::register))
         .route(
@@ -655,7 +663,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(result, json!({ "delivered": 1, "failed": 0 }));
+        assert_eq!(result["delivered"], 1);
+        assert_eq!(result["failed"], 0);
 
         let received = push.take();
         assert_eq!(received.len(), 1);
@@ -766,7 +775,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(result, json!({ "delivered": 0, "failed": 0 }));
+        assert_eq!(result["delivered"], 0);
+        assert_eq!(result["failed"], 0);
     }
 
     #[tokio::test]
@@ -789,7 +799,8 @@ mod tests {
         let started = std::time::Instant::now();
         let (status, result) = notify(&s.app, Some(&s.alice), json!({ "title": "x" })).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(result, json!({ "delivered": 1, "failed": 5 }));
+        assert_eq!(result["delivered"], 1);
+        assert_eq!(result["failed"], 5);
         // The slow one was given up on after the (test's 1 s) timeout, not waited for.
         assert!(started.elapsed() < Duration::from_millis(2500));
         assert_eq!(push.take().len(), 5);
@@ -876,5 +887,306 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The caller's notification history: the list and the unseen count.
+    async fn history(app: &Router, token: &str) -> (Vec<Value>, i64) {
+        let (status, body) = call(app, "GET", "", Some(token), None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        (
+            body["notifications"].as_array().unwrap().clone(),
+            body["unseen"].as_i64().unwrap(),
+        )
+    }
+
+    fn ids(notifications: &[Value]) -> Vec<i64> {
+        notifications
+            .iter()
+            .map(|n| n["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    /// Sends a notification and returns its stored id.
+    async fn sent(app: &Router, token: &str, body: Value) -> i64 {
+        let (status, result) = notify(app, Some(token), body).await;
+        assert_eq!(status, StatusCode::OK);
+        result["id"].as_i64().unwrap()
+    }
+
+    async fn stored_count(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM notifications")
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stores_notifications_even_without_devices() {
+        let s = setup().await;
+        let push = FakePush::start().await;
+        add_device(&s.db, s.alice_id, &push.url("/201/alice"), 1).await;
+
+        // Bob has no devices: nothing is delivered, but it's in his history.
+        let (status, result) = notify(
+            &s.app,
+            Some(&s.package),
+            json!({ "title": "Build done", "body": "All green", "url": "/pages/kanban/", "tag": "ci", "user": "bob" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["delivered"], 0);
+        let id = result["id"].as_i64().unwrap();
+        let (list, unseen) = history(&s.app, &s.bob).await;
+        assert_eq!(unseen, 1);
+        assert_eq!(list.len(), 1);
+        let n = &list[0];
+        assert_eq!(n["id"], id);
+        assert_eq!(n["title"], "Build done");
+        assert_eq!(n["body"], "All green");
+        assert_eq!(n["url"], "/pages/kanban/");
+        assert_eq!(n["tag"], "ci");
+        assert!(n["created_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(n["seen_at"], Value::Null);
+
+        // Alice's is delivered and stored too, with just a title.
+        let (status, result) = notify(&s.app, Some(&s.alice), json!({ "title": "Hi" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["delivered"], 1);
+        let (list, _) = history(&s.app, &s.scoped).await;
+        assert_eq!(ids(&list), [result["id"].as_i64().unwrap()]);
+        assert_eq!(list[0]["body"], Value::Null);
+        assert_eq!(list[0]["tag"], Value::Null);
+
+        // Refused and rate-limited notifications aren't stored.
+        let (status, _) = notify(&s.app, Some(&s.alice), json!({ "title": " " })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(stored_count(&s.db).await, 2);
+    }
+
+    #[tokio::test]
+    async fn only_users_have_a_history() {
+        let s = setup().await;
+        for (method, path) in [
+            ("GET", ""),
+            ("DELETE", ""),
+            ("POST", "/seen"),
+            ("DELETE", "/1"),
+        ] {
+            let (status, _) = call(&s.app, method, path, None, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            let (status, _) = call(&s.app, method, path, Some(&s.package), None, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tag_replaces_the_stored_notification() {
+        let s = setup().await;
+        let first = sent(&s.app, &s.alice, json!({ "title": "Build 1", "tag": "ci" })).await;
+        let other = sent(&s.app, &s.alice, json!({ "title": "Deploy", "tag": "cd" })).await;
+        let untagged = sent(&s.app, &s.alice, json!({ "title": "Hello" })).await;
+        let bobs = sent(&s.app, &s.bob, json!({ "title": "Bob's build", "tag": "ci" })).await;
+        let second = sent(&s.app, &s.alice, json!({ "title": "Build 2", "tag": "ci" })).await;
+        assert_ne!(first, second);
+
+        let (list, unseen) = history(&s.app, &s.alice).await;
+        assert_eq!(ids(&list), [second, untagged, other]);
+        assert_eq!(list[0]["title"], "Build 2");
+        assert_eq!(unseen, 3);
+        // Another user's notification with the same tag stays.
+        assert_eq!(ids(&history(&s.app, &s.bob).await.0), [bobs]);
+        let (status, _) = call(
+            &s.app,
+            "DELETE",
+            &format!("/{first}"),
+            Some(&s.alice),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn lists_only_your_own_notifications_newest_first() {
+        let s = setup().await;
+        let a1 = sent(&s.app, &s.alice, json!({ "title": "a1" })).await;
+        let b1 = sent(&s.app, &s.alice, json!({ "title": "b1", "user": "bob" })).await;
+        let a2 = sent(&s.app, &s.bob, json!({ "title": "a2", "user": "alice" })).await;
+        assert_eq!(ids(&history(&s.app, &s.alice).await.0), [a2, a1]);
+        assert_eq!(ids(&history(&s.app, &s.scoped).await.0), [a2, a1]);
+        assert_eq!(ids(&history(&s.app, &s.bob).await.0), [b1]);
+    }
+
+    #[tokio::test]
+    async fn marks_notifications_as_seen() {
+        let s = setup().await;
+        let one = sent(&s.app, &s.alice, json!({ "title": "1" })).await;
+        let two = sent(&s.app, &s.alice, json!({ "title": "2" })).await;
+        let three = sent(&s.app, &s.alice, json!({ "title": "3" })).await;
+        let bobs = sent(&s.app, &s.bob, json!({ "title": "b" })).await;
+
+        // Just the given ids, and only the caller's.
+        let (status, _) = call(
+            &s.app,
+            "POST",
+            "/seen",
+            Some(&s.alice),
+            Some(json!({ "ids": [one, bobs, 9999] })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (list, unseen) = history(&s.app, &s.alice).await;
+        assert_eq!(unseen, 2);
+        let seen_at = list[2]["seen_at"].as_str().unwrap().to_owned();
+        assert!(seen_at.ends_with('Z'));
+        assert_eq!(list[0]["seen_at"], Value::Null);
+        assert_eq!(history(&s.app, &s.bob).await.1, 1);
+
+        // No ids marks none; bad bodies are refused.
+        for body in [json!({ "ids": [] }), json!({ "ids": "all" }), json!([1])] {
+            let expected = if body["ids"] == json!([]) {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let (status, _) =
+                call(&s.app, "POST", "/seen", Some(&s.alice), Some(body.clone()), None).await;
+            assert_eq!(status, expected, "{body}");
+        }
+        let too_many: Vec<i64> = (0..1001).collect();
+        let (status, _) = call(
+            &s.app,
+            "POST",
+            "/seen",
+            Some(&s.alice),
+            Some(json!({ "ids": too_many })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(history(&s.app, &s.alice).await.1, 2);
+
+        // An earlier seen time stays when all are marked; without a body, or with `{}`.
+        sqlx::query("UPDATE notifications SET seen_at = '2000-01-01 00:00:00' WHERE id = ?")
+            .bind(one)
+            .execute(&s.db)
+            .await
+            .unwrap();
+        let (status, _) = call(&s.app, "POST", "/seen", Some(&s.alice), None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (list, unseen) = history(&s.app, &s.alice).await;
+        assert_eq!(unseen, 0);
+        assert_eq!(ids(&list), [three, two, one]);
+        assert_eq!(list[2]["seen_at"], "2000-01-01T00:00:00Z");
+        assert!(list[0]["seen_at"].is_string() && list[1]["seen_at"].is_string());
+        // Bob's stays unseen; `{}` marks all of his.
+        assert_eq!(history(&s.app, &s.bob).await.1, 1);
+        let (status, _) =
+            call(&s.app, "POST", "/seen", Some(&s.bob), Some(json!({})), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(history(&s.app, &s.bob).await.1, 0);
+    }
+
+    #[tokio::test]
+    async fn clears_one_or_all_of_your_own_notifications() {
+        let s = setup().await;
+        let one = sent(&s.app, &s.alice, json!({ "title": "1" })).await;
+        let two = sent(&s.app, &s.alice, json!({ "title": "2" })).await;
+        let three = sent(&s.app, &s.alice, json!({ "title": "3" })).await;
+        let bobs = sent(&s.app, &s.bob, json!({ "title": "b" })).await;
+
+        // Someone else's is not found, and stays.
+        let (status, _) = call(&s.app, "DELETE", &format!("/{one}"), Some(&s.bob), None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) =
+            call(&s.app, "DELETE", &format!("/{one}"), Some(&s.alice), None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(ids(&history(&s.app, &s.alice).await.0), [three, two]);
+        let (status, _) =
+            call(&s.app, "DELETE", &format!("/{one}"), Some(&s.alice), None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&s.app, "DELETE", "/999", Some(&s.alice), None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Clearing all clears only the caller's.
+        let (status, _) = call(&s.app, "DELETE", "", Some(&s.scoped), None, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(history(&s.app, &s.alice).await, (vec![], 0));
+        assert_eq!(ids(&history(&s.app, &s.bob).await.0), [bobs]);
+    }
+
+    #[tokio::test]
+    async fn expired_notifications_are_left_out_and_swept() {
+        let s = setup().await;
+        let old = sent(&s.app, &s.alice, json!({ "title": "old" })).await;
+        let older = sent(&s.app, &s.bob, json!({ "title": "older" })).await;
+        let nearly = sent(&s.app, &s.alice, json!({ "title": "nearly" })).await;
+        let new = sent(&s.app, &s.alice, json!({ "title": "new" })).await;
+        let age = |id: i64, modifier: &'static str| {
+            let db = s.db.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE notifications SET created_at = datetime('now', '-3 days', ?) \
+                     WHERE id = ?",
+                )
+                .bind(modifier)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        assert_eq!(history::EXPIRY, Duration::from_secs(3 * 24 * 60 * 60));
+        age(old, "-1 minute").await;
+        age(older, "-2 days").await;
+        age(nearly, "+5 minutes").await;
+
+        // Before the sweep: still stored, but not listed or counted.
+        assert_eq!(stored_count(&s.db).await, 4);
+        let (list, unseen) = history(&s.app, &s.alice).await;
+        assert_eq!(ids(&list), [new, nearly]);
+        assert_eq!(unseen, 2);
+        assert_eq!(history(&s.app, &s.bob).await, (vec![], 0));
+
+        // The sweep deletes them, and only them.
+        assert_eq!(history::sweep(&s.db).await.unwrap(), 2);
+        let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM notifications ORDER BY id")
+            .fetch_all(&s.db)
+            .await
+            .unwrap();
+        assert_eq!(left, [nearly, new]);
+        assert_eq!(history::sweep(&s.db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_newest_notifications_per_user() {
+        let s = setup().await;
+        let bobs = sent(&s.app, &s.bob, json!({ "title": "b" })).await;
+        // A full history for Alice, straight in the db (the rate limit is far below the cap).
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+             INSERT INTO notifications (user_id, title) SELECT ?, 'n' || i FROM n",
+        )
+        .bind(history::MAX_PER_USER as i64)
+        .bind(s.alice_id)
+        .execute(&s.db)
+        .await
+        .unwrap();
+        let (list, _) = history(&s.app, &s.alice).await;
+        assert_eq!(list.len() as u64, history::MAX_PER_USER);
+        let oldest = *ids(&list).last().unwrap();
+
+        let newest = sent(&s.app, &s.alice, json!({ "title": "newest" })).await;
+        let (list, unseen) = history(&s.app, &s.alice).await;
+        assert_eq!(list.len() as u64, history::MAX_PER_USER);
+        assert_eq!(unseen as u64, history::MAX_PER_USER);
+        let ids = ids(&list);
+        assert_eq!(ids[0], newest);
+        assert!(!ids.contains(&oldest), "the oldest went");
+        assert_eq!(*ids.last().unwrap(), oldest + 1);
+        // Bob's isn't touched by Alice's cap.
+        assert_eq!(history(&s.app, &s.bob).await.0[0]["id"], bobs);
     }
 }
