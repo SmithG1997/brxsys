@@ -18,6 +18,8 @@ pub enum ApiError {
     /// The request is fine, but the state of things doesn't allow it, e.g. deleting a column that
     /// still has tasks.
     Conflict(String),
+    /// The upload is larger than the kanban takes.
+    TooLarge(String),
     Internal(String),
 }
 
@@ -55,6 +57,7 @@ impl IntoResponse for ApiError {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             Self::Conflict(message) => (StatusCode::CONFLICT, message),
+            Self::TooLarge(message) => (StatusCode::PAYLOAD_TOO_LARGE, message),
             Self::Internal(err) => {
                 tracing::error!(%err, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())

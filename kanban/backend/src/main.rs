@@ -81,6 +81,9 @@ async fn main() {
     let db = db::open(&data_dir.join("board.db"))
         .await
         .expect("failed to open the database");
+    if let Err(err) = attachments::remove_unfinished_uploads(&data_dir).await {
+        tracing::warn!(%err, "couldn't clean up unfinished uploads");
+    }
     let state = AppState {
         db,
         events: events::Events::new(),

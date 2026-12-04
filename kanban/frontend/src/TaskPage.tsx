@@ -34,6 +34,7 @@ import {
 import { Markdown } from './Markdown'
 import { MarkdownEditor } from './MarkdownEditor'
 import { Menu, MenuItem } from './Menu'
+import { openAttachment } from './preview'
 import { TaskPicker } from './TaskPicker'
 import { lookOf, TypeIcon } from './taskTypes'
 
@@ -286,6 +287,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
               <MarkdownEditor
                 label="Description"
                 taskId={task.id}
+                attachments={task.attachments}
                 value={description}
                 onChange={setDescription}
                 autoFocus
@@ -307,7 +309,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
               />
             ) : task.description.trim() ? (
               <div className="task-description" onDoubleClick={() => setDescription(task.description)}>
-                <Markdown text={task.description} />
+                <Markdown text={task.description} files={task.attachments} />
               </div>
             ) : (
               <button type="button" className="dashed-row" onClick={() => setDescription('')}>
@@ -404,6 +406,7 @@ export function TaskPage({ taskId, boards, me, live, version, onBack, onOpen, on
               events={filter === 'Comments' ? [] : events}
               me={me}
               taskId={task.id}
+              files={task.attachments}
               editing={editingComment}
               setEditing={setEditingComment}
               onSave={(id, body) => void act(() => api.updateComment(id, body)).then((ok) => ok && setEditingComment(null))}
@@ -886,6 +889,8 @@ type CommentProps = {
   comment: Comment
   me: string | null
   taskId: number
+  /** The task's files, for its attachments in the comment to open with. */
+  files: Attachment[]
   editing: Editing
   setEditing: (editing: Editing) => void
   onSave: (id: number, body: string) => void
@@ -893,7 +898,7 @@ type CommentProps = {
   onError: (message: string) => void
 }
 
-function CommentItem({ comment, me, taskId, editing, setEditing, onSave, onDelete, onError }: CommentProps) {
+function CommentItem({ comment, me, taskId, files, editing, setEditing, onSave, onDelete, onError }: CommentProps) {
   const draft = editing?.id === comment.id ? editing.body : null
   return (
     <li className="comment">
@@ -934,29 +939,21 @@ function CommentItem({ comment, me, taskId, editing, setEditing, onSave, onDelet
             }
           />
         ) : (
-          <Markdown text={comment.body} />
+          <Markdown text={comment.body} files={files} />
         )}
       </div>
     </li>
   )
 }
 
-/** The task's files: images as thumbnails, others as rows. */
+/** The task's files: images as thumbnails, others as rows. A click opens one in the file viewer. */
 function Files({ task, act, onError }: { task: TaskDetail; act: (change: () => Promise<unknown>) => Promise<boolean>; onError: (err: unknown) => void }) {
   const input = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const images = task.attachments.filter((a) => a.content_type.startsWith('image/'))
   const others = task.attachments.filter((a) => !a.content_type.startsWith('image/'))
-  const open = (file: Attachment) => {
-    const tab = window.open('', '_blank')
-    attachmentBlob(file.id).then(
-      (url) => (tab ? (tab.location.href = url) : window.open(url, '_blank')),
-      (err) => {
-        tab?.close()
-        onError(err)
-      },
-    )
-  }
+  // In the order they're shown, so ←/→ in the viewer goes through them the same way.
+  const open = (file: Attachment) => openAttachment([...images, ...others], file.id).catch(onError)
   return (
     <Panel
       title="Files"
@@ -985,7 +982,7 @@ function Files({ task, act, onError }: { task: TaskDetail; act: (change: () => P
         <div className="thumbs">
           {images.map((file) => (
             <div key={file.id} className="thumb">
-              <button type="button" className="thumb-open" onClick={() => open(file)} title={file.filename}>
+              <button type="button" className="thumb-open" onClick={() => void open(file)} title={file.filename}>
                 <Thumb id={file.id} name={file.filename} />
                 <span className="thumb-name">{file.filename}</span>
               </button>
@@ -996,7 +993,7 @@ function Files({ task, act, onError }: { task: TaskDetail; act: (change: () => P
       )}
       {others.map((file) => (
         <div key={file.id} className="file">
-          <button type="button" className="file-open" onClick={() => open(file)}>
+          <button type="button" className="file-open" onClick={() => void open(file)}>
             <FileText aria-hidden />
             <span className="file-name">{file.filename}</span>
             <span className="file-size">{formatBytes(file.size)}</span>

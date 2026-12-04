@@ -59,8 +59,8 @@ The colours (of boards, task types and agent steps) are `accent`, `blue`, `peach
 | `POST /tasks/<id>/comments` | `body` (Markdown) | |
 | `PATCH /comments/<id>` | `body` | Only your own. |
 | `DELETE /comments/<id>` | | Only your own. |
-| `POST /tasks/<id>/attachments?filename=<name>` | The file's raw bytes, with its `Content-Type` | E.g. `curl --data-binary @shot.png -H 'Content-Type: image/png'`. Link it in Markdown as `api/attachments/<id>`. |
-| `GET /attachments/<id>` | | Downloads the file. |
+| `POST /tasks/<id>/attachments?filename=<name>` | The file's raw bytes, with its `Content-Type` | E.g. `curl --data-binary @shot.png -H 'Content-Type: image/png'`. At most 200 MB (`413` over it). Link it in Markdown as `api/attachments/<id>`. |
+| `GET /attachments/<id>` | | Downloads the file, or one byte range of it with `Range` (`206`). |
 | `DELETE /attachments/<id>` | | |
 
 ## History

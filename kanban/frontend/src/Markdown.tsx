@@ -1,20 +1,34 @@
 import { MermaidBlock, mermaidSource } from '@brxsys/ui-kit'
 import { Paperclip } from '@brxsys/ui-kit/icons'
-import { useEffect, useState, type ComponentProps } from 'react'
+import { useContext, useEffect, useState, type ComponentProps } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { attachmentBlob, attachmentId } from './api'
+import { attachmentBlob, attachmentId, type Attachment } from './api'
+import { openAttachment, TaskFiles } from './preview'
+
+/** Opens an attachment in the file viewer, with the task's files around it. */
+function useOpen(id: number | null, name: string | undefined) {
+  const files = useContext(TaskFiles)
+  return (event: { preventDefault: () => void }) => {
+    event.preventDefault()
+    if (id !== null) openAttachment(files, id, name).catch((err) => console.error('couldn’t open the file', err))
+  }
+}
 
 /**
- * An attached image. Attachments need the user's token, which an <img> can't send, so it's
- * fetched and shown from a blob URL.
+ * An attached image; a click opens it in the file viewer. Attachments need the user's token,
+ * which an <img> can't send, so it's fetched and shown from a blob URL. One the task says isn't
+ * an image (e.g. a video linked as one) is shown as a link, so it's never fetched whole.
  */
 function Image({ src, alt }: { src?: string; alt?: string }) {
   const id = attachmentId(src)
+  const known = useContext(TaskFiles).find((file) => file.id === id)
+  const image = !known || known.content_type.startsWith('image/')
   const [url, setUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
+  const open = useOpen(id, known?.filename ?? alt)
   useEffect(() => {
-    if (id === null) return
+    if (id === null || !image) return
     let live = true
     attachmentBlob(id).then(
       (blob) => live && setUrl(blob),
@@ -23,17 +37,25 @@ function Image({ src, alt }: { src?: string; alt?: string }) {
     return () => {
       live = false
     }
-  }, [id])
+  }, [id, image])
   // Only attachments: other images would load from anywhere, and tell whoever serves them that
   // someone read the task.
   if (id === null) return <span className="md-missing">{alt || 'image'}</span>
+  if (!image) return <Link href={src}>{alt || known?.filename}</Link>
   if (failed) return <span className="md-missing">{alt || 'image'} (couldn't load)</span>
-  return url ? <img src={url} alt={alt ?? ''} /> : <span className="md-loading" aria-label="Loading image" />
+  return url ? (
+    <button type="button" className="md-image-open" title={`Open ${alt || 'image'}`} onClick={open}>
+      <img src={url} alt={alt ?? ''} />
+    </button>
+  ) : (
+    <span className="md-loading" aria-label="Loading image" />
+  )
 }
 
-/** A link: attachments open from a blob URL (they need the token); others in a new tab. */
+/** A link: attachments open in the file viewer (they need the token); others in a new tab. */
 function Link({ href, children }: ComponentProps<'a'>) {
   const id = attachmentId(href)
+  const open = useOpen(id, typeof children === 'string' ? children : undefined)
   if (id === null) {
     return (
       <a href={href} target="_blank" rel="noreferrer">
@@ -42,19 +64,7 @@ function Link({ href, children }: ComponentProps<'a'>) {
     )
   }
   return (
-    <a
-      href={href}
-      className="md-file"
-      onClick={(event) => {
-        event.preventDefault()
-        // Opened before the fetch, so it counts as the click's popup.
-        const tab = window.open('', '_blank')
-        attachmentBlob(id).then(
-          (url) => (tab ? (tab.location.href = url) : window.open(url, '_blank')),
-          () => tab?.close(),
-        )
-      }}
-    >
+    <a href={href} className="md-file" onClick={open}>
       <Paperclip aria-hidden />
       {children}
     </a>
@@ -73,13 +83,20 @@ const components: Components = {
   },
 }
 
-/** Markdown with GitHub's extensions (tables, task lists, strikethrough). */
-export function Markdown({ text }: { text: string }) {
+/**
+ * Markdown with GitHub's extensions (tables, task lists, strikethrough). Its attachments open in
+ * the file viewer with `files`, the task's, to go through.
+ */
+export function Markdown({ text, files = NO_FILES }: { text: string; files?: Attachment[] }) {
   return (
-    <div className="kb-markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
-      </ReactMarkdown>
-    </div>
+    <TaskFiles.Provider value={files}>
+      <div className="kb-markdown">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {text}
+        </ReactMarkdown>
+      </div>
+    </TaskFiles.Provider>
   )
 }
+
+const NO_FILES: Attachment[] = []

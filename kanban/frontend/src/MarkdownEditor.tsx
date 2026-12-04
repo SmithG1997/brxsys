@@ -1,7 +1,7 @@
 import { cx, formatBytes, IconButton } from '@brxsys/ui-kit'
 import { Image as ImageIcon, LoaderCircle, Paperclip } from '@brxsys/ui-kit/icons'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { attachmentUrl, uploadWithProgress } from './api'
+import { attachmentUrl, uploadWithProgress, type Attachment } from './api'
 import { Markdown } from './Markdown'
 
 type Props = {
@@ -9,6 +9,8 @@ type Props = {
   onChange: (value: string) => void
   /** Pasted, dropped and picked files are uploaded to this task. */
   taskId: number
+  /** The task's files, for the preview's attachments to open with. */
+  attachments?: Attachment[]
   placeholder?: string
   /** The text area's height to start with, in lines; it grows with the text. */
   rows?: number
@@ -33,7 +35,7 @@ let nextUpload = 0
  * Markdown with a preview. Images and files pasted, dropped or picked are uploaded to the task,
  * with their progress shown, and linked where the cursor was: images inline, others as links.
  */
-export function MarkdownEditor({ value, onChange, taskId, placeholder, rows = 6, autoFocus, actions, onError, onSubmit, label, compact, focused }: Props) {
+export function MarkdownEditor({ value, onChange, taskId, attachments, placeholder, rows = 6, autoFocus, actions, onError, onSubmit, label, compact, focused }: Props) {
   const [preview, setPreview] = useState(false)
   const [uploads, setUploads] = useState<Upload[]>([])
   const [dragOver, setDragOver] = useState(false)
@@ -133,7 +135,7 @@ export function MarkdownEditor({ value, onChange, taskId, placeholder, rows = 6,
       )}
       <div className="md-body">
         {preview ? (
-          <div className="md-preview">{value.trim() ? <Markdown text={value} /> : <p className="muted">Nothing to preview.</p>}</div>
+          <div className="md-preview">{value.trim() ? <Markdown text={value} files={attachments} /> : <p className="muted">Nothing to preview.</p>}</div>
         ) : (
           <textarea
             ref={area}
