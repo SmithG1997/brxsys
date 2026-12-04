@@ -159,6 +159,7 @@ async fn main() {
     let notifications = notifications::Notifications::new(db.clone(), Arc::clone(&jwt))
         .await
         .expect("failed to load the VAPID key");
+    tokio::spawn(notifications::sweep_periodically(db.clone()));
     let system_id = settings::system_id(&db)
         .await
         .expect("failed to load the system id");

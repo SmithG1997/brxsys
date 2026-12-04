@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Notifications,
     devices::PushDevices,
+    history,
     push::{self, MAX_PAYLOAD_LEN, Outcome, Subscription},
 };
 use crate::{auth::Caller, db::BuildSqlite, error::ApiError, users};
@@ -56,12 +57,14 @@ struct Payload<'a> {
 
 #[derive(Serialize)]
 pub struct SendResult {
+    /// The stored notification's, in the recipient's history.
+    id: i64,
     delivered: usize,
     failed: usize,
 }
 
-/// Sends a notification to every device of the recipient: `user` if given, else the caller's
-/// user. Devices whose push service says the subscription is gone are deleted; other failures are
+/// Stores a notification in the recipient's history and sends it to every device of theirs (none is
+/// fine): `user` if given, else the caller's user. Devices whose push service says the subscription is gone are deleted; other failures are
 /// logged and counted, and don't fail the call.
 pub async fn send(
     caller: Caller,
@@ -105,6 +108,17 @@ pub async fn send(
             "more than {RATE_LIMIT} notifications a minute to {username}"
         )));
     }
+    let id = history::store(
+        &state.db,
+        history::New {
+            user_id,
+            title: &req.title,
+            body: req.body.as_deref(),
+            url: req.url.as_deref(),
+            tag: req.tag.as_deref(),
+        },
+    )
+    .await?;
 
     let (sql, values) = Query::select()
         .columns([
@@ -181,6 +195,7 @@ pub async fn send(
         sqlx::query_with(sql, values).execute(&state.db).await?;
     }
     Ok(Json(SendResult {
+        id,
         delivered: delivered.len(),
         failed,
     }))
