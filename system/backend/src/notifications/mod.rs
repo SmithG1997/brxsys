@@ -1,15 +1,18 @@
-//! Web Push notifications: the system's VAPID key and the devices (browsers) users register to
-//! get notifications on. Each signed-in user sees and manages only their own devices.
+//! Web Push notifications: the system's VAPID key, the devices (browsers) users register to get
+//! notifications on, and sending notifications to them. Each signed-in user sees and manages only
+//! their own devices; any caller may notify any user.
 
 mod devices;
+mod push;
+mod send;
 mod vapid;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
     extract::State,
-    routing::{get, patch},
+    routing::{get, patch, post},
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -24,13 +27,35 @@ pub struct Notifications {
     db: SqlitePool,
     jwt: Arc<Jwt>,
     vapid: Arc<Vapid>,
+    /// For the push services.
+    http: reqwest::Client,
+    /// How long one push service may take to answer.
+    push_timeout: Duration,
+    rate_limit: Arc<send::RateLimit>,
 }
+
+/// A push service that doesn't answer in this time counts as failed.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Notifications {
     /// Loads the VAPID key, generating it on first start.
     pub async fn new(db: SqlitePool, jwt: Arc<Jwt>) -> Result<Self, String> {
         let vapid = Arc::new(Vapid::load(&db).await?);
-        Ok(Self { db, jwt, vapid })
+        // reqwest's TLS needs a crypto provider; it's ring (tests build this without main).
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            // Push services answer directly; a redirect isn't one.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| format!("failed to build the HTTP client: {err}"))?;
+        Ok(Self {
+            db,
+            jwt,
+            vapid,
+            http,
+            push_timeout: PUSH_TIMEOUT,
+            rate_limit: Arc::default(),
+        })
     }
 }
 
@@ -46,6 +71,7 @@ impl AuthState for Notifications {
 
 pub fn router() -> Router<Notifications> {
     Router::new()
+        .route("/", post(send::send))
         .route("/vapid-key", get(vapid_key))
         .route("/devices", get(devices::list).post(devices::register))
         .route(
@@ -114,7 +140,8 @@ mod tests {
         assert_ne!(alice_id, bob_id);
         let scoped = jwt.issue_scoped(alice_id, "alice", "agent").unwrap();
         let package = package_tokens::issue(&pool, "demo").await.unwrap();
-        let notifications = Notifications::new(pool.clone(), jwt).await.unwrap();
+        let mut notifications = Notifications::new(pool.clone(), jwt).await.unwrap();
+        notifications.push_timeout = Duration::from_millis(1000);
         Setup {
             app: Router::new().nest("/api/notifications", router().with_state(notifications)),
             db: pool,
@@ -519,5 +546,335 @@ mod tests {
             .unwrap();
         assert_eq!(owners.len(), 1);
         assert_ne!(owners[0], s.alice_id);
+    }
+
+    /// A push service that answers each request with the status in its path's first segment
+    /// (`/410/x` → 410), or waits 3 s for `/slow/x`, and keeps what it got.
+    #[derive(Clone, Default)]
+    struct FakePush {
+        base: String,
+        received: Arc<std::sync::Mutex<Vec<Received>>>,
+    }
+
+    struct Received {
+        path: String,
+        headers: axum::http::HeaderMap,
+        body: Vec<u8>,
+    }
+
+    impl FakePush {
+        async fn start() -> Self {
+            use axum::{extract::Path, http::HeaderMap, routing::post};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fake = FakePush {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                ..Default::default()
+            };
+            let received = Arc::clone(&fake.received);
+            let app = Router::new().route(
+                "/{status}/{name}",
+                post(
+                    move |Path((status, name)): Path<(String, String)>,
+                          headers: HeaderMap,
+                          body: axum::body::Bytes| {
+                        let received = Arc::clone(&received);
+                        async move {
+                            received.lock().unwrap().push(Received {
+                                path: format!("/{status}/{name}"),
+                                headers,
+                                body: body.to_vec(),
+                            });
+                            if status == "slow" {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                return StatusCode::CREATED;
+                            }
+                            StatusCode::from_u16(status.parse().unwrap()).unwrap()
+                        }
+                    },
+                ),
+            );
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            fake
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+
+        fn take(&self) -> Vec<Received> {
+            let mut received = std::mem::take(&mut *self.received.lock().unwrap());
+            received.sort_by(|a, b| a.path.cmp(&b.path));
+            received
+        }
+    }
+
+    /// Adds a device straight to the db: registering through the API takes only https endpoints,
+    /// and the fake push service is plain http.
+    async fn add_device(db: &SqlitePool, user_id: i64, endpoint: &str, seed: u8) -> i64 {
+        let keys = keys(seed);
+        sqlx::query_scalar(
+            "INSERT INTO push_devices (user_id, endpoint, p256dh, auth, name) \
+             VALUES (?, ?, ?, ?, 'Device') RETURNING id",
+        )
+        .bind(user_id)
+        .bind(endpoint)
+        .bind(keys["p256dh"].as_str().unwrap())
+        .bind(keys["auth"].as_str().unwrap())
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    async fn user_id(db: &SqlitePool, name: &str) -> i64 {
+        users::find_by_username(db, name).await.unwrap().unwrap().id
+    }
+
+    async fn notify(app: &Router, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+        call(app, "POST", "", token, Some(body), None).await
+    }
+
+    /// The device's decrypted payload, as its browser would read it.
+    fn decrypted(received: &Received, seed: u8) -> Value {
+        let key = p256::SecretKey::from_slice(&[seed; 32]).unwrap();
+        serde_json::from_slice(&push::decrypt(&received.body, &key, &[seed; 16])).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_an_encrypted_push_signed_with_the_vapid_key() {
+        use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+        let s = setup().await;
+        let push = FakePush::start().await;
+        let device = add_device(&s.db, s.alice_id, &push.url("/201/phone"), 1).await;
+        let (_, key) = call(&s.app, "GET", "/vapid-key", Some(&s.alice), None, None).await;
+        let public_key = key["public_key"].as_str().unwrap();
+
+        let (status, result) = notify(
+            &s.app,
+            Some(&s.alice),
+            json!({ "title": "Build done", "body": "All green <b>\"ok\"</b>", "url": "/pages/kanban/", "tag": "ci" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({ "delivered": 1, "failed": 0 }));
+
+        let received = push.take();
+        assert_eq!(received.len(), 1);
+        let request = &received[0];
+        let header = |name: &str| request.headers[name].to_str().unwrap().to_owned();
+        assert_eq!(header("ttl"), "86400");
+        assert_eq!(header("urgency"), "high");
+        assert_eq!(header("content-encoding"), "aes128gcm");
+        assert_eq!(
+            decrypted(request, 1),
+            json!({ "title": "Build done", "body": "All green <b>\"ok\"</b>", "url": "/pages/kanban/", "tag": "ci" })
+        );
+
+        // Authorization: vapid t=<ES256 JWT for the push service's origin>, k=<the VAPID key>
+        let authorization = header("authorization");
+        let (jwt, k) = authorization
+            .strip_prefix("vapid t=")
+            .unwrap()
+            .split_once(", k=")
+            .unwrap();
+        assert_eq!(k, public_key);
+        let (signing_input, signature) = jwt.rsplit_once('.').unwrap();
+        let verifier =
+            VerifyingKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(public_key).unwrap()).unwrap();
+        let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).unwrap()).unwrap();
+        verifier
+            .verify(signing_input.as_bytes(), &signature)
+            .unwrap();
+        let (header_part, claims) = signing_input.split_once('.').unwrap();
+        let jwt_header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header_part).unwrap()).unwrap();
+        assert_eq!(jwt_header["alg"], "ES256");
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+        assert_eq!(claims["aud"], push.base);
+        assert!(claims["sub"].as_str().unwrap().starts_with("mailto:"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let exp = claims["exp"].as_u64().unwrap();
+        assert!(exp > now && exp <= now + 24 * 60 * 60);
+
+        // The device was used; only the title is needed.
+        let devices = list(&s.app, &s.alice).await;
+        assert_eq!(devices[0]["id"], device);
+        assert!(devices[0]["last_used_at"].as_str().unwrap().ends_with('Z'));
+        let (status, _) = notify(&s.app, Some(&s.alice), json!({ "title": "Hi" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(decrypted(&push.take()[0], 1), json!({ "title": "Hi" }));
+    }
+
+    #[tokio::test]
+    async fn sends_to_the_named_user_or_the_callers() {
+        let s = setup().await;
+        let push = FakePush::start().await;
+        let bob_id = user_id(&s.db, "bob").await;
+        add_device(&s.db, s.alice_id, &push.url("/201/alice"), 1).await;
+        add_device(&s.db, bob_id, &push.url("/201/bob"), 2).await;
+
+        // An explicit user, from a user or from a package without one.
+        for token in [&s.alice, &s.package] {
+            let (status, result) = notify(
+                &s.app,
+                Some(token),
+                json!({ "title": "To Bob", "user": "bob" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["delivered"], 1);
+            let received = push.take();
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].path, "/201/bob");
+            assert_eq!(decrypted(&received[0], 2)["title"], "To Bob");
+        }
+
+        // Else the token's user: a user's own token, or the user inside a package.
+        for (token, path) in [(&s.bob, "/201/bob"), (&s.scoped, "/201/alice")] {
+            let (status, _) = notify(&s.app, Some(token), json!({ "title": "Me" })).await;
+            assert_eq!(status, StatusCode::OK);
+            let received = push.take();
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].path, path);
+        }
+
+        // A package token has no user to fall back on.
+        let (status, error) = notify(&s.app, Some(&s.package), json!({ "title": "Me" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"], "no user: pass \"user\"");
+
+        let (status, _) = notify(
+            &s.app,
+            Some(&s.alice),
+            json!({ "title": "x", "user": "nobody" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = notify(&s.app, None, json!({ "title": "x" })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(push.take().is_empty());
+
+        // A user without devices: nothing to deliver, and that's fine.
+        users::upsert(&s.db, "carol", "hash").await.unwrap();
+        let (status, result) = notify(
+            &s.app,
+            Some(&s.alice),
+            json!({ "title": "x", "user": "carol" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({ "delivered": 0, "failed": 0 }));
+    }
+
+    #[tokio::test]
+    async fn deletes_gone_devices_and_counts_failures_without_waiting_for_slow_ones() {
+        let s = setup().await;
+        let push = FakePush::start().await;
+        let mut ids = Vec::new();
+        for (seed, path) in ["/410/a", "/404/b", "/500/c", "/slow/d", "/201/e"]
+            .into_iter()
+            .enumerate()
+        {
+            ids.push(add_device(&s.db, s.alice_id, &push.url(path), seed as u8 + 1).await);
+        }
+        // A device whose push service isn't there at all.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}/x", closed.local_addr().unwrap());
+        drop(closed);
+        ids.push(add_device(&s.db, s.alice_id, &closed_url, 9).await);
+
+        let started = std::time::Instant::now();
+        let (status, result) = notify(&s.app, Some(&s.alice), json!({ "title": "x" })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({ "delivered": 1, "failed": 5 }));
+        // The slow one was given up on after the (test's 1 s) timeout, not waited for.
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert_eq!(push.take().len(), 5);
+
+        // 404 and 410 deleted their devices; the others stay, and only the delivered one is used.
+        let devices = list(&s.app, &s.alice).await;
+        let left: Vec<i64> = devices.iter().map(|d| d["id"].as_i64().unwrap()).collect();
+        assert_eq!(left, [ids[5], ids[4], ids[3], ids[2]]);
+        let used: Vec<bool> = devices
+            .iter()
+            .map(|d| !d["last_used_at"].is_null())
+            .collect();
+        assert_eq!(used, [false, true, false, false]);
+    }
+
+    #[tokio::test]
+    async fn refuses_bad_notifications() {
+        let s = setup().await;
+        let push = FakePush::start().await;
+        add_device(&s.db, s.alice_id, &push.url("/201/a"), 1).await;
+        let cases = [
+            json!({ "title": "" }),
+            json!({ "title": "  \n" }),
+            json!({ "title": "x".repeat(201) }),
+            json!({ "title": "x", "body": "x".repeat(2001) }),
+            json!({ "title": "x", "url": "x".repeat(501) }),
+            json!({ "title": "x", "tag": "x".repeat(101) }),
+            // Within the character limits, but too many bytes for one push.
+            json!({ "title": "x", "body": "😀".repeat(2000) }),
+        ];
+        for body in cases {
+            let (status, error) = notify(&s.app, Some(&s.alice), body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(error["error"].is_string(), "{body}");
+        }
+        let (status, _) = notify(&s.app, Some(&s.alice), json!({ "body": "no title" })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(push.take().is_empty());
+
+        // The limits themselves are fine.
+        let (status, result) = notify(
+            &s.app,
+            Some(&s.alice),
+            json!({
+                "title": "é".repeat(200),
+                "body": "x".repeat(2000),
+                "url": "u".repeat(500),
+                "tag": "t".repeat(100),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["delivered"], 1);
+    }
+
+    #[tokio::test]
+    async fn limits_notifications_per_recipient() {
+        let s = setup().await;
+        for _ in 0..30 {
+            let (status, _) = notify(
+                &s.app,
+                Some(&s.alice),
+                json!({ "title": "x", "user": "bob" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, error) = notify(
+            &s.app,
+            Some(&s.alice),
+            json!({ "title": "x", "user": "bob" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(error["error"].as_str().unwrap().contains("bob"));
+        // It's Bob's limit, whoever sends.
+        let (status, _) = notify(&s.app, Some(&s.bob), json!({ "title": "x" })).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // Alice can still be notified.
+        let (status, _) = notify(
+            &s.app,
+            Some(&s.bob),
+            json!({ "title": "x", "user": "alice" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
