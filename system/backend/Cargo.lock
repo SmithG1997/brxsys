@@ -218,6 +218,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "p256",
  "sea-query",
  "sea-query-sqlx",
  "serde",
