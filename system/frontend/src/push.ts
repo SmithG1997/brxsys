@@ -41,6 +41,25 @@ export function navigateMessageUrl(data: unknown): string | null {
   return url
 }
 
+/** Whether `data` is the service worker's `brxsys:notification`: a push arrived. */
+export function isNotificationMessage(data: unknown): boolean {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    (data as { type?: unknown }).type === 'brxsys:notification'
+  )
+}
+
+/** Calls `onPush` whenever the service worker says a push arrived. Returns what stops it. */
+export function onPushArrived(onPush: () => void): () => void {
+  if (!('serviceWorker' in navigator)) return () => {}
+  const listener = (event: MessageEvent) => {
+    if (isNotificationMessage(event.data)) onPush()
+  }
+  navigator.serviceWorker.addEventListener('message', listener)
+  return () => navigator.serviceWorker.removeEventListener('message', listener)
+}
+
 /**
  * Hands the signed-in user's token (null when signed out) to the service worker, which needs it to
  * register a subscription the browser renewed while no page was open.

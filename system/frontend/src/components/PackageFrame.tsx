@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { useAuth } from '../auth/AuthContext'
 import { useModalFrames } from '../modals/ModalFramesContext'
+import { FrameSync } from './frameSync'
 
 /** The frame's URL: its path, query and fragment. Null while it shows nothing yet, or a page of
  * another origin, which it can't read. */
@@ -66,9 +67,11 @@ function whenContent(frame: HTMLIFrameElement, gone: Document | null, onContent:
  * A package's page in an iframe, answering its token requests with tokens for the signed-in user
  * in that package.
  *
- * It opens `src`, and goes there again whenever `src` changes to somewhere it isn't. When the page
- * navigates by itself, `onNavigate` gets where it went (path, query and fragment), so the shell's
- * URL can follow, and its `src` changing to that doesn't load it again.
+ * It opens `src`, and goes there again whenever `src` changes to somewhere it isn't: a change of
+ * only the fragment (e.g. a notification's deep link into a page that's open already) sets it in
+ * place, so the page hears `hashchange` and isn't loaded again. When the page navigates by itself,
+ * `onNavigate` gets where it went (path, query and fragment), so the shell's URL can follow, and
+ * its `src` changing to that doesn't load it again (see `FrameSync`).
  *
  * It stays hidden until its page has its content: until then the browser paints the frame white,
  * which flashes in the dark theme. The shell's background shows through instead. That goes for its
@@ -107,7 +110,7 @@ export function PackageFrame({
   // The attribute stays as it was: changing it would load the frame again, and add a history entry.
   const [initialSrc] = useState(src)
   // Where the frame is, as far as it's known: where it was sent, or where it said it went.
-  const shown = useRef(src)
+  const [sync] = useState(() => new FrameSync(src))
   const latestOnNavigate = useRef(onNavigate)
   const [loaded, setLoaded] = useState(false)
   // Cancels waiting for the frame's content; the documents already watched.
@@ -141,11 +144,14 @@ export function PackageFrame({
   }, [authFetch, pkg])
 
   useEffect(() => {
-    if (src === shown.current) return
-    shown.current = src
+    const win = iframe.current?.contentWindow
     // In place of the frame's current entry: the shell's own navigation already added one.
-    iframe.current?.contentWindow?.location.replace(src)
-  }, [src])
+    const frame = win && {
+      current: () => locationOf(win),
+      replace: (url: string) => win.location.replace(url),
+    }
+    sync.go(src, frame ?? null)
+  }, [src, sync])
 
   // Shows the frame, and watches its document if that's new: once it has its content, or on load.
   function show() {
@@ -155,10 +161,8 @@ export function PackageFrame({
     if (!win || locationOf(win) === null || watched.current.has(win.document)) return
     watched.current.add(win.document)
     const report = () => {
-      const url = locationOf(win)
-      if (url === null || url === shown.current) return
-      shown.current = url
-      latestOnNavigate.current?.(url)
+      const url = sync.moved(locationOf(win))
+      if (url !== null) latestOnNavigate.current?.(url)
     }
     watchHistory(win, report)
     const doc = win.document
