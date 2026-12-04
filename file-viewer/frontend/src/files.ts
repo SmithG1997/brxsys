@@ -45,7 +45,8 @@ export function asFile(value: unknown): ViewerFile | null {
   if (typeof src !== 'string') return null
   const file: ViewerFile = { src, name: typeof name === 'string' && name.trim() ? name : nameFromSrc(src) }
   if (typeof contentType === 'string' && contentType.trim()) file.contentType = contentType.trim()
-  if (typeof size === 'number' && Number.isFinite(size) && size >= 0) file.size = size
+  // Only for showing until the view knows better: openers (and links) can say anything.
+  if (typeof size === 'number' && Number.isSafeInteger(size) && size >= 0) file.size = size
   return file
 }
 
@@ -160,12 +161,11 @@ function kindOfName(name: string): Kind {
 
 /**
  * How a file is shown: by its content type, else (none, or `application/octet-stream`) by the
- * extension of its name. Text over `TEXT_MAX_BYTES` is a download.
+ * extension of its name. Not by the size the opener passed, which a link can forge: the text view
+ * itself offers a download for text over `TEXT_MAX_BYTES`, by what the system sends.
  */
 export function kindOf(file: ViewerFile): Kind {
-  const kind = kindOfType(essence(file.contentType)) ?? kindOfName(file.name)
-  if (kind === 'text' && file.size !== undefined && file.size > TEXT_MAX_BYTES) return 'other'
-  return kind
+  return kindOfType(essence(file.contentType)) ?? kindOfName(file.name)
 }
 
 /** This package's name, from where its page is served (`/pkg/<name>/…`). */

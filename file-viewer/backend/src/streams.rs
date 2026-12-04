@@ -185,7 +185,10 @@ async fn create(
         }
         Ok(_) => {}
     }
-    let name = body.name.filter(|name| !name.trim().is_empty());
+    let name = body
+        .name
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| short_name(&name));
     let ticket = streams.issue(user, body.src, name);
     Json(Created {
         url: format!("api/streams/{ticket}"),
@@ -280,6 +283,25 @@ async fn stream(
     let mut response = (status, body).into_response();
     *response.headers_mut() = headers;
     response
+}
+
+/// The longest file name kept for a download, in characters: as long as file systems allow.
+/// A longer one would make a header the system's proxy refuses, and be kept for the ticket's life.
+const NAME_MAX_CHARS: usize = 255;
+
+/// `name` cut to [`NAME_MAX_CHARS`], keeping a short extension so the download still opens.
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= NAME_MAX_CHARS {
+        return name.to_owned();
+    }
+    let extension = name
+        .rfind('.')
+        .map(|dot| &name[dot..])
+        .filter(|extension| extension.chars().count() <= 16)
+        .unwrap_or("");
+    let keep = NAME_MAX_CHARS - extension.chars().count();
+    let stem: String = name.chars().take(keep).collect();
+    format!("{stem}{extension}")
 }
 
 /// `attachment` with the name twice: an ASCII fallback in `filename` and the UTF-8 name in

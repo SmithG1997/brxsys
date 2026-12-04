@@ -12,10 +12,13 @@ const WRAP_KEY = 'file-viewer.wrap'
 /** Text in monospace, with line numbers and a wrapping toggle. At most `TEXT_MAX_BYTES`. */
 export function TextView({
   file,
+  size,
   onSize,
   onDownload,
 }: {
   file: ViewerFile
+  /** Bytes, when known. */
+  size: number | null
   onSize: (size: number) => void
   onDownload: () => Promise<void>
 }) {
@@ -26,9 +29,11 @@ export function TextView({
   const [wrap, setWrap] = useState(() => readWrap())
   const value = loaded.status === 'ready' ? loaded.value : null
 
+  const tooLarge = loaded.status === 'error' && loaded.error instanceof TooLargeError ? loaded.error : null
   useEffect(() => {
     if (value) onSize(value.size)
-  }, [value, onSize])
+    else if (tooLarge?.size != null) onSize(tooLarge.size)
+  }, [value, tooLarge, onSize])
 
   const blocks = useMemo(() => {
     if (!value) return []
@@ -44,7 +49,9 @@ export function TextView({
 
   if (loaded.status === 'error') {
     if (loaded.error instanceof TooLargeError) {
-      return <OtherView file={file} onDownload={onDownload} note="Too large to show as text (over 2 MB)." />
+      return (
+        <OtherView file={file} size={size} onDownload={onDownload} note="Too large to show as text (over 2 MB)." />
+      )
     }
     return <LoadFailed error={loaded.error} onRetry={retry} />
   }

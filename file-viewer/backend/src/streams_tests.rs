@@ -429,6 +429,25 @@ async fn other_types_are_attachments() {
 }
 
 #[tokio::test]
+async fn long_names_are_cut_keeping_the_extension() {
+    let setup = setup().await;
+    let name = format!("{}.mp4", "ü".repeat(100_000));
+    let response = setup
+        .create(serde_json::json!({ "src": "/api/files/video", "name": name }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let url = created["url"].as_str().unwrap();
+    let response = setup
+        .get(Method::GET, &format!("/{url}?download=1"), &[])
+        .await;
+    let disposition = header(&response, &CONTENT_DISPOSITION);
+    let expected = format!("{}.mp4", "_".repeat(251));
+    assert!(disposition.starts_with(&format!("attachment; filename=\"{expected}\"; ")));
+    assert!(disposition.ends_with(&format!("{}.mp4", "%C3%BC".repeat(251))));
+}
+
+#[tokio::test]
 async fn refusals_of_the_system_are_not_passed_on() {
     let setup = setup().await;
     let url = setup.ticket("/api/files/missing").await;

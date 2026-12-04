@@ -72,9 +72,9 @@ describe('kindOf', () => {
     expect(kindOf({ src: '', name: 'noextension' })).toBe('other')
   })
 
-  it('offers large text as a download', () => {
-    expect(kindOf({ src: '', name: 'a.json', size: TEXT_MAX_BYTES })).toBe('text')
-    expect(kindOf({ src: '', name: 'a.json', size: TEXT_MAX_BYTES + 1 })).toBe('other')
+  it('doesn’t go by the size the opener passed, which can be forged', () => {
+    expect(kindOf({ src: '', name: 'a.json', size: TEXT_MAX_BYTES + 1 })).toBe('text')
+    expect(kindOf({ src: '', name: 'a.txt', contentType: 'text/plain', size: 1e12 })).toBe('text')
   })
 })
 
@@ -101,6 +101,10 @@ describe('openers’ data', () => {
     expect(fileFromQuery(url.slice(url.indexOf('?')))).toEqual(file)
     expect(fileFromQuery('?src=%2Fapi%2Ffiles%2Fabc')).toEqual({ src: '/api/files/abc', name: 'abc' })
     expect(fileFromQuery('')).toBeNull()
+    // Sizes no file has are dropped.
+    expect(fileFromQuery('?src=%2Fapi%2Ffiles%2Fabc&size=99999999999999999999')?.size).toBeUndefined()
+    expect(fileFromQuery('?src=%2Fapi%2Ffiles%2Fabc&size=1.5')?.size).toBeUndefined()
+    expect(fileFromQuery('?src=%2Fapi%2Ffiles%2Fabc&size=-1')?.size).toBeUndefined()
   })
 
   it('knows its own package name', () => {

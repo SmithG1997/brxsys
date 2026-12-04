@@ -5,7 +5,15 @@ import { session } from './session'
 export type Loaded<T> = { status: 'loading' } | { status: 'error'; error: unknown } | { status: 'ready'; value: T }
 
 /** A file over the size its view takes. */
-export class TooLargeError extends Error {}
+export class TooLargeError extends Error {
+  /** The file's size, when the system said it. */
+  size: number | null
+
+  constructor(size: number | null) {
+    super('too large')
+    this.size = size
+  }
+}
 
 /**
  * Runs `load` (again whenever `key` changes, or on `retry`), aborting it when it's no longer
@@ -72,13 +80,20 @@ export async function fetchBlob(file: ViewerFile, signal: AbortSignal, maxBytes?
   const length = Number(response.headers.get('content-length') ?? NaN)
   if (maxBytes !== undefined && length > maxBytes) {
     void response.body?.cancel().catch(() => {})
-    throw new TooLargeError('too large')
+    throw new TooLargeError(length)
   }
   const blob = await response.blob()
-  if (maxBytes !== undefined && blob.size > maxBytes) throw new TooLargeError('too large')
+  if (maxBytes !== undefined && blob.size > maxBytes) throw new TooLargeError(blob.size)
   // The file store's type can be generic; the opener's may be better.
   const type = blob.type && blob.type !== 'application/octet-stream' ? blob.type : (file.contentType ?? blob.type)
   return type === blob.type ? blob : blob.slice(0, blob.size, type)
+}
+
+/** The file's size from a `HEAD` with the user's token, or null when the system doesn't say. */
+export async function fileSize(file: ViewerFile, signal: AbortSignal): Promise<number | null> {
+  const response = await session.fetch(file.src, { method: 'HEAD', signal })
+  const length = response.ok ? Number(response.headers.get('content-length') ?? NaN) : NaN
+  return Number.isSafeInteger(length) && length >= 0 ? length : null
 }
 
 /**

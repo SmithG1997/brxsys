@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight, Download, ExternalLink } from '@brxsys/ui-ki
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { fullPageUrl, kindOf, refuseSrc, type ViewerFile } from './files'
 import { ImageView } from './ImageView'
-import { download, errorMessage } from './load'
+import { download, errorMessage, fileSize } from './load'
 import { MediaView } from './MediaView'
 import { OtherView } from './OtherView'
 import { PdfView } from './PdfView'
@@ -45,6 +45,20 @@ export function Viewer({ files, initialIndex, inModal }: { files: ViewerFile[]; 
     swipeBlocked.current = zoomed
   }, [])
 
+  // Views that don't load the bytes themselves: the size from the system's headers.
+  const asksSize = !refused && (kind === 'video' || kind === 'audio' || kind === 'other')
+  useEffect(() => {
+    if (!asksSize) return
+    const controller = new AbortController()
+    fileSize(file, controller.signal).then(
+      (found) => {
+        if (found !== null && !controller.signal.aborted) setSize(found)
+      },
+      () => {},
+    )
+    return () => controller.abort()
+  }, [file, asksSize])
+
   useEffect(() => {
     getModal()?.setTitle(file.name)
     if (!inModal) document.title = file.name
@@ -67,8 +81,11 @@ export function Viewer({ files, initialIndex, inModal }: { files: ViewerFile[]; 
   // Swipe on touch screens.
   const touch = useRef<{ id: number; x: number; y: number; at: number } | null>(null)
   const onPointerDown = (event: ReactPointerEvent) => {
-    if (event.pointerType !== 'touch' || !event.isPrimary) return
-    touch.current = { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp }
+    if (event.pointerType !== 'touch') return
+    // A second finger makes it a pinch, not a swipe, even when the first one travelled.
+    touch.current = event.isPrimary
+      ? { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp }
+      : null
   }
   const onPointerUp = (event: ReactPointerEvent) => {
     const start = touch.current
@@ -94,7 +111,8 @@ export function Viewer({ files, initialIndex, inModal }: { files: ViewerFile[]; 
     }
   }
 
-  const shownSize = file.size ?? size
+  // The bytes the view loaded (or the system says) over what the opener passed.
+  const shownSize = size ?? file.size ?? null
   const view = refused ? (
     <Problem title="This file can't be shown here" description={refused} />
   ) : kind === 'image' ? (
@@ -104,14 +122,14 @@ export function Viewer({ files, initialIndex, inModal }: { files: ViewerFile[]; 
   ) : kind === 'pdf' ? (
     <PdfView file={file} onSize={setSize} />
   ) : kind === 'text' ? (
-    <TextView file={file} onSize={setSize} onDownload={onDownload} />
+    <TextView file={file} size={shownSize} onSize={setSize} onDownload={onDownload} />
   ) : (
-    <OtherView file={file} onDownload={onDownload} downloading={downloading} />
+    <OtherView file={file} size={shownSize} onDownload={onDownload} downloading={downloading} />
   )
 
   return (
     <div className={cx('fv', inModal && 'fv--modal')}>
-      <header className="fv-bar">
+      <header className={cx('fv-bar', count > 1 && 'fv-bar--nav')}>
         <div className="fv-title">
           <span className="fv-name" title={file.name}>
             {file.name}
