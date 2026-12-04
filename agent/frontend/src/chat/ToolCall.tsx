@@ -3,6 +3,7 @@ import { CircleAlert, Clock, ShieldAlert, Wrench } from '@brxsys/ui-kit/icons'
 import type { ToolResultBlock } from '../api'
 import { imageCount, resultImages, summary, type CallState } from './calls'
 import { FileImage } from './Markdown'
+import { useOpenFiles } from './preview'
 
 /** A tool call of a reply, folded to one line: what it was called with, and what it gave. One that
  * waits for approval shows open, with why and the buttons to answer under it. */
@@ -29,6 +30,9 @@ export function ToolCall({
     .map((block) => block.text)
     .join('\n\n')
   const images = resultImages(result)
+  const openFiles = useOpenFiles()
+  const imageAlt = (index: number) =>
+    images.length === 1 ? `Image from ${name}` : `Image ${index + 1} from ${name}`
   return (
     <>
       <details
@@ -63,8 +67,14 @@ export function ToolCall({
                     <FileImage
                       key={`${index}-${image.file_id}`}
                       id={image.file_id}
-                      alt={images.length === 1 ? `Image from ${name}` : `Image ${index + 1} from ${name}`}
+                      alt={imageAlt(index)}
                       size={image}
+                      onOpen={() =>
+                        openFiles(
+                          images.map((each, at) => ({ id: each.file_id, name: imageAlt(at), contentType: each.media_type })),
+                          index,
+                        )
+                      }
                     />
                   ))}
                 </div>

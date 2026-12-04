@@ -1,80 +1,35 @@
-import { IconButton, MermaidBlock, fenceClosed, mermaidSource, useToast } from '@brxsys/ui-kit'
-import { Download, ImageOff, X } from '@brxsys/ui-kit/icons'
-import { createContext, useContext, useEffect, useRef, useState, type ComponentProps } from 'react'
-import { createPortal } from 'react-dom'
+import { MermaidBlock, fenceClosed, mermaidSource } from '@brxsys/ui-kit'
+import { ImageOff } from '@brxsys/ui-kit/icons'
+import { Children, createContext, useContext, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { downloadFile, fileBlob, fileId, loadedFile, markUndecodable, undecodable } from './files'
-
-/** What Tab can reach in the lightbox. */
-const FOCUSABLE = 'button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])'
-
-/** The image full size over the page. Built on <dialog>: Escape, a backdrop click or the close
- * button closes it. In a portal, since the image sits inside a paragraph. Tab stays on its
- * controls: in the package's iframe, the browser would otherwise move focus out to the shell. */
-function Lightbox({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
-    const dialog = ref.current
-    if (dialog && !dialog.open) dialog.showModal()
-  }, [])
-  return createPortal(
-    <dialog
-      ref={ref}
-      className="chat-lightbox"
-      aria-label={alt || 'Image'}
-      onCancel={(event) => {
-        event.preventDefault()
-        onClose()
-      }}
-      // The browser may close it without a cancel event (e.g. a second Escape in a row): follow it.
-      onClose={onClose}
-      onClick={(event) => {
-        // React events bubble through the portal to the image's React parents: for an image inside
-        // a file link, a click here would also download the file.
-        event.stopPropagation()
-        // Anywhere but the image itself (the backdrop, the space around it) closes it.
-        if (!(event.target instanceof HTMLImageElement)) onClose()
-      }}
-      onAuxClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => {
-        if (event.key !== 'Tab') return
-        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)]
-        const at = controls.indexOf(document.activeElement as HTMLElement)
-        event.preventDefault()
-        if (controls.length === 0) return
-        const next = at === -1 ? 0 : (at + (event.shiftKey ? -1 : 1) + controls.length) % controls.length
-        controls[next].focus()
-      }}
-    >
-      <img className="chat-lightbox-image" src={src} alt={alt} />
-      <IconButton className="chat-lightbox-close" label="Close" icon={<X />} onClick={onClose} />
-    </dialog>,
-    document.body,
-  )
-}
+import { FileChip } from './FileChip'
+import { fileBlob, fileId, isImageType, linkedFileIds, loadedFile, markUndecodable, undecodable } from './files'
+import { useFileMeta, useOpenFiles } from './preview'
 
 /**
  * An image from the system's file store, fetched with the user's token and shown from a blob URL.
- * Clicking it opens it full size. `size`, when known (a tool result's image), shapes the loading
- * box like the image, so it doesn't jump when the image comes.
+ * Clicking it calls `onOpen` (the file viewer, which zooms). `size`, when known (a tool result's
+ * image), shapes the loading box like the image, so it doesn't jump when the image comes. Only for
+ * files known to be images: it fetches the whole file.
  */
-export function FileImage({ id, alt, size }: { id: string; alt: string; size?: { width: number; height: number } }) {
+export function FileImage({
+  id,
+  alt,
+  size,
+  onOpen,
+}: {
+  id: string
+  alt: string
+  size?: { width: number; height: number }
+  onOpen: () => void
+}) {
   // Keyed by id where it's used, so a changed src starts over rather than showing the old image.
   // A file fetched already shows at once, without a frame of the loading placeholder.
   // A file whose bytes didn't decode before shows as unavailable at once, not as a broken image.
   const [state, setState] = useState<{ url: string | null; failed: boolean }>(() =>
     undecodable(id) ? { url: null, failed: true } : { url: loadedFile(id)?.url ?? null, failed: false },
   )
-  const [open, setOpen] = useState(false)
-  const button = useRef<HTMLButtonElement>(null)
-  const refocus = useRef(false)
-  // Back to the image once the lightbox is gone (while the modal dialog is open, the page is inert).
-  useEffect(() => {
-    if (open || !refocus.current) return
-    refocus.current = false
-    button.current?.focus()
-  }, [open])
   useEffect(() => {
     // Always awaited, even when the first render found nothing: another copy of the image may
     // have finished the fetch since then (the cached promise then resolves at once). A failure
@@ -89,90 +44,127 @@ export function FileImage({ id, alt, size }: { id: string; alt: string; size?: {
     }
   }, [id])
   const { url, failed } = state
-  if (failed) {
-    return (
-      <span className="chat-image-missing" role="img" aria-label={alt ? `Image unavailable: ${alt}` : 'Image unavailable'}>
-        <ImageOff aria-hidden />
-        <span>
-          Image unavailable
-          {alt && <span className="chat-image-missing-alt">{alt}</span>}
-        </span>
+  if (failed) return <MissingImage alt={alt} />
+  if (!url) return <LoadingImage alt={alt} size={size} />
+  return (
+    <button
+      type="button"
+      className="chat-image"
+      aria-label={alt ? `Open image: ${alt}` : 'Open image'}
+      onClick={(event) => {
+        // An image inside a link opens here, not the link too.
+        event.preventDefault()
+        event.stopPropagation()
+        onOpen()
+      }}
+    >
+      {/* Bytes that aren't an image (e.g. a PDF) fail here, after the fetch worked. */}
+      <img
+        src={url}
+        alt={alt}
+        onError={() => {
+          markUndecodable(id)
+          setState({ url: null, failed: true })
+        }}
+      />
+    </button>
+  )
+}
+
+function MissingImage({ alt }: { alt: string }) {
+  return (
+    <span className="chat-image-missing" role="img" aria-label={alt ? `Image unavailable: ${alt}` : 'Image unavailable'}>
+      <ImageOff aria-hidden />
+      <span>
+        Image unavailable
+        {alt && <span className="chat-image-missing-alt">{alt}</span>}
       </span>
-    )
+    </span>
+  )
+}
+
+function LoadingImage({ alt, size }: { alt: string; size?: { width: number; height: number } }) {
+  return (
+    <span
+      className="chat-image-loading"
+      role="img"
+      aria-label={alt ? `Loading image: ${alt}` : 'Loading image'}
+      style={size && size.width > 0 && size.height > 0 ? { aspectRatio: `${size.width} / ${size.height}` } : undefined}
+    />
+  )
+}
+
+/** The file store files a Markdown text links or shows, in order: the viewer goes through them. */
+const LinkedFiles = createContext<string[]>([])
+
+/** Opens the file `id` in the file viewer with the text's other files; `name` if its meta can't
+ * be read. */
+function useOpenLinked(id: string | null, name: string) {
+  const ids = useContext(LinkedFiles)
+  const open = useOpenFiles()
+  return () => {
+    if (id === null) return
+    const at = ids.indexOf(id)
+    // Not found (e.g. a URL the scan didn't take): alone.
+    const files = (at === -1 ? [id] : ids).map((file) => ({ id: file, name: file === id ? name : undefined }))
+    open(files, Math.max(at, 0))
   }
-  if (!url) {
+}
+
+/**
+ * A file store file shown as an image in a reply. Its meta is read first, so a file that isn't an
+ * image (a video linked as one) shows as a chip and is never fetched whole.
+ */
+function StoreImage({ id, alt }: { id: string; alt: string }) {
+  const meta = useFileMeta(id)
+  const open = useOpenLinked(id, alt || (meta?.filename ?? ''))
+  if (meta === undefined && !loadedFile(id) && !undecodable(id)) return <LoadingImage alt={alt} />
+  if (meta && !isImageType(meta.content_type)) {
     return (
-      <span
-        className="chat-image-loading"
-        role="img"
-        aria-label={alt ? `Loading image: ${alt}` : 'Loading image'}
-        style={size && size.width > 0 && size.height > 0 ? { aspectRatio: `${size.width} / ${size.height}` } : undefined}
+      <FileChip
+        id={id}
+        name={alt || meta.filename}
+        contentType={meta.content_type}
+        size={meta.size}
+        onOpen={open}
+        inline
       />
     )
   }
-  return (
-    <>
-      <button
-        ref={button}
-        type="button"
-        className="chat-image"
-        aria-label={alt ? `Open image: ${alt}` : 'Open image'}
-        onClick={(event) => {
-          // An image inside a link opens here, not the link too.
-          event.preventDefault()
-          event.stopPropagation()
-          setOpen(true)
-        }}
-      >
-        {/* Bytes that aren't an image (e.g. a PDF) fail here, after the fetch worked. */}
-        <img
-          src={url}
-          alt={alt}
-          onError={() => {
-            markUndecodable(id)
-            setState({ url: null, failed: true })
-          }}
-        />
-      </button>
-      {open && (
-        <Lightbox
-          src={url}
-          alt={alt}
-          onClose={() => {
-            refocus.current = true
-            setOpen(false)
-          }}
-        />
-      )}
-    </>
-  )
+  return <FileImage id={id} alt={alt} onOpen={open} />
 }
 
 /** An image: file store ones are fetched with the token; others as react-markdown shows them. */
 function Image({ node: _node, src, alt, ...props }: ComponentProps<'img'> & { node?: unknown }) {
   const id = fileId(typeof src === 'string' ? src : null)
   if (id === null) return <img src={src} alt={alt} {...props} />
-  return <FileImage key={id} id={id} alt={alt ?? ''} />
+  return <StoreImage key={id} id={id} alt={alt ?? ''} />
 }
 
-/** A link: file store ones download the file with the token (the bare URL would be refused);
- * others open next to the page, since it's in the shell's iframe. */
-function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & { node?: unknown }) {
-  const toast = useToast()
-  const [busy, setBusy] = useState(false)
-  const id = fileId(href)
-  const download = (text: string) => {
-    if (busy || id === null) return
-    setBusy(true)
-    downloadFile(id, text)
-      .catch((err: unknown) =>
-        toast({
-          tone: 'rose',
-          message: `Couldn't download ${text.trim() || 'the file'}: ${err instanceof Error ? err.message : String(err)}`,
-        }),
-      )
-      .finally(() => setBusy(false))
+/** The text of a link's children, when that's all they are. */
+function plainText(children: ReactNode): string | null {
+  let text = ''
+  for (const child of Children.toArray(children)) {
+    if (typeof child !== 'string' && typeof child !== 'number') return null
+    text += String(child)
   }
+  return text
+}
+
+/** A file store link: a chip with the file's kind, name and size, opening the file viewer. */
+function StoreLink({ id, text }: { id: string; text: string }) {
+  const meta = useFileMeta(id)
+  const name = text.trim() || meta?.filename || 'file'
+  const open = useOpenLinked(id, name)
+  return <FileChip id={id} name={name} contentType={meta?.content_type} size={meta?.size} onOpen={open} inline />
+}
+
+/** A link: file store ones open in the file viewer (the bare URL would be refused without the
+ * token); others open next to the page, since it's in the shell's iframe. */
+function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & { node?: unknown }) {
+  const id = fileId(href)
+  const text = plainText(children)
+  const open = useOpenLinked(id, text ?? '')
   if (id === null) {
     return (
       <a href={href} {...props} target="_blank" rel="noreferrer">
@@ -180,24 +172,18 @@ function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & {
       </a>
     )
   }
+  if (text !== null) return <StoreLink key={id} id={id} text={text} />
+  // Markup in it (e.g. an image): as a link, opening the viewer too.
   return (
     <a
       href={href}
       {...props}
       className="chat-file-link"
-      aria-busy={busy || undefined}
       onClick={(event) => {
         event.preventDefault()
-        download(event.currentTarget.textContent ?? '')
-      }}
-      // A middle click would open the bare URL in a new tab, which the system refuses: download.
-      onAuxClick={(event) => {
-        if (event.button !== 1) return
-        event.preventDefault()
-        download(event.currentTarget.textContent ?? '')
+        open()
       }}
     >
-      <Download aria-hidden />
       {children}
     </a>
   )
@@ -226,12 +212,15 @@ const components: Components = {
 /** A reply's text, as Markdown with GitHub's extensions (tables, task lists, strikethrough).
  * `writing`: the reply is still coming, so its last code block may be unfinished. */
 export function Markdown({ text, writing = false }: { text: string; writing?: boolean }) {
+  const files = useMemo(() => linkedFileIds(text), [text])
   return (
     <div className="chat-markdown">
       <Source.Provider value={{ text, writing }}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-          {text}
-        </ReactMarkdown>
+        <LinkedFiles.Provider value={files}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+            {text}
+          </ReactMarkdown>
+        </LinkedFiles.Provider>
       </Source.Provider>
     </div>
   )

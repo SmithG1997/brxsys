@@ -1,10 +1,9 @@
-import { useToast } from '@brxsys/ui-kit'
-import { AlertCircle, Download, FileText, X } from '@brxsys/ui-kit/icons'
-import { useState } from 'react'
+import { AlertCircle, FileText, X } from '@brxsys/ui-kit/icons'
 import type { FileBlock } from '../api'
 import { IMAGE_TYPES, formatSize, type Attachment } from './attachments'
-import { downloadFile } from './files'
+import { FileChip } from './FileChip'
 import { FileImage } from './Markdown'
+import { useOpenFiles, type StoreFile } from './preview'
 
 /** The composer's chips: name, size and progress, the error of a failed upload, and × to remove. */
 export function AttachmentChips({ items, onRemove }: { items: Attachment[]; onRemove: (key: number) => void }) {
@@ -67,62 +66,35 @@ export function AttachmentChips({ items, onRemove }: { items: Attachment[]; onRe
   )
 }
 
-/** The files of a message, in its bubble's place: images as thumbnails, other files as chips that
- * download them. */
+/** The files of a message, in its bubble's place: images as thumbnails, other files as chips.
+ * Either opens the file viewer with the message's files. */
 export function MessageFiles({ files, pending = false }: { files: FileBlock[]; pending?: boolean }) {
+  const open = useOpenFiles()
   if (files.length === 0) return null
+  const stored: StoreFile[] = files.map((file) => ({
+    id: file.file_id,
+    name: file.filename,
+    contentType: file.content_type,
+    size: file.size,
+  }))
   return (
     <div className={`chat-files${pending ? ' chat-files--pending' : ''}`}>
       {files.map((file, index) =>
         IMAGE_TYPES.has(file.content_type.split(';')[0].trim().toLowerCase()) ? (
           <span key={`${file.file_id}-${index}`} className="chat-file-thumb">
-            <FileImage key={file.file_id} id={file.file_id} alt={file.filename} />
+            <FileImage key={file.file_id} id={file.file_id} alt={file.filename} onOpen={() => open(stored, index)} />
           </span>
         ) : (
-          <FileChip key={`${file.file_id}-${index}`} file={file} />
+          <FileChip
+            key={`${file.file_id}-${index}`}
+            id={file.file_id}
+            name={file.filename}
+            contentType={file.content_type}
+            size={file.size}
+            onOpen={() => open(stored, index)}
+          />
         ),
       )}
     </div>
-  )
-}
-
-function FileChip({ file }: { file: FileBlock }) {
-  const toast = useToast()
-  const [busy, setBusy] = useState(false)
-  const download = () => {
-    if (busy) return
-    setBusy(true)
-    downloadFile(file.file_id, file.filename)
-      .catch((err: unknown) =>
-        toast({
-          tone: 'rose',
-          message: `Couldn't download ${file.filename}: ${err instanceof Error ? err.message : String(err)}`,
-        }),
-      )
-      .finally(() => setBusy(false))
-  }
-  return (
-    <a
-      className="chat-file"
-      href={`/api/files/${file.file_id}`}
-      aria-busy={busy || undefined}
-      title={`${file.filename} (${file.content_type})`}
-      onClick={(event) => {
-        event.preventDefault()
-        download()
-      }}
-      // A middle click would open the bare URL in a new tab, which the system refuses: download.
-      onAuxClick={(event) => {
-        if (event.button !== 1) return
-        event.preventDefault()
-        download()
-      }}
-    >
-      <Download aria-hidden />
-      <span className="chat-file-text">
-        <span className="chat-file-name">{file.filename}</span>
-        <span className="chat-file-size">{formatSize(file.size)}</span>
-      </span>
-    </a>
   )
 }

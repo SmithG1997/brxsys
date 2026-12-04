@@ -28,8 +28,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
         description: format!(
             "Look at a file in the system's file store by its id, as in /api/files/<id> (e.g. an \
              image the user uploaded or shared in the chat). A PNG, JPEG, GIF or WebP image comes \
-             back as an image you can see, a text file as its text; other files only say what \
-             they are. At most {} MB.",
+             back as an image you can see, a text file as its text; other files (video, audio, \
+             …) only say what they are. At most {} MB.",
             MAX_BYTES / 1024 / 1024
         ),
         input_schema: json!({
@@ -85,6 +85,16 @@ async fn view(api: &SystemApi, input: ViewInput) -> Result<ToolOutput, String> {
         meta.content_type,
         size(meta.size)
     );
+    // Their bytes are no use to the model: not downloaded, whatever their size.
+    let essence = meta.content_type.split(';').next().unwrap_or_default().trim();
+    let kind = essence.split('/').next().unwrap_or_default().to_ascii_lowercase();
+    if kind == "video" || kind == "audio" {
+        let article = if kind == "audio" { "an" } else { "a" };
+        return Ok(ToolOutput::text(format!(
+            "{what}: {article} {kind} file, which can't be shown here; the user can play it in \
+             the chat"
+        )));
+    }
     if meta.size > MAX_BYTES {
         return Err(format!(
             "{what} is too big: at most {} MB",
@@ -141,8 +151,8 @@ mod tests {
     use super::*;
     use crate::images::tests::png_data;
 
-    /// A file store with a PNG (`…01`), a text file (`…02`), a binary file (`…03`) and one said to
-    /// be too big (`…04`).
+    /// A file store with a PNG (`…01`), a text file (`…02`), a binary file (`…03`), one said to
+    /// be too big (`…04`), a big video (`…05`) and a song (`…06`), whose bytes it never serves.
     async fn store() -> (SystemApi, Vec<u8>) {
         let png = STANDARD.decode(png_data(40, 30, true)).unwrap();
         let files: Vec<(&str, &str, Vec<u8>)> = vec![
@@ -154,6 +164,8 @@ mod tests {
                 b"\0\x01\x02".to_vec(),
             ),
             ("huge.png", "image/png", b"x".to_vec()),
+            ("clip.mp4", "video/mp4", b"video".to_vec()),
+            ("song.mp3", "Audio/MPEG; x=y", b"audio".to_vec()),
         ];
         let find = move |id: &str| {
             let index = usize::from_str_radix(id, 16).ok()?.checked_sub(1)?;
@@ -169,6 +181,7 @@ mod tests {
                     };
                     let size = match filename {
                         "huge.png" => MAX_BYTES + 1,
+                        "clip.mp4" => 150 * 1024 * 1024,
                         _ => bytes.len() as u64,
                     };
                     let meta = json!({"id": id, "filename": filename, "content_type": content_type, "size": size});
@@ -179,6 +192,9 @@ mod tests {
                 "/api/files/{id}",
                 get(move |Path(id): Path<String>| async move {
                     match find(&id) {
+                        Some((_, content_type, _)) if content_type.starts_with("video/") || content_type.starts_with("Audio/") => {
+                            panic!("{id} was downloaded")
+                        }
                         Some((_, _, bytes)) => bytes.into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -235,6 +251,23 @@ mod tests {
                 id(2)
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn tells_what_video_and_audio_files_are_without_downloading_them() {
+        let (api, _) = store().await;
+        let output = call(&api, "view", json!({"id": id(5)})).await;
+        assert_eq!(
+            output,
+            ToolOutput::text(format!(
+                "file {} (clip.mp4, video/mp4, 150.0 MB): a video file, which can't be shown \
+                 here; the user can play it in the chat",
+                id(5)
+            ))
+        );
+        let output = call(&api, "view", json!({"id": id(6)})).await;
+        assert!(!output.is_error);
+        assert!(text(&output).ends_with(": an audio file, which can't be shown here; the user can play it in the chat"), "{}", text(&output));
     }
 
     #[tokio::test]

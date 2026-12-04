@@ -28,8 +28,8 @@ export function fileId(url: string | undefined | null): string | null {
   return FILE_PATH.exec(parsed.pathname)?.[1] ?? null
 }
 
-/** A fetched file: its blob URL, and its name if the response's `Content-Disposition` gave one. */
-export type FileBlob = { url: string; filename: string | null }
+/** A fetched file: its blob URL. */
+export type FileBlob = { url: string }
 
 /** Kept for the page's life, so re-renders (a streaming reply) and session switches don't fetch
  * again. The blob URLs are never revoked: a cached one may be shown again at any time. */
@@ -38,14 +38,14 @@ const blobs = new Map<string, Promise<FileBlob>>()
 const loaded = new Map<string, FileBlob>()
 
 /** The file's bytes as a blob URL, fetched with the user's token. A failed fetch isn't kept, so a
- * later one tries again. */
+ * later one tries again. Only for images: other files (a video may be 200 MB) open in the file
+ * viewer, which streams them. */
 export function fileBlob(id: string): Promise<FileBlob> {
   let file = blobs.get(id)
   if (!file) {
     file = session.fetch(`/api/files/${id}`).then(async (response) => {
       if (!response.ok) throw new Error(`couldn't load the file (${response.status})`)
-      const filename = dispositionFilename(response.headers.get('Content-Disposition'))
-      const fetched = { url: URL.createObjectURL(await response.blob()), filename }
+      const fetched = { url: URL.createObjectURL(await response.blob()) }
       loaded.set(id, fetched)
       return fetched
     })
@@ -72,55 +72,57 @@ export function loadedFile(id: string): FileBlob | null {
   return loaded.get(id) ?? null
 }
 
-/** The file name in a `Content-Disposition` header: `filename*` (RFC 5987) first, then `filename`. */
-export function dispositionFilename(header: string | null): string | null {
-  if (!header) return null
-  const extended = /filename\*\s*=\s*([^']*)'[^']*'([^;]*)/i.exec(header)
-  if (extended) {
-    try {
-      const name = decodeURIComponent(extended[2].trim())
-      if (name) return name
-    } catch {
-      // A malformed encoding: fall back to the plain name.
-    }
+/** What the file store's `/api/files/<id>/meta` says of a file. */
+export type FileMeta = { filename: string; content_type: string; size: number }
+
+/** Kept like the blobs (a file's meta doesn't change); a failed or refused read isn't kept. */
+const metas = new Map<string, Promise<FileMeta | null>>()
+const knownMetas = new Map<string, FileMeta>()
+
+/** The file's meta from the store, or `null` when it can't be read (e.g. it's gone). */
+export function fileMeta(id: string): Promise<FileMeta | null> {
+  let meta = metas.get(id)
+  if (!meta) {
+    meta = session
+      .fetch(`/api/files/${id}/meta`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const body = (await response.json()) as Partial<FileMeta> | null
+        if (typeof body?.filename !== 'string' || typeof body.content_type !== 'string') {
+          throw new Error('not a file')
+        }
+        const found = { filename: body.filename, content_type: body.content_type, size: Number(body.size) || 0 }
+        knownMetas.set(id, found)
+        return found
+      })
+      .catch(() => {
+        metas.delete(id)
+        return null
+      })
+    metas.set(id, meta)
   }
-  const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))/i.exec(header)
-  const name = plain ? (plain[1]?.replace(/\\(.)/g, '$1') ?? plain[2]?.trim()) : null
-  return name || null
+  return meta
 }
 
-/** The names `/meta` gave, kept like the blobs (a file's name doesn't change). */
-const metaNames = new Map<string, string>()
-
-/** The file's name from `/meta`, for files the download answers inline (images, text). */
-async function metaFilename(id: string): Promise<string | null> {
-  const known = metaNames.get(id)
-  if (known) return known
-  try {
-    const response = await session.fetch(`/api/files/${id}/meta`)
-    if (!response.ok) return null
-    const meta: unknown = await response.json()
-    const name = (meta as { filename?: unknown } | null)?.filename
-    if (typeof name !== 'string' || !name) return null
-    metaNames.set(id, name)
-    return name
-  } catch {
-    return null
-  }
+/** The file's meta if it's been read already, else `null`. */
+export function knownMeta(id: string): FileMeta | null {
+  return knownMetas.get(id) ?? null
 }
 
-/**
- * Downloads the file under its name: from the download's `Content-Disposition`, else `/meta`, else
- * `fallback` (e.g. the link's text), else the id.
- */
-export async function downloadFile(id: string, fallback: string): Promise<void> {
-  const file = await fileBlob(id)
-  const name = file.filename ?? (await metaFilename(id)) ?? (fallback.trim() || id)
-  const link = document.createElement('a')
-  link.href = file.url
-  link.download = name
-  link.rel = 'noopener'
-  document.body.append(link)
-  link.click()
-  link.remove()
+/** Whether a content type is an image's (the parameters and case aside). */
+export function isImageType(contentType: string): boolean {
+  return contentType.split(';')[0].trim().toLowerCase().startsWith('image/')
+}
+
+/** The file store ids of the files a Markdown text links or shows, in order, each once. */
+export function linkedFileIds(text: string): string[] {
+  const ids: string[] = []
+  // `](url)` and `](<url>)`, with or without a title after the URL; reference definitions
+  // (`[x]: url`) too.
+  const links = /\]\(\s*<?([^\s)>]+)|^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)/gm
+  for (const match of text.matchAll(links)) {
+    const id = fileId(match[1] ?? match[2])
+    if (id !== null && !ids.includes(id)) ids.push(id)
+  }
+  return ids
 }

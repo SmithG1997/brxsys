@@ -730,9 +730,12 @@ body,
   border-color: var(--bx-accent);
 }
 
-.chat-file[aria-busy='true'] {
-  cursor: progress;
-  opacity: 0.7;
+/* A chip in a reply's text, among its words. */
+.chat-file--inline {
+  max-width: min(100%, 320px);
+  margin: 2px 0;
+  padding: 6px 10px;
+  vertical-align: middle;
 }
 
 .chat-file > svg {
@@ -1210,7 +1213,7 @@ body,
   vertical-align: middle;
 }
 
-/* A file store image: a button that opens it full size. */
+/* A file store image: a button that opens it in the file viewer. */
 .chat-image {
   display: inline-block;
   max-width: 100%;
@@ -1275,56 +1278,6 @@ body,
 .chat-image-missing-alt {
   display: block;
   color: var(--bx-text-3);
-}
-
-/* A link to a file store file: downloads it. */
-.chat-file-link svg {
-  width: 1em;
-  height: 1em;
-  margin-right: 4px;
-  vertical-align: -0.15em;
-}
-
-.chat-file-link[aria-busy='true'] {
-  cursor: progress;
-  opacity: 0.7;
-}
-
-/* An image full size over the page. Clicks on the dialog itself (around the image) close it. */
-.chat-lightbox {
-  width: 100vw;
-  max-width: none;
-  height: 100dvh;
-  max-height: none;
-  margin: 0;
-  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
-    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
-  border: 0;
-  background: transparent;
-}
-
-.chat-lightbox[open] {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.chat-lightbox::backdrop {
-  background: rgb(0 0 0 / 0.82);
-}
-
-.chat-lightbox-image {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: 4px;
-  cursor: default;
-}
-
-.chat-lightbox-close {
-  position: absolute;
-  top: max(12px, env(safe-area-inset-top));
-  right: max(12px, env(safe-area-inset-right));
 }
 
 @media (prefers-reduced-motion: reduce) {
