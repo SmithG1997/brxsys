@@ -47,6 +47,11 @@ export default defineConfig(({ command }) => ({
         target: backendUrl,
         rewrite: (path) => path.slice(publicPath.length - 1),
       },
+      // The skills it serves to agents (see the backend's package_skills.rs).
+      [`${publicPath}ai/`]: {
+        target: backendUrl,
+        rewrite: (path) => path.slice(publicPath.length - 1),
+      },
     },
   },
 }))

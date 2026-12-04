@@ -511,6 +511,17 @@ pub(crate) mod tests {
                         }
                         _ if last.starts_with("sleep ") && !summarizing => end("slept".into()),
                         "list tools" if !summarizing => end(tool_names()),
+                        // Whose session the system prompt says it is.
+                        "whose" if !summarizing => end(
+                            request
+                                .system
+                                .as_deref()
+                                .unwrap_or_default()
+                                .lines()
+                                .filter(|line| line.starts_with("You're"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
                         "long report" if !summarizing => end("x".repeat(30_000)),
                         "approve" if !summarizing && !answered_tools => vec![
                             Event::ToolUse {
@@ -1237,5 +1248,68 @@ pub(crate) mod tests {
             pair("a", "fast")
         );
         assert!(choose_model(&[], "", &none).is_err());
+    }
+
+    /// The system prompt names the session and its user, by the name the proxy last gave with the
+    /// user's requests, also in runs a package started.
+    #[tokio::test]
+    async fn the_prompt_names_the_sessions_user() {
+        let agent = Agent::new().await;
+        let as_user = |user: &str, username: Option<&str>| {
+            let mut request = Request::builder()
+                .uri("/api/sessions")
+                .header("x-brxsys-user", user);
+            if let Some(username) = username {
+                request = request.header("x-brxsys-username", username);
+            }
+            let router = agent.router.clone();
+            async move {
+                let response = router
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        };
+        let whose = async |user: i64| {
+            let start = json!({ "user": user, "title": "t", "text": "whose", "model": "Fake 1" });
+            let (code, started) = agent
+                .call("POST", "/automations/sessions", None, Some(start))
+                .await;
+            assert_eq!(code, StatusCode::CREATED, "{started}");
+            let id = started["id"].as_i64().unwrap();
+            let status = format!("/automations/sessions/{id}?user={user}");
+            while agent.call("GET", &status, None, None).await.1["running"] != false {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let path = format!("/sessions/{id}/messages");
+            let (_, messages) = agent.call("GET", &path, Some(user), None).await;
+            let reply = messages.as_array().unwrap().last().unwrap().clone();
+            (id, reply["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+
+        // Not known yet: only the session.
+        let (id, said) = whose(1).await;
+        assert_eq!(said, format!("You're in session {id} of the agent."));
+
+        as_user("1", Some("alice")).await;
+        // A request without the name, or another user's, changes nothing.
+        as_user("1", None).await;
+        as_user("2", Some("bob")).await;
+        let (id, said) = whose(1).await;
+        assert_eq!(
+            said,
+            format!(
+                "You're working for the user `alice` (their username on the system), in \
+                 session {id} of the agent."
+            )
+        );
+
+        // Renamed.
+        as_user("1", Some("alice2")).await;
+        let (_, said) = whose(1).await;
+        assert!(said.contains("the user `alice2`"), "{said}");
+        let (_, said) = whose(2).await;
+        assert!(said.contains("the user `bob`"), "{said}");
     }
 }

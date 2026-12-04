@@ -3,5 +3,8 @@
   "version": "0.1.0",
   "icon": "icon.svg",
   "port": 8080,
-  "permissions": ["docker_host_access"]
+  "permissions": ["docker_host_access"],
+  "labels": {
+    "brxsys.ai-skills": "1"
+  }
 }
