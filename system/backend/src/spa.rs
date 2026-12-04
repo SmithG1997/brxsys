@@ -187,6 +187,19 @@ mod tests {
         assert_eq!(cache_control(&headers), "no-cache");
     }
 
+    /// The system's service worker, at the root so its scope is the whole origin. A browser checks
+    /// it for updates on navigation; `no-cache` keeps a deploy's version from waiting behind a cache.
+    #[tokio::test]
+    async fn the_service_worker_is_served_at_the_root_uncached() {
+        let frontend = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frontend/public");
+        let router = router(&frontend);
+        let (status, headers, body) = get(&router, "/sw.js", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CONTENT_TYPE], "text/javascript");
+        assert_eq!(cache_control(&headers), "no-cache");
+        assert!(body.contains("addEventListener('push'"));
+    }
+
     /// The system's own frontend: what browsers fetch to install it as an app.
     #[tokio::test]
     async fn the_web_app_manifest_and_icons_are_served_as_themselves() {
