@@ -4,6 +4,7 @@ mod docker;
 mod error;
 mod files;
 mod labels;
+mod notifications;
 mod packages;
 mod pages;
 mod proxy;
@@ -38,6 +39,7 @@ struct AppState {
     db: SqlitePool,
     files: files::Files,
     jwt: Arc<auth::Jwt>,
+    notifications: notifications::Notifications,
     packages: Arc<packages::Manager>,
     proxy: proxy::HttpClient,
     tunnels: Arc<tunnels::Registry>,
@@ -69,6 +71,10 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/health", get(health))
         .nest("/auth", auth::router())
         .nest("/files", files::router().with_state(state.files.clone()))
+        .nest(
+            "/notifications",
+            notifications::router().with_state(state.notifications.clone()),
+        )
         .nest("/packages", packages::router())
         .nest("/pages", pages::router())
         .nest("/tokens", auth::api_tokens::router())
@@ -150,6 +156,9 @@ async fn main() {
     let files = files::Files::new(db.clone(), Arc::clone(&jwt), &data_dir)
         .await
         .expect("failed to set up the file store");
+    let notifications = notifications::Notifications::new(db.clone(), Arc::clone(&jwt))
+        .await
+        .expect("failed to load the VAPID key");
     let system_id = settings::system_id(&db)
         .await
         .expect("failed to load the system id");
@@ -186,6 +195,7 @@ async fn main() {
                     db: db.clone(),
                     files,
                     jwt,
+                    notifications,
                     packages: Arc::clone(&packages),
                     proxy: proxy::client(),
                     tunnels,
