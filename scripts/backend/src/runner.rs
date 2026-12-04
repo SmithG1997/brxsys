@@ -32,13 +32,12 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// How often old runs are deleted (see [`prune`]).
 const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// What started a run.
+/// What started a run. Runs started by the agent's tools, which are gone, have the source `tool`:
+/// it's kept as text, so they still load.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Api,
-    /// The agent's tools.
-    Tool,
     Schedule,
     /// The kanban's script steps.
     Kanban,
@@ -48,7 +47,6 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Api => "api",
-            Self::Tool => "tool",
             Self::Schedule => "schedule",
             Self::Kanban => "kanban",
         }
