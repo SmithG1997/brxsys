@@ -13,6 +13,18 @@ function message(err: unknown) {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** Drops the clicks of the next `ms` milliseconds, besides the one being handled now. */
+function swallowClicks(ms: number) {
+  const until = performance.now() + ms
+  const onClick = (event: Event) => {
+    if (performance.now() > until) return
+    event.preventDefault()
+    event.stopPropagation()
+  }
+  document.addEventListener('click', onClick, true)
+  window.setTimeout(() => document.removeEventListener('click', onClick, true), ms)
+}
+
 /**
  * The bell in the top bar: its badge counts the unseen notifications, and it opens the
  * notification center, as a popover under it, or as a full-screen sheet with `sheet` (phones).
@@ -24,10 +36,21 @@ export function NotificationBell({ sheet = false }: { sheet?: boolean }) {
   const panelId = useId()
   const badge = badgeText(unseen)
 
+  // Whether the bell gets focus back once the panel is gone.
+  const focusBell = useRef(false)
+
   const close = (returnFocus: boolean) => {
+    focusBell.current = returnFocus
     setOpen(false)
-    if (returnFocus) buttonRef.current?.focus()
   }
+
+  // After the panel's own cleanup has closed its <dialog>: while the modal sheet is open, the rest
+  // of the page is inert and can't take focus.
+  useEffect(() => {
+    if (open || !focusBell.current) return
+    focusBell.current = false
+    buttonRef.current?.focus()
+  }, [open])
 
   return (
     <div className="notif-anchor">
@@ -136,13 +159,49 @@ function NotificationPanel({
     }
   }, [sheet, bell])
 
-  const run = (action: () => Promise<void>) => {
+  // Where focus goes once a clear is done, as its button is gone or disabled then: the × of the
+  // item now at `index` (the next one, or else the one before), or the panel itself. `id` is the
+  // one being cleared (null for all): it's done when that's gone from the list.
+  const focusAfterClear = useRef<{ id: number | null; index: number } | null>(null)
+
+  useEffect(() => {
+    const pending = focusAfterClear.current
+    const dialog = dialogRef.current
+    if (!pending || !dialog) return
+    const list = notifications ?? []
+    const done =
+      pending.id === null
+        ? list.length === 0
+        : !list.some((notification) => notification.id === pending.id)
+    if (!done) return
+    focusAfterClear.current = null
+    // A button just disabled ("Clear all") still has focus here, until the browser drops it.
+    const active = document.activeElement
+    if (active && active !== document.body && dialog.contains(active) && !active.matches(':disabled')) {
+      return
+    }
+    const buttons = dialog.querySelectorAll<HTMLButtonElement>('[data-notif-clear]')
+    ;(buttons[Math.min(pending.index, buttons.length - 1)] ?? dialog).focus()
+  }, [notifications])
+
+  /** Clears one (`id`, at `index` in the list) or all (`id` null). */
+  const clear = (id: number | null, index: number) => {
     setActionError(null)
-    action().catch((err: unknown) => setActionError(message(err)))
+    focusAfterClear.current = { id, index }
+    ;(id === null ? clearAll() : remove(id)).catch((err: unknown) => {
+      focusAfterClear.current = null
+      setActionError(message(err))
+    })
+  }
+
+  // Closing the sheet by a tap: a double tap would land its second tap on what's beneath it.
+  const closeByTap = (returnFocus: boolean) => {
+    if (sheet) swallowClicks(350)
+    onClose(returnFocus)
   }
 
   const open = (path: string) => {
-    onClose(false)
+    closeByTap(false)
     navigate(path)
   }
 
@@ -173,7 +232,7 @@ function NotificationPanel({
           <h2 id={titleId} className="notif-panel-title">
             Notifications
           </h2>
-          <LinkButton disabled={list.length === 0} onClick={() => run(clearAll)}>
+          <LinkButton disabled={list.length === 0} onClick={() => clear(null, 0)}>
             Clear all
           </LinkButton>
           {sheet && (
@@ -181,7 +240,7 @@ function NotificationPanel({
               variant="ghost"
               label="Close notifications"
               icon={<X />}
-              onClick={() => onClose(true)}
+              onClick={() => closeByTap(true)}
             />
           )}
         </div>
@@ -204,13 +263,13 @@ function NotificationPanel({
           </div>
         ) : (
           <ul className="notif-list" aria-label="Notifications">
-            {list.map((notification) => (
+            {list.map((notification, index) => (
               <NotificationItem
                 key={notification.id}
                 notification={notification}
                 unseen={notification.seen_at === null || fresh.has(notification.id)}
                 onOpen={open}
-                onRemove={() => run(() => remove(notification.id))}
+                onRemove={() => clear(notification.id, index)}
               />
             ))}
           </ul>
@@ -316,6 +375,7 @@ function NotificationItem({
         size="sm"
         label={`Clear “${title}”`}
         icon={<X />}
+        data-notif-clear=""
         onClick={onRemove}
       />
     </li>

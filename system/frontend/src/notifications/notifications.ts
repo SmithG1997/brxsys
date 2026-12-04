@@ -49,16 +49,17 @@ export type NotificationLink = { kind: 'app'; path: string } | { kind: 'external
 /**
  * Where clicking a notification with `url` goes, as the service worker opens a tapped one
  * (`openUrl` in `public/sw.js`): a path or a URL of this origin opens in the shell, an http(s) URL
- * elsewhere in a new tab. No url, or one of another scheme, isn't a link.
+ * elsewhere in a new tab. No url (or only whitespace), or one of another scheme, isn't a link.
  */
 export function notificationLink(
   url: string | null,
   origin: string = window.location.origin,
 ): NotificationLink | null {
-  if (!url) return null
+  const trimmed = url?.trim()
+  if (!trimmed) return null
   let target: URL
   try {
-    target = new URL(url, origin)
+    target = new URL(trimmed, origin)
   } catch {
     return null
   }

@@ -13,6 +13,10 @@ describe('notificationLink', () => {
       kind: 'app',
       path: '/pages/kanban/?task=3#c',
     })
+    expect(notificationLink(' /pages/agent/ ', ORIGIN)).toEqual({
+      kind: 'app',
+      path: '/pages/agent/',
+    })
   })
 
   it('opens other sites as they are', () => {
@@ -29,6 +33,7 @@ describe('notificationLink', () => {
   it("isn't a link without a url, or for other schemes", () => {
     expect(notificationLink(null, ORIGIN)).toBeNull()
     expect(notificationLink('', ORIGIN)).toBeNull()
+    expect(notificationLink('  \n ', ORIGIN)).toBeNull()
     expect(notificationLink('javascript:alert(1)', ORIGIN)).toBeNull()
     expect(notificationLink('data:text/html,<b>x</b>', ORIGIN)).toBeNull()
     expect(notificationLink('http://[bad', ORIGIN)).toBeNull()
