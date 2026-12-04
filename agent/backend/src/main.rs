@@ -8,6 +8,7 @@ mod error;
 mod files;
 mod folders;
 mod images;
+mod package_skills;
 mod patch;
 mod providers;
 mod queue;
@@ -104,8 +105,16 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .merge(providers::router())
         .merge(automations::router())
         .merge(settings::router())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            user::remember_username,
+        ))
         .with_state(state);
-    let router = Router::new().nest("/api", api);
+    // The skills it serves to agents are at the app's root, beside `/api` (see
+    // `brxsys-tool-api`).
+    let router = Router::new()
+        .nest("/api", api)
+        .merge(package_skills::router());
 
     // In dev, Vite serves the frontend and proxies /api here.
     let router = match static_dir {

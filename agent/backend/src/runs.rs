@@ -55,6 +55,7 @@ use crate::{
     providers::Providers,
     sessions::{self, ContextChange, ContextSize, Message},
     tools::{self, Tools, Toolset},
+    user,
 };
 
 const SYSTEM_PROMPT: &str = "You are the brxsys agent: an assistant running as a package on the \
@@ -124,9 +125,15 @@ impl Approvals {
         }
     }
 
-    /// The system prompt, with what it says about skills, and for a subagent (of `parent`) what
-    /// it's there for.
-    fn system_prompt(self, skills: &str, parent: Option<i64>) -> String {
+    /// The system prompt, with what it says about skills, for a subagent (of `parent`) what it's
+    /// there for, and the session's id and its user's name (when the agent knows it).
+    fn system_prompt(
+        self,
+        skills: &str,
+        parent: Option<i64>,
+        session: i64,
+        username: Option<&str>,
+    ) -> String {
         let rules = match self {
             Self::Normal => NORMAL,
             Self::Relaxed => RELAXED,
@@ -134,7 +141,14 @@ impl Approvals {
         let subagent = parent
             .map(|parent| format!("\n\n{}", SUBAGENT.replace("{parent}", &parent.to_string())))
             .unwrap_or_default();
-        format!("{SYSTEM_PROMPT} {rules}{subagent}\n\n{skills}")
+        let whose = match username {
+            Some(username) => format!(
+                "You're working for the user `{username}` (their username on the system), in \
+                 session {session} of the agent."
+            ),
+            None => format!("You're in session {session} of the agent."),
+        };
+        format!("{SYSTEM_PROMPT} {rules}{subagent}\n\n{whose}\n\n{skills}")
     }
 }
 
@@ -752,8 +766,20 @@ impl Run {
             .skills()
             .prompt(&toolset.package_skills())
             .await;
-        let system = request.approvals.system_prompt(&skills, request.parent);
+        // Whose session it is, as the proxy last named them (see `user.rs`), e.g. for the `user`
+        // of a notification: a VM's key has no user of its own.
+        let username = user::username_of(&context.db, request.user)
+            .await
+            .inspect_err(|err| tracing::warn!(?err, "couldn't read the user's name"))
+            .ok()
+            .flatten();
         let session = request.session;
+        let system = request.approvals.system_prompt(
+            &skills,
+            request.parent,
+            session,
+            username.as_deref(),
+        );
         // How many tokens the model saw last time, as the last measured reply left it: what decides
         // when to compact.
         let mut used = sessions::context_size(&context.db, session)
@@ -1224,11 +1250,23 @@ mod tests {
     #[test]
     fn the_prompt_says_mermaid_blocks_are_drawn() {
         for approvals in [Approvals::Normal, Approvals::Relaxed] {
-            let prompt = approvals.system_prompt("", None);
+            let prompt = approvals.system_prompt("", None, 1, None);
             assert!(prompt.contains(
                 "Answer in Markdown. ```mermaid code blocks are drawn as diagrams in the chat."
             ));
         }
+    }
+
+    #[test]
+    fn the_prompt_names_the_session_and_its_user() {
+        let prompt = Approvals::Normal.system_prompt("SKILLS", Some(3), 7, Some("alice"));
+        let whose = "You're working for the user `alice` (their username on the system), in \
+                     session 7 of the agent.";
+        assert!(prompt.contains(&format!("\n\n{whose}\n\nSKILLS")), "{prompt}");
+        assert!(prompt.contains("You are a subagent of session 3"));
+        let prompt = Approvals::Relaxed.system_prompt("SKILLS", None, 7, None);
+        assert!(prompt.contains("\n\nYou're in session 7 of the agent.\n\nSKILLS"));
+        assert!(!prompt.contains("working for"));
     }
 
     #[test]
