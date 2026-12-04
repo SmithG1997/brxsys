@@ -78,6 +78,9 @@ export type FileMeta = { filename: string; content_type: string; size: number }
 /** Kept like the blobs (a file's meta doesn't change); a failed or refused read isn't kept. */
 const metas = new Map<string, Promise<FileMeta | null>>()
 const knownMetas = new Map<string, FileMeta>()
+/** The files the store said aren't there (404), so the viewer doesn't go through them. Not kept
+ * for other failures (e.g. the network), which a later read may get past. */
+const gone = new Set<string>()
 
 /** The file's meta from the store, or `null` when it can't be read (e.g. it's gone). */
 export function fileMeta(id: string): Promise<FileMeta | null> {
@@ -86,6 +89,7 @@ export function fileMeta(id: string): Promise<FileMeta | null> {
     meta = session
       .fetch(`/api/files/${id}/meta`)
       .then(async (response) => {
+        if (response.status === 404) gone.add(id)
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
         const body = (await response.json()) as Partial<FileMeta> | null
         if (typeof body?.filename !== 'string' || typeof body.content_type !== 'string') {
@@ -109,20 +113,45 @@ export function knownMeta(id: string): FileMeta | null {
   return knownMetas.get(id) ?? null
 }
 
+/** Whether the store said the file isn't there (its meta read got a 404). */
+export function fileGone(id: string): boolean {
+  return gone.has(id)
+}
+
 /** Whether a content type is an image's (the parameters and case aside). */
 export function isImageType(contentType: string): boolean {
   return contentType.split(';')[0].trim().toLowerCase().startsWith('image/')
 }
 
-/** The file store ids of the files a Markdown text links or shows, in order, each once. */
-export function linkedFileIds(text: string): string[] {
-  const ids: string[] = []
-  // `](url)` and `](<url>)`, with or without a title after the URL; reference definitions
-  // (`[x]: url`) too.
-  const links = /\]\(\s*<?([^\s)>]+)|^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)/gm
-  for (const match of text.matchAll(links)) {
-    const id = fileId(match[1] ?? match[2])
-    if (id !== null && !ids.includes(id)) ids.push(id)
+/** The parts of a Markdown syntax tree (mdast) that links and images are found in. */
+export type MarkdownNode = { type: string; url?: string; identifier?: string; children?: MarkdownNode[] }
+
+/**
+ * The file store ids of the files a parsed Markdown text links or shows, in order, each once:
+ * links (autolinks too), images, and references to definitions. Read from the syntax tree, so URLs
+ * that are only text in code spans and code blocks aren't taken, nor definitions nothing uses.
+ */
+export function linkedFileIds(tree: MarkdownNode): string[] {
+  const definitions = new Map<string, string>()
+  const collectDefinitions = (node: MarkdownNode) => {
+    if (node.type === 'definition' && node.identifier && node.url !== undefined) {
+      // The first definition of a label wins, as in CommonMark.
+      if (!definitions.has(node.identifier)) definitions.set(node.identifier, node.url)
+    }
+    node.children?.forEach(collectDefinitions)
   }
+  collectDefinitions(tree)
+  const ids: string[] = []
+  const walk = (node: MarkdownNode) => {
+    let url: string | undefined
+    if (node.type === 'link' || node.type === 'image') url = node.url
+    else if (node.type === 'linkReference' || node.type === 'imageReference') {
+      url = node.identifier ? definitions.get(node.identifier) : undefined
+    }
+    const id = fileId(url)
+    if (id !== null && !ids.includes(id)) ids.push(id)
+    node.children?.forEach(walk)
+  }
+  walk(tree)
   return ids
 }

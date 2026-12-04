@@ -1,4 +1,4 @@
-import { File, FileArchive, FileText, Film, Image as ImageIcon, Music } from '@brxsys/ui-kit/icons'
+import { File, FileArchive, FileText, FileX, Film, Image as ImageIcon, Music } from '@brxsys/ui-kit/icons'
 import { formatSize } from './attachments'
 
 /** An icon for a file's kind, by its content type. */
@@ -48,6 +48,12 @@ export function FileChip({
         event.preventDefault()
         onOpen()
       }}
+      onKeyDown={(event) => {
+        // Enter opens it as a link's click; Space too, as on the image buttons.
+        if (event.key !== ' ') return
+        event.preventDefault()
+        onOpen()
+      }}
     >
       <FileKindIcon contentType={contentType} />
       <span className="chat-file-text">
@@ -55,5 +61,21 @@ export function FileChip({
         {size !== undefined && <span className="chat-file-size">{formatSize(size)}</span>}
       </span>
     </a>
+  )
+}
+
+/** A file store file that isn't there any more (its meta is a 404): a chip that doesn't open. */
+export function MissingFileChip({ name, inline = false }: { name: string; inline?: boolean }) {
+  return (
+    <span
+      className={`chat-file chat-file--missing${inline ? ' chat-file--inline' : ''}`}
+      title={`${name} isn't available`}
+    >
+      <FileX aria-hidden />
+      <span className="chat-file-text">
+        <span className="chat-file-name">{name}</span>
+        <span className="chat-file-size">unavailable</span>
+      </span>
+    </span>
   )
 }

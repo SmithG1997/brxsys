@@ -1,10 +1,20 @@
 import { MermaidBlock, fenceClosed, mermaidSource } from '@brxsys/ui-kit'
 import { ImageOff } from '@brxsys/ui-kit/icons'
 import { Children, createContext, useContext, useEffect, useMemo, useState, type ComponentProps, type ReactNode } from 'react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { FileChip } from './FileChip'
-import { fileBlob, fileId, isImageType, linkedFileIds, loadedFile, markUndecodable, undecodable } from './files'
+import { FileChip, MissingFileChip } from './FileChip'
+import {
+  fileBlob,
+  fileGone,
+  fileId,
+  isImageType,
+  linkedFileIds,
+  loadedFile,
+  markUndecodable,
+  undecodable,
+  type MarkdownNode,
+} from './files'
 import { useFileMeta, useOpenFiles } from './preview'
 
 /**
@@ -94,16 +104,27 @@ function LoadingImage({ alt, size }: { alt: string; size?: { width: number; heig
   )
 }
 
-/** The file store files a Markdown text links or shows, in order: the viewer goes through them. */
-const LinkedFiles = createContext<string[]>([])
+/** The file store files a Markdown text links or shows, in order: the viewer goes through them.
+ * Filled from the parsed text by a remark plugin each time the text renders (so links that are
+ * only text in code don't count), and read when a file is clicked. */
+type Linked = { ids: string[] }
+const LinkedFiles = createContext<Linked>({ ids: [] })
+
+/** The remark plugin filling `into` with the file store files of the parsed text. */
+function collectLinkedFiles(into: Linked) {
+  return (tree: MarkdownNode) => {
+    into.ids = linkedFileIds(tree)
+  }
+}
 
 /** Opens the file `id` in the file viewer with the text's other files; `name` if its meta can't
- * be read. */
+ * be read. Files the store said are gone are left out. */
 function useOpenLinked(id: string | null, name: string) {
-  const ids = useContext(LinkedFiles)
+  const linked = useContext(LinkedFiles)
   const open = useOpenFiles()
   return () => {
     if (id === null) return
+    const ids = linked.ids.filter((file) => file === id || !fileGone(file))
     const at = ids.indexOf(id)
     // Not found (e.g. a URL the scan didn't take): alone.
     const files = (at === -1 ? [id] : ids).map((file) => ({ id: file, name: file === id ? name : undefined }))
@@ -119,6 +140,7 @@ function StoreImage({ id, alt }: { id: string; alt: string }) {
   const meta = useFileMeta(id)
   const open = useOpenLinked(id, alt || (meta?.filename ?? ''))
   if (meta === undefined && !loadedFile(id) && !undecodable(id)) return <LoadingImage alt={alt} />
+  if (meta === null && fileGone(id)) return <MissingImage alt={alt} />
   if (meta && !isImageType(meta.content_type)) {
     return (
       <FileChip
@@ -156,6 +178,7 @@ function StoreLink({ id, text }: { id: string; text: string }) {
   const meta = useFileMeta(id)
   const name = text.trim() || meta?.filename || 'file'
   const open = useOpenLinked(id, name)
+  if (meta === null && fileGone(id)) return <MissingFileChip name={name} inline />
   return <FileChip id={id} name={name} contentType={meta?.content_type} size={meta?.size} onOpen={open} inline />
 }
 
@@ -163,7 +186,9 @@ function StoreLink({ id, text }: { id: string; text: string }) {
  * token); others open next to the page, since it's in the shell's iframe. */
 function Link({ node: _node, href, children, ...props }: ComponentProps<'a'> & { node?: unknown }) {
   const id = fileId(href)
-  const text = plainText(children)
+  const linkText = plainText(children)
+  // An autolink (`<https://…/api/files/<id>>`) shows its URL: the chip shows the file's name instead.
+  const text = linkText !== null && href !== undefined && linkText.trim() === href ? '' : linkText
   const open = useOpenLinked(id, text ?? '')
   if (id === null) {
     return (
@@ -212,12 +237,13 @@ const components: Components = {
 /** A reply's text, as Markdown with GitHub's extensions (tables, task lists, strikethrough).
  * `writing`: the reply is still coming, so its last code block may be unfinished. */
 export function Markdown({ text, writing = false }: { text: string; writing?: boolean }) {
-  const files = useMemo(() => linkedFileIds(text), [text])
+  const linked = useMemo<Linked>(() => ({ ids: [] }), [])
+  const remarkPlugins = useMemo<Options['remarkPlugins']>(() => [remarkGfm, [collectLinkedFiles, linked]], [linked])
   return (
     <div className="chat-markdown">
       <Source.Provider value={{ text, writing }}>
-        <LinkedFiles.Provider value={files}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <LinkedFiles.Provider value={linked}>
+          <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
             {text}
           </ReactMarkdown>
         </LinkedFiles.Provider>

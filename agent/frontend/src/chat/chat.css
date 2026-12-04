@@ -730,6 +730,19 @@ body,
   border-color: var(--bx-accent);
 }
 
+/* A file that isn't in the store any more: shown, but it doesn't open. */
+.chat-file--missing,
+.chat-file--missing:hover {
+  border-color: var(--bx-surface-3);
+  border-style: dashed;
+  color: var(--bx-text-3);
+  cursor: default;
+}
+
+.chat-file--missing > svg {
+  color: var(--bx-text-3);
+}
+
 /* A chip in a reply's text, among its words. */
 .chat-file--inline {
   max-width: min(100%, 320px);
