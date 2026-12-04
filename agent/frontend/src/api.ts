@@ -117,6 +117,9 @@ export type TextBlock = {
   /** Set on a message a package (e.g. the kanban's watchdog) sent in the user's name, with the
    * package's name; empty when the call didn't name one. The model sees it as the user's. */
   watchdog?: string
+  /** Set on a note a package (e.g. a script's reminder) added for the user without asking for a
+   * reply, with the package's name; empty when the call didn't name one. No run answered it. */
+  note?: string
 }
 export type ThinkingBlock = { type: 'thinking'; thinking: string }
 /** An image a tool gave, in its result: kept in the system's file store (`/api/files/<id>`). */

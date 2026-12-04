@@ -2,7 +2,9 @@
 
 The system sends notifications to the devices a user turned them on for (Settings →
 Notifications), with `POST /api/notifications`. There's no tool for it: call it with curl from a
-VM or a script.
+VM or a script. Each notification also shows up in the shell's notification center, where it's
+kept for 3 days, also when the user has no device turned on; tapping it there or on the device
+opens its `url`.
 
 ## When to notify
 
@@ -22,7 +24,7 @@ they see that already. One notification per thing that happened, not a stream of
   you need from them.
 - **`url`** (optional, at most 500): where to look, a path on the system:
   - this agent session: `/pages/{{package}}/#<session id>` (your session's id is in your
-    instructions);
+    instructions); it opens that session, also when the agent's page is already open on another;
   - a kanban task: `/pages/kanban/#/board/<board id>/task/<task id>`;
   - another package's page: `/pages/<package>/`.
 - **`tag`** (optional, at most 100): a notification with the same tag replaces the earlier one on
@@ -46,11 +48,13 @@ quotes in it don't break it. Never print `$BRX_API_KEY`.
 
 ## The answers
 
-- **200** `{"delivered": n, "failed": m}`: sent to `n` devices; `m` couldn't be reached (devices
-  the push service says are gone are dropped, others are tried again next time).
-  - **`delivered: 0` and `failed: 0`**: the user has no device registered, so nobody saw it. Tell
-    them in your reply to turn notifications on in Settings → Notifications on their phone (or any
-    browser), and don't keep sending.
+- **200** `{"id": ..., "delivered": n, "failed": m}`: kept in the notification center as `id`, and
+  sent to `n` devices; `m` couldn't be reached (devices the push service says are gone are dropped,
+  others are tried again next time).
+  - **`delivered: 0` and `failed: 0`**: the user has no device registered, so it's only in the
+    notification center. Tell them in your reply to turn notifications on in
+    Settings → Notifications on their phone (or any browser) if they want it pushed, and don't
+    keep sending.
 - **400**: the body is wrong: no `title`, a field too long, the whole too large for one push, or
   no `user` from a call without one (`no user: pass "user"`). The answer says which.
 - **401**: the key is missing or wrong.
@@ -85,3 +89,66 @@ else
   exit 1
 fi
 ```
+
+## Reminder recipe: a scheduled script that writes into a chat session
+
+A script can start an agent session, or write to one, and then notify with the session's `url`,
+so tapping the notification opens that chat. Use it for "remind me every morning to …", "every
+Friday, ask me about …". The agent's API for it, called with the script's `BRX_API_KEY` and the
+user in the body (`"user": $BRX_USER_ID`, a number; not the `brxsys-for-user` header, which the
+agent refuses):
+
+| Call | Body | Answer |
+|---|---|---|
+| `POST $BRX_URL/pkg/{{package}}/api/automations/sessions` | `{"user", "title", "text", "reply"?, "folder"?, "saved"?, "model"?}` | 201 `{"id", "url", ...}`: a new session |
+| `POST $BRX_URL/pkg/{{package}}/api/automations/sessions/<id>/messages` | `{"user", "text", "reply"?}` | 202 (a reply comes) or 201 (a note) `{"id", "url"}` |
+
+- **`reply`** (default `true`): the text is the user's message, and the agent answers it (a model
+  call, with the session's model; a new session gets the user's last-used one, or `model` by id or
+  name). With **`reply: false`** it's only a **note** for the user, shown in the chat as the
+  `scripts` package's, and nothing runs: a plain reminder costs no model call. The agent sees the
+  note, as a note, when the user answers in that session.
+- **`folder`**: the folder at the top of the user's tree the new session goes in, made if it
+  isn't there (`.automations` by default). **`saved: true`** keeps it; otherwise it's temporary and
+  deleted after a while without activity, like any new session.
+- Messages go to **any** of the user's sessions, also ones they made themselves (by its id, e.g.
+  the one you're in). 404: not their session (or gone); 409: a reply is still being written there
+  (try again later, or start a new session); 400: an empty text.
+- The `url` is `/pages/{{package}}/#<id>`: pass it straight to the notification.
+
+```sh
+#!/bin/sh
+# /shared/scripts/water-plants/run.sh, with `build: Dockerfile` (`FROM alpine:3` +
+# `RUN apk add --no-cache curl jq`) and `command: ["sh", "run.sh"]` in script.yml; scheduled with
+# the scripts package's `POST /api/schedules` by the user (through brx_request), so it runs as them.
+# Params: {"session": <id>} to write to that session; none for a new one each time.
+set -eu
+[ -n "${BRX_USER_ID:-}" ] || { echo "no user to remind" >&2; exit 1; }
+A="$BRX_URL/pkg/{{package}}/api/automations/sessions"
+post() { # url, body (JSON on stdin)
+  curl -sSf -H "Authorization: Bearer $BRX_API_KEY" -H 'Content-Type: application/json' \
+    -d @- "$1"
+}
+text="Water the plants: the basil and the fern."
+session=$(echo "$SCRIPT_PARAMS" | jq -r '.session // empty')
+if [ -n "$session" ]; then
+  # A note in that session, no reply. `--argjson reply true` instead makes the agent answer.
+  url=$(jq -n --argjson user "$BRX_USER_ID" --arg text "$text" \
+    '{user: $user, text: $text, reply: false}' | post "$A/$session/messages" | jq -r .url)
+else
+  # A new session, saved in a folder of its own. With `reply: true` the agent answers first, e.g.
+  # for "Look at the weather and tell me whether to water the plants today."
+  url=$(jq -n --argjson user "$BRX_USER_ID" --arg text "$text" \
+    '{user: $user, title: "Water the plants", text: $text, reply: false,
+      folder: "Reminders", saved: true}' | post "$A" | jq -r .url)
+fi
+jq -n --arg user "$BRX_USERNAME" --arg title "Water the plants" --arg body "$text" \
+  --arg url "$url" '{user: $user, title: $title, body: $body, url: $url, tag: "plants"}' |
+  curl -sSf -H "Authorization: Bearer $BRX_API_KEY" -H 'Content-Type: application/json' \
+    -d @- "$BRX_URL/api/notifications" > /dev/null
+echo "reminded: $url"
+```
+
+The key never goes into the output: `curl -sS` prints errors without the headers, and `set -u`
+stops on a missing variable instead of sending an empty one.
+

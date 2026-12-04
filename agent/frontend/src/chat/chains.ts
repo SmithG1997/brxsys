@@ -55,7 +55,8 @@ export type Piece = (
 /**
  * The sources' blocks in order, with consecutive tool calls grouped into chains, across messages
  * (the results between them are skipped). Reasoning doesn't break a chain; any other block that
- * shows (text, a compaction, a watchdog's message, an approvals note, attached files) does, and
+ * shows (text, a compaction, a watchdog's message, a package's note, an approvals note, attached
+ * files) does, and
  * so does a call that shows as a card (`card`). A "chain" of one call stays as its blocks. A chain
  * is keyed by its first call, so it stays the same component while it grows and when the reply is
  * stored.
@@ -138,7 +139,7 @@ export function buildPieces(
       // Shown nowhere: shown where it was said (`kept`), or a kind of block this page doesn't know.
       if ((block.type === 'text' && block.kept) || block.type === 'unknown') return
       // Nothing to see yet: a chain doesn't end for it.
-      if (chain && block.type === 'text' && !block.text.trim() && !block.compaction && block.watchdog === undefined && !block.approvals)
+      if (chain && block.type === 'text' && !block.text.trim() && !block.compaction && block.watchdog === undefined && block.note === undefined && !block.approvals)
         return
       flush(false)
       pieces.push({

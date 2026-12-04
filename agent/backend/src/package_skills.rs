@@ -33,8 +33,11 @@ const SKILLS: &[Served] = &[Served {
                   POST /api/notifications, by curl from a VM or a script: when to notify (the \
                   user asked to be told, a long job finished or failed, something needs their \
                   input) and when not, the title, body and url to send, the user to send to, and \
-                  what the answers mean. Use when asked to notify, ping or alert the user, \"let \
-                  me know when it's done\", or when a script should notify its user.",
+                  what the answers mean; the notification center; and a reminder recipe, a \
+                  scheduled script that starts or writes to an agent chat session (with or without \
+                  a reply) and notifies with a link to it. Use when asked to notify, ping, alert or \
+                  remind the user, \"let me know when it's done\", or when a script should notify \
+                  its user or write into a chat session.",
     body: include_str!("package_skills/notifications/SKILL.md"),
 }];
 
@@ -74,14 +77,9 @@ async fn file(Path((name, path)): Path<(String, String)>) -> Response {
     );
     (
         [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-        text.replace("{{package}}", &package()),
+        text.replace("{{package}}", &system::package_name()),
     )
         .into_response()
-}
-
-/// Its name where it's installed.
-fn package() -> String {
-    system::non_empty("BRXSYS_PKG_NAME").unwrap_or_else(|| "agent".into())
 }
 
 #[cfg(test)]
@@ -107,7 +105,7 @@ mod tests {
             assert!(!text.contains("{{package}}"), "{}", skill.name);
         }
         let (_, text) = served("notifications", SKILL_FILE).await;
-        assert!(text.contains(&format!("/pages/{}/#<session id>", package())));
+        assert!(text.contains(&format!("/pages/{}/#<session id>", system::package_name())));
         for part in [
             "$BRX_URL/api/notifications",
             "\"user\":\"<username>\"",
@@ -117,6 +115,13 @@ mod tests {
             "**429**",
             "**404**",
             "**400**",
+            "notification center",
+            "kept for 3 days",
+            "/api/automations/sessions",
+            "reply: false",
+            "\"user\": $BRX_USER_ID",
+            "--argjson user \"$BRX_USER_ID\"",
+            "jq -r .url",
         ] {
             assert!(text.contains(part), "{part}");
         }

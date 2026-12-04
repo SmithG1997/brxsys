@@ -1183,6 +1183,7 @@ async fn provider_messages(
     images.count_attached(attached);
     for message in since {
         let mut content = message.content.clone();
+        introduce_notes(&mut content);
         images.resolve(&mut content).await;
         let message: ProviderMessage =
             serde_json::from_value(json!({ "role": message.role, "content": content }))?;
@@ -1192,6 +1193,23 @@ async fn provider_messages(
         }
     }
     Ok(messages)
+}
+
+/// Says in a note's text (see `sessions::add_note`) what it is, so the model doesn't take it for
+/// something the user said to it.
+fn introduce_notes(content: &mut Value) {
+    let blocks = content.as_array_mut().into_iter().flatten();
+    for block in blocks.filter(|block| block[sessions::NOTE].is_string()) {
+        let from = match block[sessions::NOTE].as_str().unwrap_or_default() {
+            "" => String::new(),
+            package => format!(" from the package `{package}`"),
+        };
+        let text = block["text"].as_str().unwrap_or_default();
+        block["text"] = json!(format!(
+            "[A note{from}, added to the conversation for the user without asking you for a \
+             reply:]\n\n{text}"
+        ));
+    }
 }
 
 /// `first`, then the run's events until it's done.

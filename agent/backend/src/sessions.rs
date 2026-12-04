@@ -36,6 +36,10 @@ const APPROVALS_NOTE: &str = "approvals";
 /// The field that marks a text block as a package's message rather than the user's (see
 /// [`start_turn`]), with the package's name. The model sees it as the user's text.
 const WATCHDOG: &str = "watchdog";
+/// The field that marks a text block as a note a package added without asking for a reply (see
+/// [`add_note`]), with the package's name. The model sees it, introduced as such, with the next
+/// message (see `runs::provider_messages`).
+pub const NOTE: &str = "note";
 /// What `last_end` holds while a run goes on.
 const RUNNING: &str = "running";
 
@@ -764,6 +768,41 @@ pub async fn start_turn(
         .runs
         .start(state.run_context(), request, RunEvent::Message(sent.into()))
         .ok_or_else(already_running)
+}
+
+/// Adds a note to the user's session for them to read, without starting a run: a reminder needn't
+/// cost a model call. It's stored on the user's side, marked with the package that added it
+/// (empty when the call didn't name one); the model sees it with the next message. 409 while a run
+/// goes on, whose messages it would come between.
+pub async fn add_note(
+    state: &AppState,
+    user: User,
+    id: i64,
+    text: &str,
+    package: &str,
+) -> Result<Message, ApiError> {
+    check_message(text, 0)?;
+    let mut tx = state.db.begin().await?;
+    // Writing first, as in `start_turn`, so a run can't start in between unseen.
+    let updated = sqlx::query(
+        "UPDATE sessions SET updated_at = updated_at WHERE id = ? AND user_id = ?",
+    )
+    .bind(id)
+    .bind(user.0)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiError::NotFound);
+    }
+    if state.runs.is_running(id) {
+        return Err(already_running());
+    }
+    let content = json!([{ "type": "text", "text": text.trim(), NOTE: package }]);
+    let note = insert_message(&mut *tx, id, "user", &content, None).await?;
+    touch(&mut *tx, id, &note.created_at).await?;
+    tx.commit().await?;
+    Ok(note)
 }
 
 /// A session of the user's: its title and messages, for reading it back. Not found unless it's

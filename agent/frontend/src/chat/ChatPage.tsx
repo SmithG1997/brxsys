@@ -1,5 +1,5 @@
 import { Banner, Button, EmptyState, IconButton, Modal, cx, useToast } from '@brxsys/ui-kit'
-import { Bookmark, BookmarkCheck, ChevronDown, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
+import { Bookmark, BookmarkCheck, ChevronDown, MessageSquareX, PanelLeft, Plug, Trash2 } from '@brxsys/ui-kit/icons'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import {
   api,
@@ -203,6 +203,26 @@ export function ChatPage() {
     }
   }, [panelOpen, closePanel])
 
+  // The session follows the hash when something else changes it: the shell, sent to
+  // `/pages/<agent>/#<id>` (e.g. by a notification) while the page is open, or the browser.
+  useEffect(() => {
+    const onHashChange = () => {
+      // The drawer's or the panel's history entry is the one the hash changed in, if they had one:
+      // going back from it now would go back to the session before. They just close.
+      drawerEntry.current = false
+      drawerClosing.current = false
+      afterDrawer.current = null
+      setDrawerOpen(false)
+      panelEntry.current = false
+      panelClosing.current = false
+      afterPanel.current = null
+      setPanel(null)
+      setSelected(readSelected())
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+
   useEffect(() => {
     Promise.all([api.folders(), api.sessions()]).then(
       ([folders, sessions]) => {
@@ -278,9 +298,24 @@ export function ChatPage() {
     }
   }, [refreshSessions])
 
-  // A selected session that doesn't exist (deleted elsewhere, a stale link) shows as a new one.
-  const active =
-    sessions && selected !== null && !sessions.some((session) => session.id === selected) ? null : selected
+  // A selected session the list doesn't have may be new (a script's, opened from its notification
+  // before the list was asked again): the list is asked again once. Still not there (deleted, a
+  // stale link, another user's), the page says so; meanwhile it waits.
+  const missing = !!sessions && selected !== null && !sessions.some((session) => session.id === selected)
+  /** The missing session the list was asked again for, once it answered. */
+  const [checked, setChecked] = useState<number | null>(null)
+  useEffect(() => {
+    if (!missing || selected === null) return
+    let cancelled = false
+    void refreshSessions().finally(() => {
+      if (!cancelled) setChecked(selected)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [missing, selected, refreshSessions])
+  const notFound = missing && checked === selected
+  const active = missing ? null : selected
   const activeSession = sessions?.find((session) => session.id === active)
   const {
     messages,
@@ -634,13 +669,15 @@ export function ChatPage() {
               ref={drawerButton}
               type="button"
               className="chat-header-sessions"
-              aria-label={`Sessions: ${activeSession?.title ?? 'New session'}`}
+              aria-label={`Sessions: ${activeSession?.title ?? (notFound ? 'Session not found' : 'New session')}`}
               aria-expanded={drawerOpen}
               aria-controls={drawerId}
               onClick={openDrawer}
             >
               <PanelLeft aria-hidden />
-              <span className="chat-header-title">{activeSession?.title ?? 'New session'}</span>
+              <span className="chat-header-title">
+                {activeSession?.title ?? (notFound ? 'Session not found' : 'New session')}
+              </span>
               <ChevronDown aria-hidden />
             </button>
             {activeSession && <h2 className="chat-header-name">{activeSession.title}</h2>}
@@ -668,7 +705,15 @@ export function ChatPage() {
             <Banner className="chat-load-error" title="Couldn't reach the model providers">
               Trying again…
             </Banner>
-          ) : folders === null || sessions === null || providers === null ? (
+          ) : notFound ? (
+            <EmptyState
+              className="chat-empty"
+              icon={<MessageSquareX />}
+              title="Session not found"
+              description={`Session ${selected} was deleted, or isn’t one of yours.`}
+              action={<Button onClick={() => select(null)}>New session</Button>}
+            />
+          ) : folders === null || sessions === null || providers === null || missing ? (
             <div className="chat-loading">
               <span className="bx-spinner" aria-label="Loading" />
             </div>
