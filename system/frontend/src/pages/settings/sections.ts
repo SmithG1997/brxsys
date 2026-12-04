@@ -1,6 +1,7 @@
-import { Box, Cable, KeyRound, PanelsTopLeft } from '@brxsys/ui-kit/icons'
+import { Bell, Box, Cable, KeyRound, PanelsTopLeft } from '@brxsys/ui-kit/icons'
 import { ApiTokensSection } from './ApiTokensSection'
 import { DevTunnelsSection } from './DevTunnelsSection'
+import { NotificationsSection } from './NotificationsSection'
 import { PackagesSection } from './PackagesSection'
 import { PagesSection } from './PagesSection'
 
@@ -10,6 +11,7 @@ export const SETTINGS_SECTIONS = [
   { id: 'packages', label: 'Packages', Icon: Box, Component: PackagesSection },
   { id: 'dev-tunnels', label: 'Dev tunnels', Icon: Cable, Component: DevTunnelsSection },
   { id: 'api-tokens', label: 'API tokens', Icon: KeyRound, Component: ApiTokensSection },
+  { id: 'notifications', label: 'Notifications', Icon: Bell, Component: NotificationsSection },
 ] as const
 
 export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]['id']

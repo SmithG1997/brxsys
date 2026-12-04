@@ -625,6 +625,19 @@ html:has(.system-menu[open]) {
   white-space: nowrap;
 }
 
+/* Settings → Notifications: its header's buttons wrap below the title on phones. */
+.notifications-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--bx-space-2);
+}
+
+@media (width < 640px) {
+  .bx-card-header:has(> .notifications-actions) {
+    flex-wrap: wrap;
+  }
+}
+
 .settings-loading {
   display: grid;
   place-items: center;

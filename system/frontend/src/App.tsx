@@ -12,6 +12,7 @@ import { PackageSettingsPage } from './pages/PackageSettingsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { parsePackageSettingsPath } from './pages/settings/package/sections'
 import { SETTINGS_SECTIONS } from './pages/settings/sections'
+import { useServiceWorkerToken } from './push'
 import { usePath, useUrl } from './router'
 import { useThemeColor } from './themeColor'
 
@@ -29,10 +30,11 @@ function Page({ path, url }: { path: string; url: string }) {
 }
 
 function App() {
-  const { status } = useAuth()
+  const { status, token } = useAuth()
   const path = usePath()
   const url = useUrl()
   useThemeColor()
+  useServiceWorkerToken(status === 'authenticated' ? token : null, status !== 'loading')
 
   switch (status) {
     case 'loading':
