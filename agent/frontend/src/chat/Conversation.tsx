@@ -895,6 +895,9 @@ function BlockView({
   if (block.type === 'text' && block.watchdog !== undefined) {
     return <Watchdog from={block.watchdog} text={block.text} />
   }
+  if (block.type === 'text' && block.note !== undefined) {
+    return <PackageNote from={block.note} text={block.text} />
+  }
   if (block.type === 'text' && block.approvals) {
     return (
       <p className="chat-note">
@@ -961,6 +964,17 @@ function Watchdog({ from, text }: { from: string; text: string }) {
     <div className="chat-watchdog">
       <p className="chat-watchdog-label">{from ? `Watchdog · ${from}` : 'Watchdog'}</p>
       <div className="chat-bubble chat-bubble--watchdog">{text}</div>
+    </div>
+  )
+}
+
+/** A note a package added for the user without asking for a reply, such as a script's reminder: in
+ * the middle, as neither side said it, and labelled with where it came from. */
+function PackageNote({ from, text }: { from: string; text: string }) {
+  return (
+    <div className="chat-package-note">
+      <p className="chat-package-note-label">{from ? `Note · ${from}` : 'Note'}</p>
+      <div className="chat-bubble chat-bubble--note">{text}</div>
     </div>
   )
 }

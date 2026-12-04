@@ -30,8 +30,9 @@ const SKILLS: &[Shipped] = &[Shipped {
                   HTTP API (brx_request or curl), by hand or on a cron schedule (every hour, \
                   every day at 9, ...). The API's calls for runs, their output and schedules, the \
                   script.yml fields, image or build, parameters, the env for calling brxsys \
-                  packages as the user, the shared folder, exit codes, output and limits. Use \
-                  when asked to write, run or schedule a script, a cron job or a recurring or \
+                  packages as the user, the shared folder, exit codes, output and limits, and \
+                  reminders that write into an agent chat session and notify. Use when asked to \
+                  write, run or schedule a script, a cron job, a reminder or a recurring or \
                   automated task.",
     body: include_str!("skills/scripts/SKILL.md"),
 }];
@@ -119,6 +120,7 @@ mod tests {
         }
         assert!(!scripts.contains(&format!("{package}_run")));
         assert!(scripts.contains("every hour"));
+        assert!(scripts.contains("agent/notifications"), "the reminder recipe's pointer");
         assert_eq!(served("scripts", "nope.md").await.0, StatusCode::NOT_FOUND);
         assert_eq!(served("nope", SKILL_FILE).await.0, StatusCode::NOT_FOUND);
     }

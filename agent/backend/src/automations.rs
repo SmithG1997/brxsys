@@ -1,11 +1,16 @@
-//! Sessions that other packages start for a user, such as the kanban's automations: each is an
-//! ordinary session of the user's, in a folder of its own at the top of their tree, so they can
-//! open it, follow it and answer it like any other.
+//! Sessions that other packages start for a user, such as the kanban's automations or a user's
+//! scripts: each is an ordinary session of the user's, in a folder of its own at the top of their
+//! tree, so they can open it, follow it and answer it like any other. A package can also write to
+//! any of the user's sessions: a message the agent answers, or a note that starts no run (e.g. a
+//! script's reminder). The answers give the session's `url` in the shell, e.g. for a notification
+//! that opens it.
 //!
 //! The calls come from a package's backend, which has no user of its own, so the user is named
 //! in the call. A package calls with its package token, and the system says which package it is
-//! in `X-Brxsys-Source-Pkg`. A call that carries a user (a page, or a dev setup calling with a
-//! user's API token) may only act as that user.
+//! in `X-Brxsys-Source-Pkg`; a package's token is trusted to name the user, as the system has one
+//! owner (see `system/backend/src/proxy.rs`). A call that carries a user (a page, or a dev setup
+//! calling with a user's API token) may only act as that user. A package's call made for a user
+//! (`Brxsys-For-User`) is refused before it gets here (see `brx::refuse_own_calls`).
 
 use axum::{
     Json, Router,
@@ -22,6 +27,7 @@ use crate::{
     folders,
     providers::Provider,
     sessions::{self, ContextSize, ModelChoice},
+    system,
     user::User,
 };
 
@@ -81,8 +87,12 @@ struct Start {
     /// The system's id of the user the session is for.
     user: i64,
     title: String,
-    /// The first message, as the user's.
+    /// The first message, as the user's; a note with `reply: false`.
     text: String,
+    /// Whether the agent answers the text; else it's only a note for the user (see `send`), and no
+    /// run starts.
+    #[serde(default = "answer")]
+    reply: bool,
     /// One of the providers' models, by its id or its name; the user's last choice when left
     /// out or empty.
     #[serde(default)]
@@ -99,16 +109,24 @@ struct Start {
     saved: bool,
 }
 
+fn answer() -> bool {
+    true
+}
+
 #[derive(Serialize)]
 struct Started {
     id: i64,
     folder_id: i64,
+    /// Empty when a session of a note has no model yet: there was none to choose.
     provider: String,
     model: String,
+    /// Where the user opens it in the shell, e.g. for a notification.
+    url: String,
 }
 
 /// Makes a session for the user and sends its first message; the run goes on by itself. 409 when
-/// there's no model to answer with.
+/// there's no model to answer with. With `reply: false` the text is a note, and no run starts: the
+/// session gets the model the user would get, if there's one.
 async fn start(
     caller: Caller,
     State(state): State<AppState>,
@@ -118,7 +136,12 @@ async fn start(
     let wanted = body.model.as_deref().map(str::trim).unwrap_or_default();
     let providers = state.providers.list().await;
     let last = sessions::last_model(&state.db, user).await?;
-    let model = choose_model(&providers, wanted, &last)?;
+    let model = match choose_model(&providers, wanted, &last) {
+        Ok(model) => model,
+        // A note needs no model; the user chooses one when they answer.
+        Err(_) if !body.reply && wanted.is_empty() => ModelChoice::default(),
+        Err(err) => return Err(err),
+    };
     let folder = folders::top_level(
         &state.db,
         user,
@@ -137,18 +160,23 @@ async fn start(
     )
     .await?;
     let text = &body.text;
-    let events =
-        sessions::start_turn(&state, user, session.id, text, Vec::new(), model.clone(), None).await;
-    let events = match events {
-        Ok(events) => events,
-        Err(err) => {
-            // A session that never got its message is of no use to anyone.
-            let _ = sessions::remove(&state, user, session.id).await;
-            return Err(err);
-        }
+    let sent = if body.reply {
+        let events =
+            sessions::start_turn(&state, user, session.id, text, Vec::new(), model.clone(), None)
+                .await;
+        // The run goes on without anyone following it; its events are just let go.
+        events.map(|events| drop(tokio::spawn(events.for_each(|_| async {}))))
+    } else {
+        let package = caller.package.as_deref().unwrap_or_default();
+        sessions::add_note(&state, user, session.id, text, package)
+            .await
+            .map(drop)
     };
-    // The run goes on without anyone following it; its events are just let go.
-    tokio::spawn(events.for_each(|_| async {}));
+    if let Err(err) = sent {
+        // A session that never got its message is of no use to anyone.
+        let _ = sessions::remove(&state, user, session.id).await;
+        return Err(err);
+    }
     tracing::info!(
         session = session.id,
         user = user.0,
@@ -162,6 +190,7 @@ async fn start(
             folder_id: folder,
             provider: model.provider.unwrap_or_default(),
             model: model.model.unwrap_or_default(),
+            url: system::session_url(session.id),
         }),
     ))
 }
@@ -271,18 +300,49 @@ struct Message {
     /// Ids of files in the system's file store attached to it, as with the user's own messages.
     #[serde(default)]
     files: Vec<String>,
+    /// Whether the agent answers it; else it's a note (text only), and no run starts.
+    #[serde(default = "answer")]
+    reply: bool,
 }
 
-/// Sends a message to the session as the user, marked as the calling package's, and starts the
-/// run that answers it with the session's model; the run goes on by itself. 409 while a run goes
-/// on, also while it waits for an approval.
+#[derive(Serialize)]
+struct Sent {
+    /// The session's.
+    id: i64,
+    /// Where the user opens the session in the shell, e.g. for a notification.
+    url: String,
+}
+
+/// Sends a message to any of the user's sessions as the user, marked as the calling package's,
+/// and starts the run that answers it with the session's model; the run goes on by itself: 202.
+/// With `reply: false` it's a note for the user instead, shown as the package's, and no run
+/// starts: 201. 409 while a run goes on, also while it waits for an approval.
 async fn send(
     caller: Caller,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(body): Json<Message>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, Json<Sent>), ApiError> {
     let user = caller.acting_as(body.user)?;
+    let sent = Sent {
+        id,
+        url: system::session_url(id),
+    };
+    // A call with a user's token (a dev setup) names no package.
+    let package = caller.package.as_deref().unwrap_or_default();
+    if !body.reply {
+        if !body.files.is_empty() {
+            return Err(ApiError::BadRequest("a note can't have files".into()));
+        }
+        sessions::add_note(&state, user, id, &body.text, package).await?;
+        tracing::info!(
+            session = id,
+            user = user.0,
+            package = caller.package.as_deref().unwrap_or("-"),
+            "a package added a note to a session"
+        );
+        return Ok((StatusCode::CREATED, Json(sent)));
+    }
     sessions::check_message(&body.text, body.files.len())?;
     let model = sessions::model_of(&state.db, user, id).await?;
     if model.provider.is_none() || model.model.is_none() {
@@ -290,8 +350,6 @@ async fn send(
             "the session has no model to answer with".into(),
         ));
     }
-    // A call with a user's token (a dev setup) names no package.
-    let package = caller.package.as_deref().unwrap_or_default();
     let files = attachments::resolve(state.tools.api(), &body.files).await?;
     let events = sessions::start_turn(&state, user, id, &body.text, files, model, Some(package))
         .await?;
@@ -302,7 +360,7 @@ async fn send(
         package = caller.package.as_deref().unwrap_or("-"),
         "a package sent a message to a session"
     );
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(sent)))
 }
 
 /// Stops the session's run, if it has one.
@@ -891,17 +949,135 @@ pub(crate) mod tests {
             StatusCode::NOT_FOUND
         );
 
-        // A user's own call (a dev setup) names no package: still marked, with no name.
+        // A user's own call (a dev setup) names no package: still marked, with no name. The
+        // session is one the user made in the page, not a package's.
         let body = json!({ "user": 1, "text": "end" });
-        assert_eq!(
-            agent.call("POST", &path, Some(1), Some(body)).await.0,
-            StatusCode::ACCEPTED
-        );
+        let (code, sent) = agent.call("POST", &path, Some(1), Some(body)).await;
+        assert_eq!(code, StatusCode::ACCEPTED);
+        assert_eq!(sent, json!({ "id": id, "url": system::session_url(id) }));
         assert_eq!(ending(&agent.ended(id).await), (Some("end_turn"), None));
         let (_, messages) = agent
             .call("GET", &format!("/sessions/{id}/messages"), Some(1), None)
             .await;
         assert_eq!(messages[0]["content"][0]["watchdog"], "");
+    }
+
+    /// A package (e.g. a user's script) can start a session with a note, and add notes to any of
+    /// the user's sessions, without a run: the note shows in the messages as the package's, and the
+    /// model sees it, introduced as a note, with the next message. The answers say where the user
+    /// opens the session.
+    #[tokio::test]
+    async fn notes_start_no_run() {
+        let agent = Agent::new().await;
+        let start = json!({
+            "user": 1, "title": "reminder", "text": " Water the plants ", "reply": false,
+            "folder": "Reminders",
+        });
+        let (code, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{started}");
+        let id = started["id"].as_i64().unwrap();
+        let url = system::session_url(id);
+        assert!(url.starts_with("/pages/") && url.ends_with(&format!("/#{id}")), "{url}");
+        assert_eq!(started["url"], url);
+        // The model the user would answer with is there, for when they do.
+        assert_eq!((&started["provider"], &started["model"]), (&json!("fake"), &json!("fake-1")));
+        let status = agent.status(id).await;
+        assert_eq!(status["running"], false);
+        assert_eq!(ending(&status), (None, None), "never ran");
+        let messages = agent.messages(id).await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(
+            messages[0]["content"],
+            json!([{ "type": "text", "text": "Water the plants", "note": "dev_kanban" }])
+        );
+
+        // Another note, to a session the user made in the page.
+        let (_, made) = agent
+            .call(
+                "POST",
+                "/sessions",
+                Some(1),
+                Some(json!({ "title": "mine", "provider": "fake", "model": "fake-1" })),
+            )
+            .await;
+        let mine = made["id"].as_i64().unwrap();
+        let path = format!("/automations/sessions/{mine}/messages");
+        let note = json!({ "user": 1, "text": "Reminder from script plants: water them", "reply": false });
+        let (code, sent) = agent.call("POST", &path, None, Some(note.clone())).await;
+        assert_eq!(code, StatusCode::CREATED, "{sent}");
+        assert_eq!(sent, json!({ "id": mine, "url": system::session_url(mine) }));
+        assert_eq!(agent.status(mine).await["running"], false);
+        assert_eq!(ending(&agent.status(mine).await), (None, None), "never ran");
+        let (code, sent) = agent.call("POST", &path, None, Some(note.clone())).await;
+        assert_eq!(code, StatusCode::CREATED, "{sent}");
+        assert_eq!(agent.messages(mine).await.len(), 2);
+
+        // Not as someone else, not empty, not with files.
+        let (code, _) = agent
+            .call("POST", &path, None, Some(json!({ "user": 2, "text": "x", "reply": false })))
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "another user's session");
+        let (code, _) = agent
+            .call("POST", &path, Some(2), Some(json!({ "user": 1, "text": "x", "reply": false })))
+            .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a user acting as another");
+        let (code, _) = agent
+            .call("POST", &path, None, Some(json!({ "user": 1, "text": " ", "reply": false })))
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let with_files = json!({ "user": 1, "text": "x", "files": [DOCX], "reply": false });
+        let (code, _) = agent.call("POST", &path, None, Some(with_files)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        let missing = json!({ "user": 1, "text": "x", "reply": false });
+        let (code, _) = agent
+            .call("POST", "/automations/sessions/999/messages", None, Some(missing))
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        // The model sees the notes with the next message, as notes.
+        assert_eq!(agent.send(mine, "describe").await, StatusCode::ACCEPTED);
+        assert_eq!(ending(&agent.ended(mine).await), (Some("end_turn"), None));
+        let messages = agent.messages(mine).await;
+        let reply = messages.last().unwrap()["content"][0]["text"].as_str().unwrap();
+        let introduced = "text: [A note from the package `dev_kanban`, added to the conversation \
+                          for the user without asking you for a reply:]";
+        assert_eq!(reply.matches(introduced).count(), 2, "{reply}");
+        assert!(reply.contains("Reminder from script plants: water them"), "{reply}");
+        assert!(reply.ends_with("text: describe"), "{reply}");
+        // Stored as they came, for the page.
+        assert_eq!(messages[0]["content"][0]["text"], "Reminder from script plants: water them");
+
+        // Not while a run goes on: it would come between its messages.
+        assert_eq!(agent.send(mine, "hang").await, StatusCode::ACCEPTED);
+        let (code, _) = agent.call("POST", &path, None, Some(note)).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        let stop = format!("/automations/sessions/{mine}/stop?user=1");
+        agent.call("POST", &stop, None, None).await;
+        agent.ended(mine).await;
+    }
+
+    /// A package's call made for a user (`Brxsys-For-User`, as a script could send) is refused:
+    /// packages name the user in the body instead.
+    #[tokio::test]
+    async fn calls_made_for_a_user_are_refused() {
+        let agent = Agent::new().await;
+        let body = json!({ "user": 1, "title": "t", "text": "end", "model": "Fake 1" });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/automations/sessions")
+            .header("x-brxsys-user", "1")
+            .header("x-brxsys-source-pkg", "scripts")
+            .header(crate::brx::MADE_FOR_USER, "1")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = agent.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let (_, sessions) = agent.call("GET", "/sessions", Some(1), None).await;
+        assert_eq!(sessions, json!([]));
     }
 
     /// A page that opens the session while a package's message runs sees that message first.

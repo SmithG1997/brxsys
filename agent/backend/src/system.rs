@@ -72,6 +72,16 @@ pub async fn register_pages() {
     }
 }
 
+/// The agent's name where it's installed, e.g. `agent`, or `dev_agent` through a dev tunnel.
+pub fn package_name() -> String {
+    non_empty("BRXSYS_PKG_NAME").unwrap_or_else(|| "agent".into())
+}
+
+/// Where the user opens the session in the shell: the agent's page, with the session in the hash.
+pub fn session_url(id: i64) -> String {
+    format!("/pages/{}/#{id}", package_name())
+}
+
 pub fn non_empty(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }

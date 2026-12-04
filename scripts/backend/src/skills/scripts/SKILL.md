@@ -187,6 +187,24 @@ With `build: Dockerfile` (`FROM alpine:3` + `RUN apk add --no-cache curl jq`), `
 "run.sh"]` and `parameters: {type: object, properties: {task_id: {type: integer}}, required:
 [task_id]}`.
 
+### Example: a reminder in an agent chat session
+
+A script can start a chat session of the user's in the agent, or write to one of theirs (as a
+message the agent answers, or as a note that costs no model call), and then send a push
+notification whose link opens that chat. The agent's `notifications` skill (`<agent
+package>/notifications`, usually `agent/notifications`) has the whole recipe, its API and a
+ready-made script: read it before writing one. In short, with the user in the body (not the
+`brxsys-for-user` header, which the agent refuses):
+
+```sh
+jq -n --argjson user "$BRX_USER_ID" '{user: $user, title: "Plants", text: "Water them.", reply: false}' |
+  curl -sSf -H "Authorization: Bearer $BRX_API_KEY" -H 'Content-Type: application/json' \
+    -d @- "$BRX_URL/pkg/agent/api/automations/sessions" | jq -r .url
+```
+
+answers the session's `url` (`/pages/agent/#<id>`), to send as the notification's `url`. The
+notification also shows up in the shell's notification center, kept for 3 days.
+
 ## The shared folder
 
 `/shared` is mounted in every run: the same folder you see with the shared-folder tools. A script
