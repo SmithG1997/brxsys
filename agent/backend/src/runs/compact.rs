@@ -333,7 +333,7 @@ impl Run {
         let content = Value::Array([vec![block], kept].concat());
         // The model sees the summary instead of what it had: what was measured is out of date.
         let cleared = ContextChange::Cleared;
-        self.store_content(&context.db, request.session, "user", &content, cleared)
+        self.store_content(&context.db, request.session, "user", &content, cleared, None)
             .await
             .err()
     }

@@ -423,7 +423,9 @@ pub(crate) mod tests {
     /// For subagents: `sleep <ms>` answers `slept` after that long, `list tools` names the tools
     /// it has, `approve` calls a tool that asks for approval, then says `approved`, and `long
     /// report` writes 30000 characters. A line `describe` answers with what the last user message's
-    /// blocks are. Its file store has two files, [`DOCX`] and [`PNG`].
+    /// blocks are. `edit` writes a file in the shared folder, and `edit badly` fails to edit one,
+    /// then they say `edited`; summarizing `which model`, it says the model it is. Its file store
+    /// has two files, [`DOCX`] and [`PNG`].
     pub(crate) async fn fake_system() -> String {
         let fake = Router::new()
             .route(
@@ -592,6 +594,34 @@ pub(crate) mod tests {
                             },
                         ],
                         "approve" if !summarizing => end("approved".into()),
+                        "edit" | "edit badly" if !summarizing && !answered_tools => {
+                            let (name, input) = match last {
+                                "edit" => (
+                                    "shared_write_file",
+                                    json!({ "path": "/shared/plan.md", "content": "the plan" }),
+                                ),
+                                _ => (
+                                    "shared_edit_file",
+                                    json!({
+                                        "path": "/shared/none.md", "old_text": "a", "new_text": "b"
+                                    }),
+                                ),
+                            };
+                            vec![
+                                Event::ToolUse {
+                                    id: format!("call-{}", request.messages.len()),
+                                    name: name.into(),
+                                    input,
+                                },
+                                Event::Stop {
+                                    reason: StopReason::ToolUse,
+                                },
+                            ]
+                        }
+                        "edit" | "edit badly" if !summarizing => end("edited".into()),
+                        _ if summarizing && user == Some("which model") => {
+                            end(format!("summary by {}", request.model))
+                        }
                         _ if summarizing => match user.unwrap_or_default() {
                             "count, no summary" | "dig, no summary" => {
                                 if user == Some("dig, no summary") {
@@ -717,6 +747,8 @@ pub(crate) mod tests {
             let db = crate::db::open(&dir.path().join("state.db")).await.unwrap();
             let api = SystemApi::at(&fake_system().await, "token");
             let providers = Providers::new(api.clone(), db.clone());
+            // There, for the tools that write in it.
+            std::fs::create_dir(dir.path().join("shared")).unwrap();
             let shared = Shared::new(dir.path().join("shared"));
             let skills = Skills::new(shared.clone());
             let state = AppState {

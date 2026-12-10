@@ -3,11 +3,18 @@
 //! subagents and automations pick one like any model, and each of its requests goes to the route of
 //! one tier.
 //!
+//! Which tier is the session's phase, kept with it (see [`Routing`]): a turn starts on
+//! [`Tier::FIRST`], planning, and once a call of one of the [`EDITING_TOOLS`] succeeds in it, the
+//! rest of the turn is implementing. The user may choose the tier of the next request instead (see
+//! [`set_phase`]). Subagents and the quick jobs on the side of a session (compaction summaries,
+//! skill searches) use [`Tier::SIDE`], and leave the phase as it is. A model that isn't an auto
+//! model never goes through here.
+//!
 //! Auto models are kept with the routes, in the same table, so the two share ids and names. A
 //! tier's route answers as it does on its own: when its entry's usage limit is reached, its runs
 //! stop until a user continues it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     Json, Router,
@@ -16,13 +23,28 @@ use axum::{
     routing::{get, put},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::SqlitePool;
 
 use crate::{
     AppState,
     error::ApiError,
-    routes::{self, Route, Routes},
+    images::Block,
+    routes::{self, ROUTES, Route, Routes},
     user::User,
 };
+
+/// The tools that edit files, by the names models call them (see `tools::exposed_name`): the
+/// environment package's, which edit files in the VMs, the shared folder's and the skills'. Once a
+/// call of one succeeds, the turn is past planning.
+pub const EDITING_TOOLS: [&str; 6] = [
+    "environment_write_file",
+    "environment_edit_file",
+    "shared_write_file",
+    "shared_edit_file",
+    "skill_write",
+    "skill_edit",
+];
 
 /// What a request of an auto model is for, which picks its route.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,6 +60,8 @@ impl Tier {
     /// Every tier, in the order they're shown. An auto model has a route for each; a new tier
     /// needs a variant here, and a rule for when requests use it.
     pub const ALL: [Self; 2] = [Self::Plan, Self::Implement];
+    /// Where each turn starts.
+    pub const FIRST: Self = Self::Plan;
     /// The tier for the quick jobs on the side of a session (compaction summaries, skill searches)
     /// and for subagents: the cheap one.
     pub const SIDE: Self = Self::Implement;
@@ -49,6 +73,110 @@ impl Tier {
             Self::Implement => "implement",
         }
     }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.name() == name)
+    }
+}
+
+/// How a run on an auto model picks the tier of each of its requests, and keeps the session's
+/// phase.
+pub struct Routing {
+    session: i64,
+    /// A subagent's requests all go to [`Tier::SIDE`], and it keeps no phase.
+    subagent: bool,
+}
+
+impl Routing {
+    /// For a run of `session` (a subagent's when it has a `parent`) on the provider's model;
+    /// `None` unless that's an auto model.
+    pub async fn of(
+        routes: &Routes,
+        provider: &str,
+        model: &str,
+        session: i64,
+        parent: Option<i64>,
+    ) -> Option<Self> {
+        if provider != ROUTES {
+            return None;
+        }
+        routes.find_auto(model).await?;
+        Some(Self {
+            session,
+            subagent: parent.is_some(),
+        })
+    }
+
+    /// The tier of the run's next request, which becomes the session's phase: the one the user
+    /// chose for it, if they did, else [`Tier::FIRST`] for the first request of a turn
+    /// (`new_turn`), else the phase as it is.
+    pub async fn tier(&self, db: &SqlitePool, new_turn: bool) -> Tier {
+        if self.subagent {
+            return Tier::SIDE;
+        }
+        let phase: Result<Option<String>, _> = sqlx::query_scalar(
+            "UPDATE sessions
+             SET phase = COALESCE(next_phase, CASE WHEN ? THEN NULL ELSE phase END, ?),
+                 next_phase = NULL
+             WHERE id = ? RETURNING phase",
+        )
+        .bind(new_turn)
+        .bind(Tier::FIRST.name())
+        .bind(self.session)
+        .fetch_one(db)
+        .await;
+        match phase {
+            Ok(phase) => phase
+                .as_deref()
+                .and_then(Tier::parse)
+                .unwrap_or(Tier::FIRST),
+            Err(err) => {
+                tracing::error!(
+                    ?err,
+                    session = self.session,
+                    "couldn't keep the session's phase"
+                );
+                Tier::FIRST
+            }
+        }
+    }
+
+    /// Moves the session on to implementing when the round's calls edited a file (see
+    /// [`edited`]): its next requests go to that tier, until the next turn.
+    pub async fn after_calls(
+        &self,
+        db: &SqlitePool,
+        calls: &[(String, String, Value)],
+        results: &HashMap<String, (Vec<Block>, bool)>,
+    ) {
+        if self.subagent || !edited(calls, results) {
+            return;
+        }
+        let set = sqlx::query("UPDATE sessions SET phase = ? WHERE id = ?")
+            .bind(Tier::Implement.name())
+            .bind(self.session)
+            .execute(db)
+            .await;
+        if let Err(err) = set {
+            tracing::error!(
+                ?err,
+                session = self.session,
+                "couldn't keep the session's phase"
+            );
+        }
+    }
+}
+
+/// Whether one of the calls (id, name, input) edited a file: one of the [`EDITING_TOOLS`] whose
+/// result (by call id) isn't an error. A call that didn't run has none.
+fn edited(
+    calls: &[(String, String, Value)],
+    results: &HashMap<String, (Vec<Block>, bool)>,
+) -> bool {
+    calls.iter().any(|(id, name, _)| {
+        EDITING_TOOLS.contains(&name.as_str())
+            && results.get(id).is_some_and(|(_, is_error)| !is_error)
+    })
 }
 
 /// An auto model: a name, and the route of each tier.
@@ -130,6 +258,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auto-models", get(list).post(create))
         .route("/auto-models/{id}", put(update).delete(remove))
+        .route("/sessions/{id}/phase", put(set_phase))
 }
 
 #[derive(Deserialize)]
@@ -223,6 +352,32 @@ async fn remove(
     let done = sqlx::query("DELETE FROM routes WHERE id = ? AND tiers IS NOT NULL")
         .bind(id)
         .execute(&state.providers.routes().db)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct NextPhase {
+    /// `null` takes the choice back.
+    next: Option<Tier>,
+}
+
+/// Chooses the tier of the session's next request, for an auto model: it goes first, and the
+/// session's phase stays there (see [`Routing::tier`]). The user's own call only.
+async fn set_phase(
+    user: User,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<NextPhase>,
+) -> Result<StatusCode, ApiError> {
+    let done = sqlx::query("UPDATE sessions SET next_phase = ? WHERE id = ? AND user_id = ?")
+        .bind(body.next.map(Tier::name))
+        .bind(id)
+        .bind(user.0)
+        .execute(&state.db)
         .await?;
     if done.rows_affected() == 0 {
         return Err(ApiError::NotFound);
@@ -358,6 +513,206 @@ mod tests {
         let path = format!("/routes/{small}");
         let (code, _) = agent.call("DELETE", &path, Some(1), None).await;
         assert_eq!(code, StatusCode::NO_CONTENT);
+    }
+
+    /// Starts a session of user 1's on the auto model, as a package would, and waits for its
+    /// run to end; its id.
+    async fn start(agent: &Agent, text: &str, model: &str) -> i64 {
+        let start = json!({ "user": 1, "title": "t", "text": text, "model": model });
+        let (code, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{started}");
+        let id = started["id"].as_i64().unwrap();
+        agent.ended(id).await;
+        id
+    }
+
+    async fn send(agent: &Agent, id: i64, text: &str) {
+        assert_eq!(agent.send(id, text).await, StatusCode::ACCEPTED);
+        agent.ended(id).await;
+    }
+
+    /// The tier of each reply of the session; `-` for none.
+    async fn tiers(agent: &Agent, id: i64) -> Vec<String> {
+        let messages = agent.messages(id).await;
+        let replies = messages
+            .iter()
+            .filter(|message| message["role"] == "assistant");
+        replies
+            .map(|reply| {
+                reply["served_by"]["tier"]
+                    .as_str()
+                    .unwrap_or("-")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// The session's phase and the tier chosen for its next request, as the list has them.
+    async fn phase(agent: &Agent, id: i64) -> (Value, Value) {
+        let (_, list) = agent.call("GET", "/sessions", Some(1), None).await;
+        let session = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|session| session["id"] == id)
+            .unwrap()
+            .clone();
+        (session["phase"].clone(), session["next_phase"].clone())
+    }
+
+    /// A turn plans until a file is edited, then implements; each new turn plans again, unless
+    /// the user chose the tier of the next request.
+    #[tokio::test]
+    async fn picks_the_tier_by_the_phase() {
+        let agent = Agent::new().await;
+        let (auto, _, _) = auto_model(&agent).await;
+        let id = start(&agent, "edit", "Auto").await;
+        assert_eq!(tiers(&agent, id).await, ["plan", "implement"]);
+        assert_eq!(phase(&agent, id).await, (json!("implement"), Value::Null));
+        let messages = agent.messages(id).await;
+        assert_eq!(
+            messages.last().unwrap()["served_by"],
+            json!({ "provider": "fake", "model": "fake-2", "route": "Small", "tier": "implement" })
+        );
+
+        // A new turn plans again, and an edit that failed doesn't count.
+        send(&agent, id, "edit badly").await;
+        assert_eq!(tiers(&agent, id).await[2..], ["plan", "plan"]);
+        assert_eq!(phase(&agent, id).await.0, "plan");
+
+        // The user's choice goes first, and stays the phase for the turn.
+        let path = format!("/sessions/{id}/phase");
+        let next = json!({ "next": "implement" });
+        let (code, _) = agent.call("PUT", &path, Some(1), Some(next.clone())).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert_eq!(phase(&agent, id).await, (json!("plan"), json!("implement")));
+        send(&agent, id, "end").await;
+        assert_eq!(tiers(&agent, id).await[4..], ["implement"]);
+        assert_eq!(phase(&agent, id).await, (json!("implement"), Value::Null));
+        send(&agent, id, "end").await;
+        assert_eq!(tiers(&agent, id).await[5..], ["plan"]);
+        // Taken back.
+        let (code, _) = agent.call("PUT", &path, Some(1), Some(next.clone())).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        let back = json!({ "next": null });
+        let (code, _) = agent.call("PUT", &path, Some(1), Some(back)).await;
+        assert_eq!(code, StatusCode::NO_CONTENT);
+        assert_eq!(phase(&agent, id).await.1, Value::Null);
+        // The user's own sessions, with their own calls, and only tiers there are.
+        let (code, _) = agent.call("PUT", &path, Some(2), Some(next.clone())).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        let (code, _) = agent.call("PUT", &path, None, Some(next)).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        let review = json!({ "next": "review" });
+        let (code, _) = agent.call("PUT", &path, Some(1), Some(review)).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // A compaction's summary is written by the side tier, and leaves the phase as it is.
+        send(&agent, id, "which model").await;
+        let path = format!("/sessions/{id}/compact");
+        let body = json!({ "provider": ROUTES, "model": auto.to_string() });
+        let (code, _) = agent.call("POST", &path, Some(1), Some(body)).await;
+        assert_eq!(code, StatusCode::OK);
+        agent.ended(id).await;
+        let messages = agent.messages(id).await;
+        let summary = messages.last().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(summary.ends_with("summary by fake-2"), "{summary}");
+        assert_eq!(phase(&agent, id).await.0, "plan");
+    }
+
+    /// A subagent's requests go to the side tier, and keep no phase; a model that isn't an auto
+    /// model doesn't go through the router.
+    #[tokio::test]
+    async fn subagents_and_other_models_keep_no_phase() {
+        let agent = Agent::new().await;
+        let (auto, _, _) = auto_model(&agent).await;
+        let parent = start(&agent, "end", "Auto").await;
+        let model = crate::sessions::ModelChoice {
+            provider: Some(ROUTES.into()),
+            model: Some(auto.to_string()),
+            effort: None,
+        };
+        let subagent = crate::sessions::insert_subagent(
+            &agent.state,
+            User(1),
+            parent,
+            "call",
+            "sub",
+            model.clone(),
+        )
+        .await
+        .unwrap()
+        .id;
+        let user = User(1);
+        let sent = "edit".to_owned();
+        // Not following its events doesn't stop the run.
+        let _ =
+            crate::sessions::start_turn(&agent.state, user, subagent, &sent, vec![], model, None)
+                .await
+                .unwrap();
+        agent.ended(subagent).await;
+        assert_eq!(tiers(&agent, subagent).await, ["implement", "implement"]);
+        let kept: Option<String> = sqlx::query_scalar("SELECT phase FROM sessions WHERE id = ?")
+            .bind(subagent)
+            .fetch_one(&agent.db)
+            .await
+            .unwrap();
+        assert_eq!(kept, None);
+
+        let id = start(&agent, "edit", "Fake 1").await;
+        let messages = agent.messages(id).await;
+        assert_eq!(
+            messages.last().unwrap()["served_by"],
+            json!({ "provider": "fake", "model": "fake-1" })
+        );
+        assert_eq!(phase(&agent, id).await, (Value::Null, Value::Null));
+    }
+
+    /// A tier's route stops at its usage limit, with the route's message.
+    #[tokio::test]
+    async fn a_limited_tier_stops_its_runs() {
+        let agent = Agent::new().await;
+        auto_model(&agent).await;
+        let routes = agent.state.providers.routes();
+        routes.note_limit("fake", "You've hit your limit", Some(4_102_444_800));
+        let start = json!({ "user": 1, "title": "t", "text": "end", "model": "Auto" });
+        let (_, started) = agent
+            .call("POST", "/automations/sessions", None, Some(start))
+            .await;
+        let status = agent.ended(started["id"].as_i64().unwrap()).await;
+        let error = status["last_error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Stopped: the usage limit of fake"),
+            "{error}"
+        );
+        assert!(error.contains("“Big”"), "{error}");
+    }
+
+    #[test]
+    fn only_successful_edits_count() {
+        let calls = |names: &[&str]| -> Vec<(String, String, Value)> {
+            let calls = names.iter().enumerate();
+            calls
+                .map(|(i, name)| (i.to_string(), name.to_string(), json!({})))
+                .collect()
+        };
+        let results = |errors: &[bool]| -> HashMap<String, (Vec<Block>, bool)> {
+            let results = errors.iter().enumerate();
+            results
+                .map(|(i, error)| (i.to_string(), (vec![], *error)))
+                .collect()
+        };
+        let read = calls(&["shared_read_file", "environment_edit_file"]);
+        assert!(edited(&read, &results(&[false, false])));
+        assert!(!edited(&read, &results(&[false, true])));
+        // A call that didn't run.
+        assert!(!edited(&read, &results(&[false])));
+        let others = calls(&["shared_read_file", "environment_shell"]);
+        assert!(!edited(&others, &results(&[false, false])));
     }
 
     /// Asked directly, as the quick jobs ask, an auto model answers with its side tier.
