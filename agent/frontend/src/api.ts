@@ -30,6 +30,19 @@ export type Model = {
   hint?: string
 }
 
+/** A model route: an ordered list of provider models (see the backend's `routes.rs`). */
+export type RouteEntry = { provider: string; model: string }
+export type RouteDraft = { name: string; entries: RouteEntry[] }
+export type RouteLimit = { provider: string; reason: string; resets_at: number; reset_known: boolean }
+export type RouteView = RouteDraft & {
+  id: number
+  /** The index of the entry runs go to. */
+  active: number
+  limits: RouteLimit[]
+  /** Why runs are stopped, while the active entry is at its usage limit. */
+  stopped: string | null
+}
+
 /** What a session talks to. */
 export type ModelChoice = { provider: string; model: string; effort: Effort | null }
 
@@ -438,6 +451,16 @@ export const api = {
       keepalive: new Blob([body]).size <= KEEPALIVE_MAX_BYTES,
     })
   },
+
+  /** The model routes, with where each is: its active entry, the limits reached, and why it's stopped. */
+  routes: () => request<RouteView[]>('routes'),
+  createRoute: (route: RouteDraft) => request<RouteView>('routes', { method: 'POST', json: route }),
+  updateRoute: (id: number, route: RouteDraft) => request<RouteView>(`routes/${id}`, { method: 'PUT', json: route }),
+  deleteRoute: (id: number) => request<void>(`routes/${id}`, { method: 'DELETE' }),
+  /** Goes on with the route's next entry, while the one in use is at its usage limit. */
+  continueRoute: (id: number) => request<RouteView>(`routes/${id}/continue`, { method: 'POST' }),
+  /** Back to the first entry. */
+  restartRoute: (id: number) => request<RouteView>(`routes/${id}/continue`, { method: 'DELETE' }),
 
   settings: () => request<Settings>('settings'),
   /** Changes the settings given; the others stay. */
