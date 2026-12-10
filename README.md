@@ -1,0 +1,182 @@
+# brxsys
+
+A self-hosted system for running apps and AI agents on your own machine. One Rust service, the
+**system**, owns users, auth and a web shell, and runs every app as a Docker container: a
+**package**. Packages are found by each other through labels in their manifests, and that's how the
+pieces here plug together: the agent finds model providers, tools and skills; the environment core
+finds environment providers; every page finds the file viewer.
+
+```
+browser ──▶ system (:8080)  shell UI, login, tokens, file store, notifications
+              │  /pkg/<name>/…  reverse proxy (HTTP, SSE, WebSocket)
+              ├──▶ agent ──▶ provider-claude-code       (label brxsys.ai-provider)
+              │      ├────▶ environment, sandbox        (label brxsys.ai-tools)
+              │      └────▶ kanban, scripts, vault      (label brxsys.ai-skills)
+              ├──▶ environment ──▶ environment-incus,   (label brxsys.environment-provider)
+              │                    environment-remote
+              ├──▶ file-viewer                          (label brxsys.file-viewer)
+              └──▶ dev tunnels (dev-client), served like installed packages
+```
+
+## What's in the repo
+
+### The platform
+
+| Directory | What it is |
+|---|---|
+| `system/` | The core. Rust (axum, SQLite) backend and React shell. Users and login, API tokens, package tokens, installs `.brx` packages and runs them through the host's Docker, proxies `/pkg/<name>/…` to them, snapshots, a file store, Web Push notifications, and dev tunnels. `system/host/` has `brx-autoupdate`, a systemd timer that keeps a host on the newest image with rollback. |
+| `ui-kit/` | `@brxsys/ui-kit`: the shared look (tokens, CSS classes, React components) for the shell and every package. See its [README](ui-kit/README.md). |
+| `client/` | `@brxsys/client`: browser helpers for package pages: the user's token, embedding other packages, shell modals, `previewFiles`. See its [README](client/README.md). |
+| `dev-client/` | Tunnels an app under development into a running system, served at `/pkg/<name>/` as if installed. See its [README](dev-client/README.md). |
+| `demo-app/` | The smallest package, the one to copy when starting a new one. See its [README](demo-app/README.md). |
+
+### Packages
+
+| Package | What it does |
+|---|---|
+| `agent/` | The AI agent: chat sessions, subagents, tool approvals, queued messages, skills, automations. Talks to models through provider packages (`agent/provider-api`) and gets tools and skills from other packages (`agent/tool-api`). Its `brx_request` tool calls other packages' APIs as the session's user. |
+| `provider-claude-code/` | A model provider for the agent, backed by Claude Code. |
+| `environment/` | The environment core: lists every provider's environments (VMs, containers, remote machines) on one page and gives the agent the `environment_*` tools (shell, read/write files). Keeps no state. The provider API is in [`environment/provider-api`](environment/provider-api/README.md). |
+| `environment-incus/` | Environment provider: Incus VMs (runs privileged). |
+| `environment-remote/` | Environment provider: existing machines over SSH. |
+| `sandbox/` | Incus VMs for the agent to work in, with `BRX_URL` / `BRX_API_KEY` so code in a VM can call the system. |
+| `kanban/` | Shared boards of folders, columns and tasks. A column can have a pipeline that runs agent sessions or scripts when a task enters it. |
+| `scripts/` | Scripts in `/shared/scripts/<name>/` (a `script.yml` and its files), each run in a fresh container, on demand or on a cron schedule. |
+| `vault/` | Credentials (logins, tokens, API keys, SSH keys), encrypted, readable by the agent and VMs without putting them in the chat. |
+| `file-viewer/` | Previews files for the other packages: images, video/audio (streamed), PDFs, text. See its [README](file-viewer/README.md). |
+
+## Packages
+
+A package is a `.brx` file: a zip with `manifest.json`, the icon, and `image.tar`, a Docker image in
+`docker save` format.
+
+```json
+{
+  "name": "kanban",
+  "version": "0.1.0",
+  "icon": "icon.svg",
+  "port": 8080,
+  "permissions": [],
+  "labels": { "brxsys.ai-skills": "1" }
+}
+```
+
+- `port` is the HTTP port the container listens on. The system serves it at `/pkg/<name>/`, with
+  the prefix stripped, and passes the user in `X-Brxsys-User`, `X-Brxsys-Username` and
+  `X-Brxsys-Source-Pkg`.
+- Each package gets its own data dir (at `data_dir`, `/data` by default) and a dir shared by all
+  packages at `/shared`. Removing a package keeps its data, so reinstalling picks it up again.
+- `permissions` are `docker_host_access` (the host's Docker socket) and `privileged`. Both
+  effectively hand over the host, and each needs an explicit grant at install.
+- `labels` mean nothing to the system; packages find each other with
+  `GET /api/packages?label=<key>=<value>`.
+- Packages register their own pages with the system: `page`s are listed in the shell and can be
+  pinned, `settings` pages show up under the package in the system's settings.
+
+Install a package from the shell's settings, or with `POST /api/packages` (multipart: a `file`
+field with the `.brx` and a `grant` field per requested permission). Snapshots save a package's
+image and data together, so a bad upgrade can be undone.
+
+Build a `.brx` from a project:
+
+```sh
+scripts/build-brx.sh agent                 # for the Docker host's platform
+scripts/build-brx.sh agent linux/arm64     # → agent/dist/agent-0.1.0-arm64.brx
+```
+
+`scripts/fetch-brx.sh <project> <tag>` makes one from an image CI already pushed instead.
+Both need `docker buildx`, `jq` and `bsdtar`.
+
+## Running it
+
+Needs Docker with compose. The system and the dev clients share an external network:
+
+```sh
+docker network create brxsys     # once
+```
+
+**Release build:**
+
+```sh
+cd system
+ADMIN_PASSWORD=change-me docker compose -f docker-compose.release.yml up -d --build
+```
+
+Open http://localhost:8080 and sign in as `admin` (`ADMIN_USERNAME` changes it). Data (the SQLite
+database, files, package data, snapshots) goes to `system/data/`. The system mounts
+`/var/run/docker.sock` to run the packages.
+
+**Development**, with backend and frontend hot reload (the admin password defaults to `admin`):
+
+```sh
+cd system && docker compose up -d
+```
+
+| Variable | Default | |
+|---|---|---|
+| `ADMIN_USERNAME` | `admin` | Seeded admin user. |
+| `ADMIN_PASSWORD` | `admin` in dev, required in release | Its password. |
+| `LISTEN_ADDR` | `0.0.0.0:8080` | |
+| `DATA_DIR` | `/data` | |
+| `DATABASE_PATH` | `$DATA_DIR/db.sqlite` | |
+| `SNAPSHOT_LIMIT` | `5` | Snapshots kept per package. |
+| `HOST_DATA_DIR` | detected | The data dir's path on the host, for package bind mounts. |
+
+### Self-hosting notes
+
+- **Data ownership.** Package containers run as uid 1000 and keep their data under the system's
+  data dir. Build the system image with `UID=1000` (the default) and keep `./data` owned by uid
+  1000, even when another host user runs the stack, or packages can't open their SQLite files.
+- **No registry needed.** The release compose builds the system image locally, and
+  `scripts/build-brx.sh` builds packages locally. Only `system/host/brx-autoupdate` and
+  `scripts/fetch-brx.sh` expect a registry (CI-pushed images).
+- **First build is slow.** Rust release builds with LTO: expect tens of minutes for the system on
+  a laptop CPU, a few minutes per package. A persistent buildx builder keeps the caches.
+- **Port.** The compose files publish `8080`; change the mapping (e.g. `127.0.0.1:8090:8080`)
+  and put a TLS proxy in front if it's reachable beyond localhost.
+- Upgrading the system restarts its packages, and with them any VMs they run.
+
+## Developing a package
+
+Every package has a `docker-compose.yml` that runs it with hot reload next to a dev client, which
+tunnels it into the running system as `dev_<name>`:
+
+```sh
+# system settings → API tokens → create one
+echo BRXSYS_API_TOKEN=bxu_... > kanban/.env
+cd kanban && docker compose up -d --build
+# → http://localhost:8080/pkg/dev_kanban/
+```
+
+The compose file's header says where to open it and any extras (e.g. tunnelling into a remote
+system too). Start a new package by copying `demo-app/`, and add its frontend to
+`pnpm-workspace.yaml` so it can use the ui-kit and client.
+
+Layout of a package:
+
+```
+<package>/
+  manifest.json, icon.svg
+  backend/            Rust (axum); registers pages, serves the built frontend
+  frontend/           React + Vite, on @brxsys/ui-kit and @brxsys/client
+  .docker/            Dockerfile (release, repo root as context) and Dockerfile.dev
+  docker-compose.yml  dev: hot reload + dev client
+```
+
+Checks: `cargo test` and `cargo clippy --all-targets` in `backend/`; `npx tsc -b`, `pnpm -s lint`
+(oxlint) and `pnpm -s test` (vitest) in `frontend/`. The UI kit's gallery runs with
+`pnpm --filter @brxsys/ui-kit dev`.
+
+## Extension points
+
+| Label | API | Implemented by |
+|---|---|---|
+| `brxsys.ai-provider` | Models for the agent: `GET` models, `POST` messages as SSE. See `agent/provider-api`. | `provider-claude-code` |
+| `brxsys.ai-tools` | Tools for the agent, seen as `<package>_<tool>`. See `agent/tool-api`. | `environment`, `sandbox` |
+| `brxsys.ai-skills` | Skills (`SKILL.md`) for the agent, seen as `<package>/<skill>`. See `agent/tool-api`. | `agent`, `kanban`, `scripts`, `vault` |
+| `brxsys.environment-provider` | Environments for the environment core. See [`environment/provider-api`](environment/provider-api/README.md). | `environment-incus`, `environment-remote` |
+| `brxsys.file-viewer` | A `/view` page that previews files in a shell modal. See [`client`](client/README.md#previewing-files). | `file-viewer` |
+
+## License
+
+[AGPL-3.0-only](LICENSE).
