@@ -53,6 +53,9 @@ pub struct Provider {
     /// A dev tunnel rather than an installed package.
     pub dev: bool,
     pub models: Vec<Model>,
+    /// The ids of the models that are auto models (see `router.rs`), for the routes provider.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auto_models: Vec<String>,
 }
 
 impl Providers {
@@ -91,6 +94,7 @@ impl Providers {
                 Vec::new()
             }
         };
+        let auto_models = autos.iter().map(|auto| auto.id.clone()).collect();
         let models = [routes, autos].concat();
         if !models.is_empty() {
             providers.push(Provider {
@@ -98,6 +102,7 @@ impl Providers {
                 name: "Routes".into(),
                 dev: false,
                 models,
+                auto_models,
             });
         }
         providers
@@ -473,6 +478,7 @@ fn provider(package: Package, list: ModelList) -> Provider {
         name,
         dev: package.kind == "tunnel",
         models,
+        auto_models: Vec::new(),
     }
 }
 

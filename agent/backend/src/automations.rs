@@ -1392,6 +1392,7 @@ pub(crate) mod tests {
             id: id.into(),
             name: id.into(),
             dev: false,
+            auto_models: Vec::new(),
             models: models
                 .iter()
                 .map(|m| Model {

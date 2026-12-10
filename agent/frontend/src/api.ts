@@ -16,6 +16,8 @@ export type Provider = {
   /** A dev tunnel rather than an installed package. */
   dev: boolean
   models: Model[]
+  /** The ids of its models that are auto models; only the routes provider has them. */
+  auto_models?: string[]
 }
 
 export type Model = {
@@ -94,6 +96,10 @@ export type Session = {
   /** When a temporary session will be deleted if nothing happens in it; null for a saved one and a
    * subagent, which goes with its parent. */
   expires_at: string | null
+  /** For an auto model: the tier its requests go to (null until the first), and the one chosen
+   * for the next request, until it's made. */
+  phase: Tier | null
+  next_phase: Tier | null
 }
 
 /** Where a subagent is: `starting` until its session exists, then as its parent's run tells it.
@@ -169,12 +175,18 @@ export type ContentBlock =
 /** The tokens a reply took, as its provider reported them. */
 export type Usage = { input: number; output: number; cache_read: number; cache_write: number }
 
+/** What answered a reply: the provider and its model, and the route and the auto model's tier when
+ * it went through them. */
+export type ServedBy = { provider: string; model: string; route?: string; tier?: Tier }
+
 export type Message = {
   id: number
   role: 'user' | 'assistant'
   content: ContentBlock[]
   /** On replies whose provider said what they took. */
   usage?: Usage
+  /** On replies stored since the agent kept it. */
+  served_by?: ServedBy
   created_at: string
 }
 
@@ -423,6 +435,9 @@ export const api = {
   follow: async (sessionId: number, { signal, onActivity }: StreamOptions = {}) =>
     runEvents(await call(`sessions/${sessionId}/events`, { signal }), onActivity),
   stop: (sessionId: number) => request<void>(`sessions/${sessionId}/stop`, { method: 'POST' }),
+  /** Chooses the tier of an auto model's next request in the session; null takes it back. */
+  setPhase: (sessionId: number, next: Tier | null) =>
+    request<void>(`sessions/${sessionId}/phase`, { method: 'PUT', json: { next } }),
   /** Answers the tool call the run waits on; declining may say what to do instead. */
   approve: (sessionId: number, call: string, approve: boolean, message?: string) =>
     request<void>(`sessions/${sessionId}/approval`, {

@@ -476,6 +476,7 @@ mod tests {
             .iter()
             .find(|provider| provider["id"] == ROUTES)
             .unwrap();
+        assert_eq!(routes["auto_models"], json!([auto.to_string()]));
         let model = &routes["models"][2];
         assert_eq!(model["id"], auto.to_string());
         assert_eq!(model["name"], "Auto");
