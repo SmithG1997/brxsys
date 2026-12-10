@@ -35,7 +35,7 @@ browser ──▶ system (:8080)  shell UI, login, tokens, file store, notificat
 
 | Package | What it does |
 |---|---|
-| `agent/` | The AI agent: chat sessions, subagents, tool approvals, queued messages, skills, automations. Talks to models through provider packages (`agent/provider-api`) and gets tools and skills from other packages (`agent/tool-api`). Its `brx_request` tool calls other packages' APIs as the session's user. |
+| `agent/` | The AI agent: chat sessions, subagents, tool approvals, queued messages, skills, automations. Talks to models through provider packages (`agent/provider-api`), directly or through model routes (another model when one's usage limit is reached, if the user chooses) and auto models (a route for planning and one for implementing, picked per request), and gets tools and skills from other packages (`agent/tool-api`). Its `brx_request` tool calls other packages' APIs as the session's user. |
 | `provider-claude-code/` | A model provider for the agent, backed by Claude Code. |
 | `provider-anthropic/` | A model provider for the agent, backed by the Anthropic API with an API key (billed per token). |
 | `environment/` | The environment core: lists every provider's environments (VMs, containers, remote machines) on one page and gives the agent the `environment_*` tools (shell, read/write files). Keeps no state. The provider API is in [`environment/provider-api`](environment/provider-api/README.md). |
