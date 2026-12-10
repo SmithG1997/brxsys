@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use axum::{Json, Router, extract::State, routing::get};
 use brxsys_provider_api::{
-    Effort, Event, LABEL, MESSAGES_PATH, MODELS_PATH, MessagesRequest, Model, ModelList, VERSION,
-    sse,
+    Effort, ErrorKind, Event, LABEL, MESSAGES_PATH, MODELS_PATH, MessagesRequest, Model, ModelList,
+    VERSION, sse,
 };
 use futures_util::{Stream, StreamExt, future::join_all};
 use serde::Serialize;
 
 use crate::{
     AppState,
+    routes::{ROUTES, Route, Routes},
     system_api::{Package, SystemApi},
     user::User,
 };
@@ -25,6 +26,8 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Providers {
     api: SystemApi,
+    /// The model routes, which are listed as a provider of their own (see `routes.rs`).
+    routes: Routes,
 }
 
 #[derive(Serialize)]
@@ -38,12 +41,41 @@ pub struct Provider {
 }
 
 impl Providers {
-    pub fn new(api: SystemApi) -> Self {
-        Self { api }
+    pub fn new(api: SystemApi, db: sqlx::SqlitePool) -> Self {
+        Self {
+            api,
+            routes: Routes::new(db),
+        }
     }
 
-    /// The providers that answer with models, by name.
+    pub fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
+    /// The providers that answer with models, by name, and the model routes after them.
     pub async fn list(&self) -> Vec<Provider> {
+        let mut providers = self.list_providers().await;
+        match self.routes.all().await {
+            Ok(routes) => {
+                let routes = routes
+                    .iter()
+                    .filter_map(|route| route_model(route, &providers))
+                    .collect::<Vec<_>>();
+                if !routes.is_empty() {
+                    providers.push(Provider {
+                        id: ROUTES.into(),
+                        name: "Routes".into(),
+                        dev: false,
+                        models: routes,
+                    });
+                }
+            }
+            Err(err) => tracing::warn!(?err, "couldn't read the model routes"),
+        }
+        providers
+    }
+
+    async fn list_providers(&self) -> Vec<Provider> {
         let Ok((url, token)) = self.api.system() else {
             return Vec::new();
         };
@@ -92,6 +124,10 @@ impl Providers {
     /// The model as its provider says it is now (how many tokens its context holds, whether it
     /// can see images); `None` when the provider doesn't have it or doesn't answer.
     pub async fn model(&self, provider: &str, model: &str) -> Option<Model> {
+        if provider == ROUTES {
+            let entry = self.routes.active(&self.routes.find(model).await?)?;
+            return Box::pin(self.model(&entry.provider, &entry.model)).await;
+        }
         let (url, token) = self.api.system().ok()?;
         match self.models(url, token, provider).await {
             Ok(list) => {
@@ -117,7 +153,57 @@ impl Providers {
 
     /// Asks a provider for an answer. The stream ends with its `stop` or `error` event; when the
     /// answer breaks off before one, it ends with an error made here.
+    ///
+    /// A route is answered by its active entry's provider, or refused with why it's stopped. A
+    /// provider's usage limit, said in its answer, is remembered for the routes (see `routes.rs`);
+    /// on a route, the error then says what the route does about it.
     pub async fn answer(
+        &self,
+        provider: &str,
+        request: &MessagesRequest,
+    ) -> Result<impl Stream<Item = Event> + use<>, String> {
+        let (route, provider, request) = if provider == ROUTES {
+            let route = self
+                .routes
+                .find(&request.model)
+                .await
+                .ok_or("that model route doesn't exist any more")?;
+            let entry = self.routes.resolve(&route)?;
+            let request = MessagesRequest {
+                model: entry.model,
+                ..request.clone()
+            };
+            (Some(route), entry.provider, request)
+        } else {
+            (None, provider.to_owned(), request.clone())
+        };
+        let routes = self.routes.clone();
+        let source = provider.clone();
+        let stream = self.answer_by(&provider, &request).await?;
+        Ok(stream.map(move |event| match event {
+            Event::Error {
+                kind: Some(ErrorKind::UsageLimit),
+                message,
+                resets_at,
+                retryable,
+            } => {
+                routes.note_limit(&source, &message, resets_at);
+                let message = route
+                    .as_ref()
+                    .and_then(|route| routes.resolve(route).err())
+                    .unwrap_or(message);
+                Event::Error {
+                    message,
+                    retryable,
+                    kind: Some(ErrorKind::UsageLimit),
+                    resets_at,
+                }
+            }
+            event => event,
+        }))
+    }
+
+    async fn answer_by(
         &self,
         provider: &str,
         request: &MessagesRequest,
@@ -170,6 +256,49 @@ impl Providers {
             },
         ))
     }
+}
+
+/// A route as a model of the routes provider: its id is the route's, and it offers what all its
+/// entries have in common (the efforts, the smallest window, vision), among the entries whose
+/// providers answer now. `None` when none does.
+fn route_model(route: &Route, providers: &[Provider]) -> Option<Model> {
+    let models: Vec<&Model> = route
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            providers
+                .iter()
+                .find(|provider| provider.id == entry.provider)?
+                .models
+                .iter()
+                .find(|model| model.id == entry.model)
+        })
+        .collect();
+    let first = models.first()?;
+    let efforts: Vec<Effort> = first
+        .efforts
+        .iter()
+        .copied()
+        .filter(|effort| models.iter().all(|model| model.efforts.contains(effort)))
+        .collect();
+    let entries = route
+        .entries
+        .iter()
+        .map(|entry| format!("{} / {}", entry.provider, entry.model))
+        .collect::<Vec<_>>()
+        .join(", then ");
+    Some(Model {
+        id: route.id.to_string(),
+        name: route.name.clone(),
+        default_effort: first
+            .default_effort
+            .filter(|effort| efforts.contains(effort)),
+        efforts,
+        small: false,
+        context_window: models.iter().filter_map(|model| model.context_window).min(),
+        hint: Some(format!("A route: {entries}.")),
+        vision: models.iter().all(|model| model.vision),
+    })
 }
 
 /// Keeps what the agent can use: models with an id and a name, and effort levels it knows, with a

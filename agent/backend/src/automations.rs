@@ -716,7 +716,7 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = crate::db::open(&dir.path().join("state.db")).await.unwrap();
             let api = SystemApi::at(&fake_system().await, "token");
-            let providers = Providers::new(api.clone());
+            let providers = Providers::new(api.clone(), db.clone());
             let shared = Shared::new(dir.path().join("shared"));
             let skills = Skills::new(shared.clone());
             let state = AppState {
