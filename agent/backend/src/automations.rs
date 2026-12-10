@@ -597,10 +597,7 @@ pub(crate) mod tests {
                                 if user == Some("dig, no summary") {
                                     FAILED_DIG_SUMMARIES.fetch_add(1, Ordering::SeqCst);
                                 }
-                                vec![Event::Error {
-                                    message: "no summary today".into(),
-                                    retryable: false,
-                                }]
+                                vec![Event::error("no summary today", false)]
                             }
                             last => vec![
                                 Event::Text {
@@ -645,10 +642,7 @@ pub(crate) mod tests {
                                 reason: StopReason::EndTurn,
                             },
                         ],
-                        "fail" => vec![Event::Error {
-                            message: "the model is overloaded".into(),
-                            retryable: true,
-                        }],
+                        "fail" => vec![Event::error("the model is overloaded", true)],
                         "tools" => vec![
                             Event::ToolUse {
                                 id: format!("call-{}", request.messages.len()),

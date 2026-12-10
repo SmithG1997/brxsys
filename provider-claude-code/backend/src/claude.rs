@@ -120,12 +120,9 @@ pub async fn answer(
     tx: mpsc::Sender<Event>,
 ) {
     let Some(token) = account.token() else {
-        let message = "Claude Code isn't signed in: add a token in its settings".into();
+        let message = "Claude Code isn't signed in: add a token in its settings";
         let _ = tx
-            .send(Event::Error {
-                message,
-                retryable: false,
-            })
+            .send(Event::error(message, false))
             .await;
         return;
     };
@@ -196,10 +193,7 @@ pub async fn answer(
                 Ok(started) => process = Some(started),
                 Err(message) => {
                     let _ = tx
-                        .send(Event::Error {
-                            message,
-                            retryable: true,
-                        })
+                        .send(Event::error(message, true))
                         .await;
                 }
             }
@@ -242,7 +236,7 @@ pub async fn answer(
         }
         Outcome::Failed { message, retryable } => {
             tracing::warn!(%message, "claude failed");
-            let _ = tx.send(Event::Error { message, retryable }).await;
+            let _ = tx.send(Event::error(message, retryable)).await;
         }
         Outcome::CallerLeft => {}
     }

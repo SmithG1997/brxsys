@@ -164,10 +164,7 @@ impl Providers {
                         Some(Err(err)) => format!("the answer broke off: {err}"),
                         None => "the answer ended early".to_owned(),
                     };
-                    let event = Event::Error {
-                        message,
-                        retryable: true,
-                    };
+                    let event = Event::error(message, true);
                     return Some((event, (bytes, decoder, true)));
                 }
             },
