@@ -177,7 +177,7 @@ impl Providers {
         } else {
             (None, provider.to_owned(), request.clone())
         };
-        let routes = self.routes.clone();
+        let this = self.clone();
         let source = provider.clone();
         let stream = self.answer_by(&provider, &request).await?;
         Ok(stream.map(move |event| match event {
@@ -187,11 +187,14 @@ impl Providers {
                 resets_at,
                 retryable,
             } => {
-                routes.note_limit(&source, &message, resets_at);
+                let new = this.routes.note_limit(&source, &message, resets_at);
                 let message = route
                     .as_ref()
-                    .and_then(|route| routes.resolve(route).err())
+                    .and_then(|route| this.routes.resolve(route).err())
                     .unwrap_or(message);
+                if new {
+                    tokio::spawn(this.clone().notify_limit(source.clone(), message.clone()));
+                }
                 Event::Error {
                     message,
                     retryable,
@@ -201,6 +204,47 @@ impl Providers {
             }
             event => event,
         }))
+    }
+
+    /// Tells the users a provider's usage limit is reached, with a notification (see the system's
+    /// `POST /api/notifications`): every run on it stops, and a route waits for them to continue.
+    /// The agent doesn't know which user a provider's account is for, so every user it has seen
+    /// gets it. A failure is only logged.
+    async fn notify_limit(self, provider: String, message: String) {
+        let Ok((url, token)) = self.api.system() else {
+            return;
+        };
+        let users: Vec<String> = match sqlx::query_scalar("SELECT username FROM usernames")
+            .fetch_all(&self.routes.db)
+            .await
+        {
+            Ok(users) => users,
+            Err(err) => {
+                tracing::warn!(?err, "couldn't list the users to notify of a usage limit");
+                return;
+            }
+        };
+        for user in users {
+            let sent = self
+                .api
+                .http
+                .post(format!("{url}/api/notifications"))
+                .timeout(LIST_TIMEOUT)
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "user": user,
+                    "title": format!("Usage limit reached: {provider}"),
+                    "body": message.chars().take(1000).collect::<String>(),
+                    "url": format!("/pages/{}/", crate::system::package_name()),
+                    "tag": format!("usage-limit-{provider}"),
+                }))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status);
+            if let Err(err) = sent {
+                tracing::warn!(user, %err, "couldn't notify of a usage limit");
+            }
+        }
     }
 
     async fn answer_by(
@@ -410,5 +454,101 @@ mod tests {
         let written = serde_json::to_value(&provider).unwrap();
         assert_eq!(written["models"][0]["hint"], "Quick and cheap.");
         assert!(written["models"][1].get("hint").is_none(), "{written}");
+    }
+
+    /// A provider's usage limit, said in its answer, stops the route that uses it, with the route's
+    /// message, and tells the user once, however many runs report it.
+    #[tokio::test]
+    async fn a_usage_limit_stops_the_route_and_notifies_once() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            body::Body,
+            routing::{get, post},
+        };
+        use futures_util::stream;
+        use serde_json::{Value, json};
+
+        let notified = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let log = Arc::clone(&notified);
+        let fake = Router::new()
+            .route(
+                "/api/packages",
+                get(|| async { Json(json!([{ "name": "limited", "kind": "package" }])) }),
+            )
+            .route(
+                "/pkg/limited/ai/v1/models",
+                get(|| async {
+                    Json(json!({"name": "Limited", "models": [{"id": "m", "name": "M"}]}))
+                }),
+            )
+            .route(
+                "/pkg/limited/ai/v1/messages",
+                post(|| async {
+                    let event = Event::usage_limit("You've hit your limit", Some(4_102_444_800));
+                    let body = stream::iter([Ok::<_, std::convert::Infallible>(sse::encode(&event))]);
+                    ([("content-type", "text/event-stream")], Body::from_stream(body))
+                }),
+            )
+            .route(
+                "/api/notifications",
+                post(move |Json(body): Json<Value>| async move {
+                    log.lock().unwrap().push(body);
+                    Json(json!({"id": 1, "delivered": 1, "failed": 0}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, fake).await });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("state.db")).await.unwrap();
+        sqlx::query("INSERT INTO usernames (user_id, username) VALUES (1, 'gabor')")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO routes (id, name, entries) VALUES (7, 'Opus', \
+             '[{\"provider\":\"limited\",\"model\":\"m\"},{\"provider\":\"other\",\"model\":\"m\"}]')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let providers = Providers::new(SystemApi::at(&url, "token"), db);
+        let request = MessagesRequest {
+            model: "7".into(),
+            effort: None,
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            session: None,
+        };
+
+        // The first run hits the limit: its error is the route's.
+        let events: Vec<_> = providers.answer(ROUTES, &request).await.unwrap().collect().await;
+        let [Event::Error { message, kind, resets_at, .. }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(*kind, Some(ErrorKind::UsageLimit));
+        assert_eq!(*resets_at, Some(4_102_444_800));
+        assert!(message.contains("Stopped") && message.contains("“Opus”"), "{message}");
+        assert!(message.contains("other / m"), "{message}");
+
+        // The next is refused without asking the provider.
+        let refused = providers.answer(ROUTES, &request).await.err().unwrap();
+        assert!(refused.contains("You've hit your limit"), "{refused}");
+
+        // One notification to the user, whichever way it's reported.
+        for _ in 0..50 {
+            if !notified.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let notified = notified.lock().unwrap();
+        assert_eq!(notified.len(), 1, "{notified:?}");
+        assert_eq!(notified[0]["user"], "gabor");
+        assert_eq!(notified[0]["title"], "Usage limit reached: limited");
+        assert!(notified[0]["body"].as_str().unwrap().contains("Stopped"));
     }
 }

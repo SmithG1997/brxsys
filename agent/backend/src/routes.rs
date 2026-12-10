@@ -89,7 +89,7 @@ struct Tracked {
 
 #[derive(Clone)]
 pub struct Routes {
-    db: SqlitePool,
+    pub(crate) db: SqlitePool,
     state: Arc<Mutex<Tracked>>,
 }
 
@@ -156,8 +156,9 @@ impl Routes {
         state
     }
 
-    /// A provider's usage limit is reached. `resets_at` is in Unix seconds, if it said.
-    pub fn note_limit(&self, provider: &str, reason: &str, resets_at: Option<u64>) {
+    /// A provider's usage limit is reached. `resets_at` is in Unix seconds, if it said. Returns
+    /// whether the limit is new: a provider's runs all report it, and only the first is news.
+    pub fn note_limit(&self, provider: &str, reason: &str, resets_at: Option<u64>) -> bool {
         let now = now();
         let known = resets_at.filter(|&at| at > now);
         let reason: String = reason.trim().chars().take(MAX_REASON_CHARS).collect();
@@ -172,16 +173,20 @@ impl Routes {
             reset_known: known.is_some(),
         };
         let mut state = self.state.lock().unwrap();
+        // A limit that has reset is gone, so reaching it again is new.
+        state.limits.retain(|_, old| old.resets_at > now);
+        let new = !state.limits.contains_key(provider);
         // A known reset time isn't replaced by a guess.
         match state.limits.get(provider) {
             Some(old) if old.reset_known && !limit.reset_known => {}
-            old => {
-                if old.is_none() {
+            _ => {
+                if new {
                     tracing::warn!(provider, reason = %limit.reason, resets_at = limit.resets_at, "a provider's usage limit is reached");
                 }
                 state.limits.insert(provider.to_owned(), limit);
             }
         }
+        new
     }
 
     /// The entry the route's runs go to now, limit or not.
@@ -475,7 +480,7 @@ mod tests {
         assert_eq!(routes.resolve(&route).unwrap().provider, "claude-code");
 
         let resets = now() + 3600;
-        routes.note_limit("claude-code", "You've hit your limit", Some(resets));
+        assert!(routes.note_limit("claude-code", "You've hit your limit", Some(resets)));
         let stopped = routes.resolve(&route).unwrap_err();
         assert!(stopped.contains("You've hit your limit"), "{stopped}");
         assert!(stopped.contains(&clock(resets)), "{stopped}");
@@ -483,7 +488,7 @@ mod tests {
         assert_eq!(routes.view(route.clone()).stopped, Some(stopped));
 
         // A later report without a time keeps the known one.
-        routes.note_limit("claude-code", "again", None);
+        assert!(!routes.note_limit("claude-code", "again", None));
         assert_eq!(routes.view(route.clone()).limits[0].resets_at, resets);
 
         routes.advance(&route).unwrap();
