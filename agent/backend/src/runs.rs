@@ -1116,8 +1116,8 @@ impl Run {
         provider: &str,
         request: &MessagesRequest,
     ) -> (Ending, Option<Usage>) {
-        let answer = match providers.answer(provider, request).await {
-            Ok(answer) => answer,
+        let answer = match providers.answer(provider, request, None).await {
+            Ok((_, answer)) => answer,
             Err(error) => return (Ending::Failed(error), None),
         };
         let mut answer = std::pin::pin!(answer);

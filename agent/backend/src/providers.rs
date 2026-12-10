@@ -10,10 +10,11 @@ use brxsys_provider_api::{
     VERSION, sse,
 };
 use futures_util::{Stream, StreamExt, future::join_all};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
+    router::{Auto, Tier},
     routes::{ROUTES, Route, Routes},
     system_api::{Package, SystemApi},
     user::User,
@@ -26,8 +27,22 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Providers {
     api: SystemApi,
-    /// The model routes, which are listed as a provider of their own (see `routes.rs`).
+    /// The model routes and auto models, which are listed as a provider of their own (see
+    /// `routes.rs` and `router.rs`).
     routes: Routes,
+}
+
+/// What answered a request: the provider and its model, and when the request named a route or an
+/// auto model, the route's name and the auto model's tier. Kept with the reply (see
+/// `sessions::Message`), for the page to show.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ServedBy {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
 }
 
 #[derive(Serialize)]
@@ -52,25 +67,38 @@ impl Providers {
         &self.routes
     }
 
-    /// The providers that answer with models, by name, and the model routes after them.
+    /// The providers that answer with models, by name, and the model routes after them, then the
+    /// auto models.
     pub async fn list(&self) -> Vec<Provider> {
         let mut providers = self.list_providers().await;
-        match self.routes.all().await {
-            Ok(routes) => {
-                let routes = routes
-                    .iter()
-                    .filter_map(|route| route_model(route, &providers))
-                    .collect::<Vec<_>>();
-                if !routes.is_empty() {
-                    providers.push(Provider {
-                        id: ROUTES.into(),
-                        name: "Routes".into(),
-                        dev: false,
-                        models: routes,
-                    });
-                }
+        let routes = match self.routes.all().await {
+            Ok(routes) => routes
+                .iter()
+                .filter_map(|route| route_model(route, &providers))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                tracing::warn!(?err, "couldn't read the model routes");
+                Vec::new()
             }
-            Err(err) => tracing::warn!(?err, "couldn't read the model routes"),
+        };
+        let autos = match self.routes.autos().await {
+            Ok(autos) => autos
+                .iter()
+                .filter_map(|auto| auto_model(auto, &routes))
+                .collect::<Vec<_>>(),
+            Err(err) => {
+                tracing::warn!(?err, "couldn't read the auto models");
+                Vec::new()
+            }
+        };
+        let models = [routes, autos].concat();
+        if !models.is_empty() {
+            providers.push(Provider {
+                id: ROUTES.into(),
+                name: "Routes".into(),
+                dev: false,
+                models,
+            });
         }
         providers
     }
@@ -122,8 +150,20 @@ impl Providers {
     }
 
     /// The model as its provider says it is now (how many tokens its context holds, whether it
-    /// can see images); `None` when the provider doesn't have it or doesn't answer.
+    /// can see images); `None` when the provider doesn't have it or doesn't answer. An auto model
+    /// is what its tiers' models have in common, as any of them may answer.
     pub async fn model(&self, provider: &str, model: &str) -> Option<Model> {
+        if provider == ROUTES
+            && let Some(auto) = self.routes.find_auto(model).await
+        {
+            let mut models = Vec::new();
+            for tier in Tier::ALL {
+                let route = self.routes.tier_route(&auto, tier).await.ok()?;
+                models.push(Box::pin(self.model(ROUTES, &route.id.to_string())).await?);
+            }
+            let models: Vec<&Model> = models.iter().collect();
+            return common_model(auto.id.to_string(), auto.name, None, &models);
+        }
         if provider == ROUTES {
             let entry = self.routes.active(&self.routes.find(model).await?)?;
             return Box::pin(self.model(&entry.provider, &entry.model)).await;
@@ -151,36 +191,60 @@ impl Providers {
         small.or_else(|| models.iter().find(|m| m.id == model)).cloned()
     }
 
-    /// Asks a provider for an answer. The stream ends with its `stop` or `error` event; when the
-    /// answer breaks off before one, it ends with an error made here.
+    /// Asks a provider for an answer, and says which answers. The stream ends with its `stop` or
+    /// `error` event; when the answer breaks off before one, it ends with an error made here.
     ///
-    /// A route is answered by its active entry's provider, or refused with why it's stopped. A
-    /// provider's usage limit, said in its answer, is remembered for the routes (see `routes.rs`);
-    /// on a route, the error then says what the route does about it.
+    /// A route is answered by its active entry's provider, or refused with why it's stopped. An
+    /// auto model is answered by the route of `tier`, or of [`Tier::SIDE`] when that's `None` (a
+    /// quick job on the side of a session). A provider's usage limit, said in its answer, is
+    /// remembered for the routes (see `routes.rs`); on a route, the error then says what the route
+    /// does about it.
     pub async fn answer(
         &self,
         provider: &str,
         request: &MessagesRequest,
-    ) -> Result<impl Stream<Item = Event> + use<>, String> {
-        let (route, provider, request) = if provider == ROUTES {
-            let route = self
-                .routes
-                .find(&request.model)
-                .await
-                .ok_or("that model route doesn't exist any more")?;
+        tier: Option<Tier>,
+    ) -> Result<(ServedBy, impl Stream<Item = Event> + use<>), String> {
+        let (route, served, request) = if provider == ROUTES {
+            let (route, tier) = match self.routes.find_auto(&request.model).await {
+                Some(auto) => {
+                    let tier = tier.unwrap_or(Tier::SIDE);
+                    (self.routes.tier_route(&auto, tier).await?, Some(tier))
+                }
+                None => {
+                    let route = self
+                        .routes
+                        .find(&request.model)
+                        .await
+                        .ok_or("that model route doesn't exist any more")?;
+                    (route, None)
+                }
+            };
             let entry = self.routes.resolve(&route)?;
+            let served = ServedBy {
+                provider: entry.provider,
+                model: entry.model.clone(),
+                route: Some(route.name.clone()),
+                tier,
+            };
             let request = MessagesRequest {
                 model: entry.model,
                 ..request.clone()
             };
-            (Some(route), entry.provider, request)
+            (Some(route), served, request)
         } else {
-            (None, provider.to_owned(), request.clone())
+            let served = ServedBy {
+                provider: provider.to_owned(),
+                model: request.model.clone(),
+                route: None,
+                tier: None,
+            };
+            (None, served, request.clone())
         };
         let this = self.clone();
-        let source = provider.clone();
-        let stream = self.answer_by(&provider, &request).await?;
-        Ok(stream.map(move |event| match event {
+        let source = served.provider.clone();
+        let stream = self.answer_by(&source, &request).await?;
+        let stream = stream.map(move |event| match event {
             Event::Error {
                 kind: Some(ErrorKind::UsageLimit),
                 message,
@@ -203,7 +267,8 @@ impl Providers {
                 }
             }
             event => event,
-        }))
+        });
+        Ok((served, stream))
     }
 
     /// Tells the users a provider's usage limit is reached, with a notification (see the system's
@@ -303,8 +368,8 @@ impl Providers {
 }
 
 /// A route as a model of the routes provider: its id is the route's, and it offers what all its
-/// entries have in common (the efforts, the smallest window, vision), among the entries whose
-/// providers answer now. `None` when none does.
+/// entries have in common (see [`common_model`]), among the entries whose providers answer now.
+/// `None` when none does.
 fn route_model(route: &Route, providers: &[Provider]) -> Option<Model> {
     let models: Vec<&Model> = route
         .entries
@@ -318,6 +383,46 @@ fn route_model(route: &Route, providers: &[Provider]) -> Option<Model> {
                 .find(|model| model.id == entry.model)
         })
         .collect();
+    let entries = route
+        .entries
+        .iter()
+        .map(|entry| format!("{} / {}", entry.provider, entry.model))
+        .collect::<Vec<_>>()
+        .join(", then ");
+    let hint = format!("A route: {entries}.");
+    common_model(route.id.to_string(), route.name.clone(), Some(hint), &models)
+}
+
+/// An auto model as a model of the routes provider: its id is the auto model's, and it offers
+/// what its tiers' routes (`routes`, as models) have in common. `None` unless each tier's route is
+/// there.
+fn auto_model(auto: &Auto, routes: &[Model]) -> Option<Model> {
+    let models = Tier::ALL
+        .iter()
+        .map(|tier| {
+            let id = auto.tiers.get(tier)?.to_string();
+            routes.iter().find(|route| route.id == id)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let tiers = Tier::ALL
+        .iter()
+        .zip(&models)
+        .map(|(tier, route)| format!("{} with {}", tier.name(), route.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hint = format!("An auto model, picking a route per request: {tiers}.");
+    common_model(auto.id.to_string(), auto.name.clone(), Some(hint), &models)
+}
+
+/// A model made of others, any of which may answer: what they all have in common (the efforts,
+/// the smallest window, vision), with the first one's default effort if the others have it too.
+/// `None` when there are none.
+fn common_model(
+    id: String,
+    name: String,
+    hint: Option<String>,
+    models: &[&Model],
+) -> Option<Model> {
     let first = models.first()?;
     let efforts: Vec<Effort> = first
         .efforts
@@ -325,22 +430,16 @@ fn route_model(route: &Route, providers: &[Provider]) -> Option<Model> {
         .copied()
         .filter(|effort| models.iter().all(|model| model.efforts.contains(effort)))
         .collect();
-    let entries = route
-        .entries
-        .iter()
-        .map(|entry| format!("{} / {}", entry.provider, entry.model))
-        .collect::<Vec<_>>()
-        .join(", then ");
     Some(Model {
-        id: route.id.to_string(),
-        name: route.name.clone(),
+        id,
+        name,
         default_effort: first
             .default_effort
             .filter(|effort| efforts.contains(effort)),
         efforts,
         small: false,
         context_window: models.iter().filter_map(|model| model.context_window).min(),
-        hint: Some(format!("A route: {entries}.")),
+        hint,
         vision: models.iter().all(|model| model.vision),
     })
 }
@@ -525,7 +624,9 @@ mod tests {
         };
 
         // The first run hits the limit: its error is the route's.
-        let events: Vec<_> = providers.answer(ROUTES, &request).await.unwrap().collect().await;
+        let (served, events) = providers.answer(ROUTES, &request, None).await.unwrap();
+        assert_eq!(served.route.as_deref(), Some("Opus"));
+        let events: Vec<_> = events.collect().await;
         let [Event::Error { message, kind, resets_at, .. }] = events.as_slice() else {
             panic!("{events:?}");
         };
@@ -535,7 +636,7 @@ mod tests {
         assert!(message.contains("other / m"), "{message}");
 
         // The next is refused without asking the provider.
-        let refused = providers.answer(ROUTES, &request).await.err().unwrap();
+        let refused = providers.answer(ROUTES, &request, None).await.err().unwrap();
         assert!(refused.contains("You've hit your limit"), "{refused}");
 
         // One notification to the user, whichever way it's reported.

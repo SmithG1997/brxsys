@@ -12,6 +12,7 @@ mod package_skills;
 mod patch;
 mod providers;
 mod queue;
+mod router;
 mod routes;
 mod runs;
 mod sessions;
@@ -105,6 +106,7 @@ fn app(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .merge(drafts::router())
         .merge(providers::router())
         .merge(routes::router())
+        .merge(router::router())
         .merge(automations::router())
         .merge(settings::router())
         .layer(axum::middleware::from_fn_with_state(

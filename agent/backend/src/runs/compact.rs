@@ -346,7 +346,8 @@ async fn summarize(
     request: &MessagesRequest,
 ) -> Result<String, String> {
     let failed = |message: String| format!("the summary failed: {message}");
-    let answer = providers.answer(provider, request).await.map_err(failed)?;
+    // An auto model answers with its tier for quick jobs.
+    let (_, answer) = providers.answer(provider, request, None).await.map_err(failed)?;
     let mut answer = std::pin::pin!(answer);
     let mut summary = String::new();
     while let Some(event) = answer.next().await {

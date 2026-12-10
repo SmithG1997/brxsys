@@ -11,6 +11,9 @@
 //!
 //! The limits and the active entries are kept in memory: after a restart, the first run that hits
 //! a limit again sets it again.
+//!
+//! Auto models (see `router.rs`), which pick one of their routes per request, are kept in the same
+//! table and listed as models of the same provider; the routes here are the others.
 
 use std::{
     collections::HashMap,
@@ -31,7 +34,7 @@ use crate::{AppState, error::ApiError, user::User};
 
 /// The provider id routes are listed under, and sessions store.
 pub const ROUTES: &str = "routes";
-const MAX_NAME_CHARS: usize = 64;
+pub(crate) const MAX_NAME_CHARS: usize = 64;
 const MAX_ID_LEN: usize = 128;
 const MAX_ENTRIES: usize = 8;
 /// How long a limit whose reset time the provider didn't say holds.
@@ -114,7 +117,7 @@ impl Routes {
     }
 
     pub async fn all(&self) -> Result<Vec<Route>, sqlx::Error> {
-        let rows: Vec<Row> = sqlx::query_as("SELECT id, name, entries FROM routes ORDER BY name")
+        let rows: Vec<Row> = sqlx::query_as("SELECT id, name, entries FROM routes WHERE tiers IS NULL ORDER BY name")
             .fetch_all(&self.db)
             .await?;
         Ok(rows.into_iter().map(Row::route).collect())
@@ -123,12 +126,13 @@ impl Routes {
     /// The route a model id of the [`ROUTES`] provider names.
     pub async fn find(&self, model: &str) -> Option<Route> {
         let id: i64 = model.parse().ok()?;
-        let row: Option<Row> = sqlx::query_as("SELECT id, name, entries FROM routes WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.db)
-            .await
-            .inspect_err(|err| tracing::warn!(?err, "couldn't read a route"))
-            .ok()?;
+        let row: Option<Row> =
+            sqlx::query_as("SELECT id, name, entries FROM routes WHERE id = ? AND tiers IS NULL")
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await
+                .inspect_err(|err| tracing::warn!(?err, "couldn't read a route"))
+                .ok()?;
         row.map(Row::route)
     }
 
@@ -303,14 +307,19 @@ struct Body {
     entries: Vec<Entry>,
 }
 
+/// Whether a trimmed name will do for a route or an auto model.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
 fn validate(body: Body) -> Result<(String, String), ApiError> {
     let name = body.name.trim().to_owned();
     let id = |value: &str| {
         !value.is_empty() && value.len() <= MAX_ID_LEN && !value.chars().any(char::is_control)
     };
-    let valid = !name.is_empty()
-        && name.chars().count() <= MAX_NAME_CHARS
-        && !name.chars().any(char::is_control)
+    let valid = valid_name(&name)
         && !body.entries.is_empty()
         && body.entries.len() <= MAX_ENTRIES
         && body
@@ -326,10 +335,11 @@ fn validate(body: Body) -> Result<(String, String), ApiError> {
     Ok((name, entries))
 }
 
-fn name_taken(err: sqlx::Error) -> ApiError {
+/// Routes and auto models share their names, as models of one provider.
+pub(crate) fn name_taken(err: sqlx::Error) -> ApiError {
     match &err {
         sqlx::Error::Database(db) if db.is_unique_violation() => {
-            ApiError::Conflict("a route with that name exists".into())
+            ApiError::Conflict("a route or an auto model with that name exists".into())
         }
         _ => err.into(),
     }
@@ -378,13 +388,14 @@ async fn update(
 ) -> Result<Json<RouteView>, ApiError> {
     let (name, entries) = validate(body)?;
     let routes = state.providers.routes();
-    let done = sqlx::query("UPDATE routes SET name = ?, entries = ? WHERE id = ?")
-        .bind(name)
-        .bind(entries)
-        .bind(id)
-        .execute(&routes.db)
-        .await
-        .map_err(name_taken)?;
+    let done =
+        sqlx::query("UPDATE routes SET name = ?, entries = ? WHERE id = ? AND tiers IS NULL")
+            .bind(name)
+            .bind(entries)
+            .bind(id)
+            .execute(&routes.db)
+            .await
+            .map_err(name_taken)?;
     if done.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
@@ -402,7 +413,15 @@ async fn remove(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     let routes = state.providers.routes();
-    let done = sqlx::query("DELETE FROM routes WHERE id = ?")
+    // An auto model's tier would be left without a route.
+    let users = routes.used_by(id).await?;
+    if !users.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "the route is used by the auto models {}",
+            users.join(", ")
+        )));
+    }
+    let done = sqlx::query("DELETE FROM routes WHERE id = ? AND tiers IS NULL")
         .bind(id)
         .execute(&routes.db)
         .await?;
