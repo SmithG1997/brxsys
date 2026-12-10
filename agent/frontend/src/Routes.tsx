@@ -1,6 +1,7 @@
 import { Banner, Button, Card, CardHeader, Field, Input, Pill, Select, Stack } from '@brxsys/ui-kit'
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { api, type Provider, type RouteEntry, type RouteView } from './api'
+import { api, TIERS, type AutoModel, type Provider, type RouteEntry, type RouteView, type Tier } from './api'
+import { TIER_LABELS } from './chat/models'
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
@@ -16,18 +17,21 @@ function when(secs: number): string {
 /**
  * The model routes in the agent's settings: ordered lists of provider models that sessions pick
  * like a model. At a usage limit a route stops, and going on with its next entry is chosen here.
+ * Then the auto models, which pick one of their routes per request (see the backend's `router.rs`).
  */
 export function RoutesCard() {
   const [routes, setRoutes] = useState<RouteView[] | null>(null)
+  const [autos, setAutos] = useState<AutoModel[] | null>(null)
   const [providers, setProviders] = useState<Provider[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   const load = useCallback(
     () =>
-      Promise.all([api.routes(), api.providers()]).then(
-        ([loaded, available]) => {
+      Promise.all([api.routes(), api.autoModels(), api.providers()]).then(
+        ([loaded, loadedAutos, available]) => {
           setRoutes(loaded)
+          setAutos(loadedAutos)
           setProviders(available.filter((provider) => provider.id !== 'routes'))
         },
         (err: unknown) => setError(message(err)),
@@ -66,8 +70,98 @@ export function RoutesCard() {
           <RouteRow key={route.id} route={route} busy={busy} act={act} />
         ))}
         <NewRoute providers={providers} busy={busy} act={act} />
+        <AutoModels autos={autos ?? []} routes={routes ?? []} busy={busy} act={act} />
       </Stack>
     </Card>
+  )
+}
+
+/** The auto models: each has a route for each tier, and its runs pick one per request. */
+function AutoModels({
+  autos,
+  routes,
+  busy,
+  act,
+}: {
+  autos: AutoModel[]
+  routes: RouteView[]
+  busy: boolean
+  act: (action: () => Promise<unknown>) => Promise<void>
+}) {
+  const [name, setName] = useState('')
+  const [tiers, setTiers] = useState<Partial<Record<Tier, number>>>({})
+  const routeName = (id: number) => routes.find((route) => route.id === id)?.name ?? `route ${id}`
+  const chosen = TIERS.every((tier) => tiers[tier] !== undefined) ? (tiers as Record<Tier, number>) : null
+  const ready = name.trim() !== '' && chosen !== null
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (!ready) return
+    void act(async () => {
+      await api.createAutoModel({ name: name.trim(), tiers: chosen })
+      setName('')
+      setTiers({})
+    })
+  }
+
+  return (
+    <Stack gap={3}>
+      <div>
+        <strong>Auto models</strong>
+        <div style={{ opacity: 0.75 }}>
+          Pick an auto model like a model: each request goes to one of its routes. A turn plans with the plan route
+          until a file is edited in it, then goes on with the implement route; subagents and summaries use the
+          implement route. The chat can choose the next request's tier.
+        </div>
+      </div>
+      {autos.map((auto) => (
+        <div key={auto.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <strong>{auto.name}</strong>
+          <span>
+            {TIERS.map((tier) => `${TIER_LABELS[tier]}: ${routeName(auto.tiers[tier])}`).join(' · ')}
+          </span>
+          <Button
+            size="sm"
+            variant="soft-danger"
+            disabled={busy}
+            onClick={() => void act(() => api.deleteAutoModel(auto.id))}
+          >
+            Delete
+          </Button>
+        </div>
+      ))}
+      <form onSubmit={submit}>
+        <Stack gap={3}>
+          <Field label="New auto model" hint="Name it, then pick a route for each tier.">
+            <Input value={name} placeholder="e.g. Auto" disabled={busy} onChange={(event) => setName(event.target.value)} />
+          </Field>
+          {TIERS.map((tier) => (
+            <Select
+              key={tier}
+              aria-label={`${TIER_LABELS[tier]} route`}
+              disabled={busy}
+              value={tiers[tier] === undefined ? '' : String(tiers[tier])}
+              onChange={(event) => {
+                const picked = event.target.value ? Number(event.target.value) : undefined
+                setTiers((current) => ({ ...current, [tier]: picked }))
+              }}
+            >
+              <option value="">{TIER_LABELS[tier]} route…</option>
+              {routes.map((route) => (
+                <option key={route.id} value={route.id}>
+                  {route.name}
+                </option>
+              ))}
+            </Select>
+          ))}
+          <div>
+            <Button type="submit" variant="primary" disabled={busy || !ready}>
+              Create the auto model
+            </Button>
+          </div>
+        </Stack>
+      </form>
+    </Stack>
   )
 }
 

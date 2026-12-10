@@ -43,6 +43,14 @@ export type RouteView = RouteDraft & {
   stopped: string | null
 }
 
+/** What an auto model's requests are for, which picks its route (see the backend's `router.rs`),
+ * in the order they're shown: a turn plans until a file is edited in it, then implements. */
+export const TIERS = ['plan', 'implement'] as const
+export type Tier = (typeof TIERS)[number]
+/** An auto model: a model of the routes provider with a route for each tier, by route id. */
+export type AutoModelDraft = { name: string; tiers: Record<Tier, number> }
+export type AutoModel = AutoModelDraft & { id: number }
+
 /** What a session talks to. */
 export type ModelChoice = { provider: string; model: string; effort: Effort | null }
 
@@ -461,6 +469,11 @@ export const api = {
   continueRoute: (id: number) => request<RouteView>(`routes/${id}/continue`, { method: 'POST' }),
   /** Back to the first entry. */
   restartRoute: (id: number) => request<RouteView>(`routes/${id}/continue`, { method: 'DELETE' }),
+  autoModels: () => request<AutoModel[]>('auto-models'),
+  createAutoModel: (auto: AutoModelDraft) => request<AutoModel>('auto-models', { method: 'POST', json: auto }),
+  updateAutoModel: (id: number, auto: AutoModelDraft) =>
+    request<AutoModel>(`auto-models/${id}`, { method: 'PUT', json: auto }),
+  deleteAutoModel: (id: number) => request<void>(`auto-models/${id}`, { method: 'DELETE' }),
 
   settings: () => request<Settings>('settings'),
   /** Changes the settings given; the others stay. */
