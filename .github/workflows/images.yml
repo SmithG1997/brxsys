@@ -60,6 +60,8 @@ jobs:
         name: ${{ fromJSON(needs.list.outputs.names) }}
     env:
       NAME: ${{ matrix.name }}
+      # build-push-action's build records would add a second artifact per image.
+      DOCKER_BUILD_RECORD_UPLOAD: false
       PLATFORMS: ${{ inputs.platforms || (github.ref == 'refs/heads/main' && 'linux/amd64,linux/arm64' || 'linux/amd64') }}
     steps:
       - uses: actions/checkout@v4
